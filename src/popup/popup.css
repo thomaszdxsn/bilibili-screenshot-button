@@ -3,10 +3,11 @@
   --bg: #f8fafc;
   --card: #ffffff;
   --text: #0f172a;
-  --muted: #64748b;
+  --muted: #475569;
   --border: #e2e8f0;
   --input-bg: #f1f5f9;
-  --accent: #fb7299;
+  --accent: #d93b6a;
+  --accent-text: #ffffff;
   --kbd-bg: #e2e8f0;
 }
 
@@ -16,10 +17,11 @@
     --card: #181c26;
     --text: #f1f5f9;
     --muted: #94a3b8;
-    --border: rgba(255, 255, 255, 0.1);
+    --border: rgba(255, 255, 255, 0.12);
     --input-bg: #0f1218;
     --accent: #fb7299;
-    --kbd-bg: rgba(255, 255, 255, 0.1);
+    --accent-text: #11141b;
+    --kbd-bg: rgba(255, 255, 255, 0.12);
   }
 }
 
@@ -30,7 +32,7 @@
 }
 
 body {
-  width: 320px;
+  width: 344px;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -77,12 +79,18 @@ body {
 
 .saved-pill {
   font-size: 11px;
-  padding: 2px 7px;
+  font-weight: 600;
+  padding: 2px 8px;
   border-radius: 999px;
   background: rgba(34, 197, 94, 0.16);
-  color: #16a34a;
+  color: #15803d;
   opacity: 0;
   transition: opacity 0.2s ease;
+}
+
+.saved-pill.error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
 }
 
 .saved-pill.show {
@@ -93,10 +101,65 @@ body {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 10px 11px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+
+.section-head {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.guide-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.quick-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.label-inline {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.segmented {
+  display: inline-flex;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 700;
 }
 
 .field {
@@ -123,6 +186,11 @@ select {
   font-size: 12.5px;
 }
 
+select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
@@ -132,7 +200,7 @@ input[type="range"] {
 .preview {
   font-size: 11px;
   color: var(--muted);
-  word-break: break-all;
+  word-break: break-word;
 }
 
 .toggle-row {
@@ -167,8 +235,12 @@ input[type="range"] {
   grid-template-columns: 1fr 1fr;
   gap: 6px;
   padding-top: 2px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--muted);
+}
+
+.shortcuts-grid.is-disabled {
+  opacity: 0.45;
 }
 
 kbd {
@@ -179,7 +251,7 @@ kbd {
   color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  margin-right: 3px;
+  margin-right: 4px;
 }
 
 .footer {
@@ -187,4 +259,10 @@ kbd {
   color: var(--muted);
   text-align: center;
   padding: 2px 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .saved-pill {
+    transition: none;
+  }
 }

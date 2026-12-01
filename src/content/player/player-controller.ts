@@ -12,14 +12,22 @@ import {
   getVideoMetadata
 } from "../../core/frame-capturer"
 import {
+  getPlatformKeys,
+  getUiLocale,
+  t,
+  toFriendlyImageError
+} from "../../shared/i18n"
+import {
   DEFAULT_SETTINGS,
   loadSettings,
   saveSettings,
+  saveSettingsStrict,
   subscribeSettings,
   type BiliShotSettings,
   type DefaultAction,
   type FilenameTemplate,
-  type ImageFormat
+  type ImageFormat,
+  type SubtitleRenderStyle
 } from "../../shared/settings"
 import {
   ClipBarController,
@@ -32,11 +40,29 @@ const CONTROL_BTN_ATTR = "data-bilishot-btn"
 const OVERLAY_HOST_ID = "bilishot-overlay-host"
 
 const CAMERA_SVG = `
-<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
   <circle cx="12" cy="13" r="4"></circle>
 </svg>
 `
+
+const CHEVRON_SVG = `
+<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M4 6l4 4 4-4"></path>
+</svg>
+`
+
+export interface ToastAction {
+  label: string
+  primary?: boolean
+  onClick: () => void
+}
+
+export interface ToastOptions {
+  actions?: ToastAction[]
+  detail?: string
+  persistent?: boolean
+}
 
 export class BiliShotPlayerController {
   private settings: BiliShotSettings = { ...DEFAULT_SETTINGS }
@@ -49,11 +75,23 @@ export class BiliShotPlayerController {
   private shadowRoot: ShadowRoot | null = null
   private toastStack: HTMLDivElement | null = null
   private microMenuEl: HTMLDivElement | null = null
+  private onboardTipEl: HTMLDivElement | null = null
   private settingsModalEl: HTMLDivElement | null = null
+
+  private splitWrapEl: HTMLDivElement | null = null
+  private cameraBtnEl: HTMLButtonElement | null = null
+  private chevronBtnEl: HTMLButtonElement | null = null
+  private menuPinnedOpen = false
+  private menuOpenedByKeyboard = false
 
   private hoverOpenTimer: number | null = null
   private hoverCloseTimer: number | null = null
   private activeAnchorBtn: HTMLElement | null = null
+  private pendingNativeFsToasts: Array<{
+    message: string
+    variant: "success" | "info" | "error"
+    options?: ToastOptions
+  }> = []
 
   private observer: MutationObserver | null = null
   private unsubscribeSettings: (() => void) | null = null
@@ -74,7 +112,12 @@ export class BiliShotPlayerController {
       getVideo: () => this.findVideo(),
       getOverlayRoot: () => this.ensureOverlayRoot(),
       getSettings: () => this.settings,
-      showToast: (msg, variant) => this.showToast(msg, variant)
+      showToast: (msg, variant, options) => this.showToast(msg, variant, options),
+      onExpandPrimaryPanel: () => {
+        if (this.clipController.isOpen() && !this.clipController.isBusy()) {
+          this.clipController.close()
+        }
+      }
     })
 
     this.clipController = new ClipBarController({
@@ -82,7 +125,10 @@ export class BiliShotPlayerController {
       getMediaSnapshot: () => this.getMediaSnapshot(),
       getOverlayRoot: () => this.ensureOverlayRoot(),
       isDrmDetected: () => this.drmDetectedOnCurrentMedia,
-      showToast: (msg, variant) => this.showToast(msg, variant)
+      showToast: (msg, variant, options) => this.showToast(msg, variant, options),
+      onOpenStateChange: (isOpen) => {
+        this.stitchController.setCompactMode(isOpen)
+      }
     })
   }
 
@@ -93,6 +139,7 @@ export class BiliShotPlayerController {
     this.unsubscribeSettings = subscribeSettings((next) => {
       this.settings = next
       this.stitchController.applyPersistedDefaults(next)
+      this.syncCameraButtonLabels()
       if (this.microMenuEl) {
         this.renderMicroMenuContent()
       }
@@ -137,6 +184,11 @@ export class BiliShotPlayerController {
     )
   }
 
+  private isNativeVideoFullscreen(): boolean {
+    const fsEl = document.fullscreenElement as HTMLElement | null
+    return Boolean(fsEl && fsEl.tagName.toUpperCase() === "VIDEO")
+  }
+
   private findPlayerContainer(): HTMLElement {
     const fsEl = document.fullscreenElement as HTMLElement | null
     if (fsEl && fsEl.tagName.toUpperCase() !== "VIDEO") {
@@ -148,6 +200,22 @@ export class BiliShotPlayerController {
       document.querySelector<HTMLElement>("#bilibili-player") ||
       document.body
     )
+  }
+
+  private returnFocusAfterMouseAction(): void {
+    const active = document.activeElement as HTMLElement | null
+    if (active && (active === this.cameraBtnEl || active === this.chevronBtnEl)) {
+      active.blur()
+    }
+    const videoArea =
+      document.querySelector<HTMLElement>(".bpx-player-video-area") ||
+      document.querySelector<HTMLElement>(".bpx-player-container")
+    if (videoArea) {
+      if (!videoArea.hasAttribute("tabindex")) {
+        videoArea.setAttribute("tabindex", "-1")
+      }
+      videoArea.focus({ preventScroll: true })
+    }
   }
 
   private attachVideoLifecycleListeners(): void {
@@ -165,7 +233,9 @@ export class BiliShotPlayerController {
     if (hadPreviousVideo) {
       this.drmDetectedOnCurrentMedia = false
       this.stitchController.onVideoSourceInvalidated()
-      this.clipController.onDrmOrMediaInvalidated("播放器视频源已变更，已中止旧切片会话")
+      this.clipController.onDrmOrMediaInvalidated(
+        t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
+      )
     }
 
     if (video) {
@@ -180,7 +250,10 @@ export class BiliShotPlayerController {
   private handleVideoEncrypted(): void {
     this.drmDetectedOnCurrentMedia = true
     this.clipController.onDrmOrMediaInvalidated(
-      "检测到受版权保护的加密流，已自动中止并禁用片段截取"
+      t(
+        "试看、付费或受保护的视频不能保存片段，你仍可在支持的视频上截图或做长图",
+        "Protected videos cannot be clipped. You can still take screenshots or stitch supported videos."
+      )
     )
     if (this.microMenuEl) {
       this.renderMicroMenuContent()
@@ -193,7 +266,9 @@ export class BiliShotPlayerController {
         (this.boundVideoEl as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
     )
     this.stitchController.onVideoSourceInvalidated()
-    this.clipController.onDrmOrMediaInvalidated("视频源已重置，片段截取已中止")
+    this.clipController.onDrmOrMediaInvalidated(
+      t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
+    )
   }
 
   private ensureOverlayRoot(): ShadowRoot {
@@ -214,6 +289,8 @@ export class BiliShotPlayerController {
 
       const toastStack = document.createElement("div")
       toastStack.className = "bs-toast-stack"
+      toastStack.setAttribute("role", "status")
+      toastStack.setAttribute("aria-live", "polite")
       shadow.appendChild(toastStack)
 
       this.overlayHost = host
@@ -236,25 +313,92 @@ export class BiliShotPlayerController {
 
   public showToast(
     message: string,
-    variant: "success" | "info" | "error" = "success"
+    variant: "success" | "info" | "error" = "success",
+    options?: ToastOptions
   ): void {
+    // Native <video> fullscreen puts the <video> alone in the browser top layer;
+    // never pretend our toast was visible inside native fullscreen — queue until exit!
+    if (this.isNativeVideoFullscreen()) {
+      this.pendingNativeFsToasts.push({ message, variant, options })
+      return
+    }
+
     this.ensureOverlayRoot()
     if (!this.toastStack) return
 
+    const hasInteractive = Boolean(
+      (options?.actions && options.actions.length > 0) || options?.detail || options?.persistent
+    )
+
     const toast = document.createElement("div")
-    toast.className = `bs-toast ${variant}`
-    toast.textContent = message
+    toast.className = `bs-toast ${variant}${hasInteractive ? " interactive" : ""}`
+
+    const dismiss = () => {
+      toast.classList.remove("visible")
+      window.setTimeout(() => toast.remove(), 220)
+    }
+
+    const row = document.createElement("div")
+    row.className = "bs-toast-row"
+    const msgSpan = document.createElement("span")
+    msgSpan.textContent = message
+    row.appendChild(msgSpan)
+
+    if (hasInteractive) {
+      const closeBtn = document.createElement("button")
+      closeBtn.type = "button"
+      closeBtn.className = "bs-toast-close"
+      closeBtn.setAttribute("aria-label", t("关闭提示", "Dismiss", getUiLocale()))
+      closeBtn.textContent = "✕"
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        dismiss()
+      })
+      row.appendChild(closeBtn)
+    }
+    toast.appendChild(row)
+
+    if (options?.actions && options.actions.length > 0) {
+      const actionsWrap = document.createElement("div")
+      actionsWrap.className = "bs-toast-actions"
+      for (const act of options.actions) {
+        const btn = document.createElement("button")
+        btn.type = "button"
+        btn.className = `bs-toast-btn${act.primary ? " primary" : ""}`
+        btn.textContent = act.label
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation()
+          dismiss()
+          act.onClick()
+        })
+        actionsWrap.appendChild(btn)
+      }
+      toast.appendChild(actionsWrap)
+    }
+
+    if (options?.detail) {
+      const details = document.createElement("details")
+      details.className = "bs-toast-detail"
+      const summary = document.createElement("summary")
+      summary.textContent = t("查看详情", "View details")
+      const pre = document.createElement("pre")
+      pre.textContent = options.detail
+      details.append(summary, pre)
+      toast.appendChild(details)
+    }
+
     this.toastStack.appendChild(toast)
 
     window.requestAnimationFrame(() => {
       toast.classList.add("visible")
     })
 
-    const durationMs = variant === "error" ? 2800 : 1700
-    window.setTimeout(() => {
-      toast.classList.remove("visible")
-      window.setTimeout(() => toast.remove(), 220)
-    }, durationMs)
+    if (!options?.persistent) {
+      const durationMs = hasInteractive ? 6500 : variant === "error" ? 3200 : 2200
+      window.setTimeout(() => {
+        if (toast.isConnected) dismiss()
+      }, durationMs)
+    }
   }
 
   private startDomObserver(): void {
@@ -294,9 +438,69 @@ export class BiliShotPlayerController {
       currentVideo && (currentVideo as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
     )
 
-    this.closeMicroMenu()
+    this.closeMicroMenu(false)
     this.clipController.onVideoRouteChanged()
     this.stitchController.onVideoRouteChanged(nextKey)
+  }
+
+  private syncCameraButtonLabels(): void {
+    if (!this.cameraBtnEl) return
+    const actionLabel =
+      this.settings.defaultAction === "copy"
+        ? t("截图并复制", "Screenshot & copy")
+        : t("截图并保存", "Screenshot & save")
+    this.cameraBtnEl.setAttribute("aria-label", actionLabel)
+    this.cameraBtnEl.title = actionLabel
+  }
+
+  private dismissOnboardingTip(): void {
+    if (this.onboardTipEl) {
+      this.onboardTipEl.remove()
+      this.onboardTipEl = null
+    }
+    if (!this.settings.onboardingTipSeen) {
+      this.settings.onboardingTipSeen = true
+      void saveSettings({ onboardingTipSeen: true })
+    }
+  }
+
+  private maybeShowOnboardingTip(anchorEl: HTMLElement): void {
+    if (this.settings.onboardingTipSeen || this.onboardTipEl || this.isNativeVideoFullscreen()) {
+      return
+    }
+    const rect = anchorEl.getBoundingClientRect()
+    if (rect.width === 0 || rect.height === 0) return
+
+    const root = this.ensureOverlayRoot()
+    const tip = document.createElement("div")
+    tip.className = "bs-onboard-tip"
+    tip.setAttribute("role", "status")
+
+    const txt = document.createElement("span")
+    txt.textContent = t(
+      "点相机截图 · 点箭头拼长图或保存片段",
+      "Click camera for screenshot · Click arrow for Stitch or Clips"
+    )
+    const okBtn = document.createElement("button")
+    okBtn.type = "button"
+    okBtn.textContent = t("知道了", "Got it")
+    okBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.dismissOnboardingTip()
+    })
+
+    tip.append(txt, okBtn)
+    root.appendChild(tip)
+    this.onboardTipEl = tip
+
+    const tipRect = tip.getBoundingClientRect()
+    const left = Math.max(
+      12,
+      Math.min(window.innerWidth - (tipRect.width || 260) - 12, rect.left + rect.width / 2 - (tipRect.width || 260) / 2)
+    )
+    const top = Math.max(12, rect.top - (tipRect.height || 40) - 10)
+    tip.style.left = `${left}px`
+    tip.style.top = `${top}px`
   }
 
   private ensureInjected(): void {
@@ -314,58 +518,129 @@ export class BiliShotPlayerController {
     const existing = controlRight.querySelector<HTMLElement>(`[${CONTROL_BTN_ATTR}="1"]`)
     if (existing) return
 
-    const btn = document.createElement("button")
-    btn.type = "button"
-    btn.className = "bpx-player-ctrl-btn bpx-player-ctrl-bilishot"
-    btn.setAttribute(CONTROL_BTN_ATTR, "1")
-    btn.setAttribute(
-      "aria-label",
-      "BiliShot 截屏与更多功能（左键截屏 / 悬停或右键展开菜单）"
-    )
-    btn.title = "BiliShot：左键截屏 · 悬停/右键展开菜单"
-    btn.style.display = "inline-flex"
-    btn.style.alignItems = "center"
-    btn.style.justifyContent = "center"
-    btn.style.cursor = "pointer"
-    btn.style.width = "38px"
-    btn.style.height = "100%"
-    btn.style.padding = "0"
-    btn.style.border = "none"
-    btn.style.background = "transparent"
-    btn.style.color = "rgba(255,255,255,0.9)"
-    btn.style.transition = "color 0.15s ease"
-    btn.innerHTML = CAMERA_SVG
+    const wrap = document.createElement("div")
+    wrap.className = "bpx-player-ctrl-btn bpx-player-ctrl-bilishot-split"
+    wrap.setAttribute(CONTROL_BTN_ATTR, "1")
+    wrap.style.display = "inline-flex"
+    wrap.style.alignItems = "center"
+    wrap.style.height = "100%"
+    wrap.style.margin = "0 2px"
 
-    btn.addEventListener("mouseenter", () => {
-      btn.style.color = "#fb7299"
+    const camBtn = document.createElement("button")
+    camBtn.type = "button"
+    camBtn.className = "bpx-player-ctrl-bilishot-cam"
+    camBtn.style.display = "inline-flex"
+    camBtn.style.alignItems = "center"
+    camBtn.style.justifyContent = "center"
+    camBtn.style.cursor = "pointer"
+    camBtn.style.width = "32px"
+    camBtn.style.height = "100%"
+    camBtn.style.padding = "0"
+    camBtn.style.border = "none"
+    camBtn.style.background = "transparent"
+    camBtn.style.color = "rgba(255,255,255,0.92)"
+    camBtn.style.transition = "color 0.15s ease"
+    camBtn.innerHTML = CAMERA_SVG
+
+    const chevBtn = document.createElement("button")
+    chevBtn.type = "button"
+    chevBtn.className = "bpx-player-ctrl-bilishot-more"
+    const moreLabel = t("更多截图与视频工具", "More screenshot & clip tools")
+    chevBtn.setAttribute("aria-label", moreLabel)
+    chevBtn.setAttribute("aria-haspopup", "menu")
+    chevBtn.setAttribute("aria-expanded", "false")
+    chevBtn.title = moreLabel
+    chevBtn.style.display = "inline-flex"
+    chevBtn.style.alignItems = "center"
+    chevBtn.style.justifyContent = "center"
+    chevBtn.style.cursor = "pointer"
+    chevBtn.style.width = "18px"
+    chevBtn.style.height = "100%"
+    chevBtn.style.padding = "0"
+    chevBtn.style.border = "none"
+    chevBtn.style.background = "transparent"
+    chevBtn.style.color = "rgba(255,255,255,0.82)"
+    chevBtn.style.transition = "color 0.15s ease"
+    chevBtn.innerHTML = CHEVRON_SVG
+
+    this.splitWrapEl = wrap
+    this.cameraBtnEl = camBtn
+    this.chevronBtnEl = chevBtn
+    this.syncCameraButtonLabels()
+
+    // Hover assists opening with continuous bridge; explicit click pins open until outside click / Esc
+    wrap.addEventListener("mouseenter", () => {
+      camBtn.style.color = "#fb7299"
+      chevBtn.style.color = "#fb7299"
       this.cancelMenuClose()
-      this.hoverOpenTimer = window.setTimeout(() => {
-        this.openMicroMenu(btn)
-      }, 200)
+      if (!this.microMenuEl) {
+        this.hoverOpenTimer = window.setTimeout(() => {
+          this.openMicroMenu(wrap, { pinned: false, byKeyboard: false })
+        }, 220)
+      }
     })
 
-    btn.addEventListener("mouseleave", () => {
-      btn.style.color = "rgba(255,255,255,0.9)"
+    wrap.addEventListener("mouseleave", () => {
+      camBtn.style.color = "rgba(255,255,255,0.92)"
+      chevBtn.style.color = "rgba(255,255,255,0.82)"
       this.cancelMenuOpen()
-      this.scheduleMenuClose()
+      if (!this.menuPinnedOpen) {
+        this.scheduleMenuClose()
+      }
     })
 
-    btn.addEventListener("click", (e) => {
+    camBtn.addEventListener("click", (e) => {
       if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
+      const viaMouse = e.detail > 0
+      this.dismissOnboardingTip()
       this.cancelMenuOpen()
-      this.closeMicroMenu()
+      this.closeMicroMenu(false)
       this.triggerDefaultAction()
+      if (viaMouse) {
+        this.returnFocusAfterMouseAction()
+      }
     })
 
-    btn.addEventListener("contextmenu", (e) => {
+    camBtn.addEventListener("contextmenu", (e) => {
       if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
+      this.dismissOnboardingTip()
       this.cancelMenuOpen()
-      this.openMicroMenu(btn)
+      this.openMicroMenu(wrap, { pinned: true, byKeyboard: false })
     })
+
+    chevBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return
+      e.preventDefault()
+      e.stopPropagation()
+      const viaKeyboard = e.detail === 0
+      this.dismissOnboardingTip()
+      this.cancelMenuOpen()
+      if (this.microMenuEl && this.menuPinnedOpen) {
+        this.closeMicroMenu(viaKeyboard)
+        if (!viaKeyboard) this.returnFocusAfterMouseAction()
+      } else {
+        this.openMicroMenu(wrap, { pinned: true, byKeyboard: viaKeyboard })
+      }
+    })
+
+    chevBtn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault()
+        e.stopPropagation()
+        this.dismissOnboardingTip()
+        this.openMicroMenu(wrap, { pinned: true, byKeyboard: true })
+      } else if (e.key === "Escape" && this.microMenuEl) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.closeMicroMenu(true)
+      }
+    })
+
+    wrap.append(camBtn, chevBtn)
 
     const anchor =
       controlRight.querySelector<HTMLElement>('.bpx-player-ctrl-btn[aria-label="清晰度"]') ||
@@ -373,10 +648,16 @@ export class BiliShotPlayerController {
       controlRight.querySelector<HTMLElement>(".bpx-player-ctrl-volume")
 
     if (anchor && anchor.parentElement === controlRight) {
-      controlRight.insertBefore(btn, anchor)
+      controlRight.insertBefore(wrap, anchor)
     } else {
-      controlRight.insertBefore(btn, controlRight.firstChild)
+      controlRight.insertBefore(wrap, controlRight.firstChild)
     }
+
+    window.setTimeout(() => {
+      if (wrap.isConnected) {
+        this.maybeShowOnboardingTip(wrap)
+      }
+    }, 600)
   }
 
   private cancelMenuOpen(): void {
@@ -396,39 +677,86 @@ export class BiliShotPlayerController {
   private scheduleMenuClose(): void {
     this.cancelMenuClose()
     this.hoverCloseTimer = window.setTimeout(() => {
-      this.closeMicroMenu()
-    }, 220)
+      if (!this.menuPinnedOpen) {
+        this.closeMicroMenu(false)
+      }
+    }, 260)
   }
 
-  private openMicroMenu(anchorBtn: HTMLElement): void {
+  private openMicroMenu(
+    anchorBtn: HTMLElement,
+    options: { pinned: boolean; byKeyboard: boolean }
+  ): void {
     const root = this.ensureOverlayRoot()
     this.activeAnchorBtn = anchorBtn
+    this.menuPinnedOpen = options.pinned
+    this.menuOpenedByKeyboard = options.byKeyboard
+    this.chevronBtnEl?.setAttribute("aria-expanded", "true")
 
     if (!this.microMenuEl || !this.microMenuEl.isConnected) {
       const menu = document.createElement("div")
       menu.className = "bs-micro-menu"
+      menu.setAttribute("role", "menu")
       menu.addEventListener("mouseenter", () => this.cancelMenuClose())
-      menu.addEventListener("mouseleave", () => this.scheduleMenuClose())
+      menu.addEventListener("mouseleave", () => {
+        if (!this.menuPinnedOpen) {
+          this.scheduleMenuClose()
+        }
+      })
+      menu.addEventListener("keydown", (e) => {
+        const items = Array.from(
+          menu.querySelectorAll<HTMLButtonElement>(".bs-menu-item:not(:disabled)")
+        )
+        const curIdx = items.indexOf(
+          (this.shadowRoot?.activeElement as HTMLButtonElement | null) ??
+            (document.activeElement as HTMLButtonElement)
+        )
+        if (e.key === "Escape") {
+          e.preventDefault()
+          e.stopPropagation()
+          this.closeMicroMenu(true)
+          return
+        }
+        if (e.key === "ArrowDown" && items.length > 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          items[(curIdx + 1) % items.length].focus()
+          return
+        }
+        if (e.key === "ArrowUp" && items.length > 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          items[(curIdx - 1 + items.length) % items.length].focus()
+        }
+      })
       root.appendChild(menu)
       this.microMenuEl = menu
     }
 
     this.renderMicroMenuContent()
     this.positionMicroMenu(anchorBtn)
+
+    if (options.byKeyboard) {
+      const firstItem = this.microMenuEl.querySelector<HTMLButtonElement>(
+        ".bs-menu-item:not(:disabled)"
+      )
+      firstItem?.focus()
+    }
   }
 
   private positionMicroMenu(anchorBtn: HTMLElement): void {
     if (!this.microMenuEl) return
     const btnRect = anchorBtn.getBoundingClientRect()
     const menuRect = this.microMenuEl.getBoundingClientRect()
-    const menuW = menuRect.width || 236
+    const menuW = menuRect.width || 240
     const menuH = menuRect.height || 248
 
     const left = Math.max(
       12,
       Math.min(window.innerWidth - menuW - 12, btnRect.left + btnRect.width / 2 - menuW / 2)
     )
-    const top = Math.max(12, btnRect.top - menuH - 10)
+    // Only 4px gap, fully covered by `.bs-micro-menu::after` 18px hover bridge -> zero dead zone!
+    const top = Math.max(12, btnRect.top - menuH - 4)
     this.microMenuEl.style.left = `${left}px`
     this.microMenuEl.style.top = `${top}px`
   }
@@ -437,6 +765,9 @@ export class BiliShotPlayerController {
     if (!this.microMenuEl) return
     this.microMenuEl.replaceChildren()
 
+    const locale = getUiLocale()
+    const keys = getPlatformKeys()
+    const showKbd = this.settings.shortcutsEnabled
     const compliance = this.clipController.getComplianceStatus()
     const queueCount = this.stitchController.getFrameCount()
 
@@ -449,7 +780,9 @@ export class BiliShotPlayerController {
     ) => {
       const btn = document.createElement("button")
       btn.type = "button"
+      btn.setAttribute("role", "menuitem")
       btn.className = `bs-menu-item${opts.disabled ? " is-disabled" : ""}`
+      if (opts.disabled) btn.disabled = true
       if (opts.title) btn.title = opts.title
 
       const left = document.createElement("span")
@@ -462,14 +795,19 @@ export class BiliShotPlayerController {
 
       const right = document.createElement("span")
       right.className = "bs-menu-kbd"
-      right.textContent = kbd
+      right.textContent = showKbd ? kbd : ""
 
       btn.append(left, right)
       btn.addEventListener("click", (e) => {
         if (opts.requireTrusted && !e.isTrusted) return
         e.stopPropagation()
-        this.closeMicroMenu()
+        const viaMouse = e.detail > 0
+        const restoreToTrigger = !viaMouse && this.menuOpenedByKeyboard
+        this.closeMicroMenu(restoreToTrigger)
         onClick()
+        if (viaMouse) {
+          this.returnFocusAfterMouseAction()
+        }
       })
       this.microMenuEl!.appendChild(btn)
     }
@@ -480,56 +818,67 @@ export class BiliShotPlayerController {
       this.microMenuEl!.appendChild(div)
     }
 
+    // Copy screenshot FIRST per US-1 quick discovery!
+    addItem("📋", t("复制截图", "Copy screenshot", locale), keys.copyShot, () => this.captureAndCopy(), {
+      requireTrusted: true
+    })
     addItem(
       "📷",
-      "保存为 PNG (无损)",
-      this.settings.defaultFormat === "png" ? "Alt+S" : "",
+      t("保存清晰图片（PNG）", "Save crisp image (PNG)", locale),
+      this.settings.defaultFormat === "png" ? keys.saveShot : "",
       () => void this.captureAndSave("png"),
       { requireTrusted: true }
     )
     addItem(
       "🖼",
-      `保存为 JPG (${this.settings.jpegQuality}%)`,
-      this.settings.defaultFormat === "jpeg" ? "Alt+S" : "",
+      t("保存较小图片（JPG）", "Save smaller image (JPG)", locale),
+      this.settings.defaultFormat === "jpeg" ? keys.saveShot : "",
       () => void this.captureAndSave("jpeg"),
       { requireTrusted: true }
     )
-    addItem("📋", "复制到剪贴板", "Alt+C", () => this.captureAndCopy(), {
-      requireTrusted: true
-    })
     addDivider()
     addItem(
       "🎞",
-      queueCount > 0 ? `字幕叠图 (${queueCount})` : "字幕叠图 (台词长图)",
-      "Shift+S",
+      queueCount > 0
+        ? t(`拼台词长图（已加 ${queueCount} 张）`, `Stitch subtitles (${queueCount})`, locale)
+        : t("拼台词长图", "Stitch subtitles", locale),
+      keys.addStitch,
       () => this.stitchController.openOrStart(),
       { requireTrusted: true }
     )
     addItem(
       "✂️",
-      "截取视频片段 (MP4)",
-      "Alt+X",
+      t("保存视频片段", "Save video clip", locale),
+      keys.openClip,
       () => this.clipController.toggle(),
       {
         disabled: !compliance.allowed,
         requireTrusted: true,
         title: compliance.allowed
-          ? "标记起止时间并导出公开投稿短片段（上限 5 分钟）"
-          : compliance.reason || "当前页面不支持片段截取"
+          ? t("保存一段公开视频片段（最长 5 分钟）", "Save a short public video clip (up to 5 min)", locale)
+          : compliance.reason ||
+            t("只能保存公开投稿的片段，这条视频不支持保存", "Only public videos can be clipped", locale)
       }
     )
     addDivider()
-    addItem("⚙", "偏好设置...", "", () => this.openInlineSettingsModal())
+    addItem("⚙", t("偏好设置...", "Preferences...", locale), "", () =>
+      this.openInlineSettingsModal()
+    )
   }
 
-  private closeMicroMenu(): void {
+  private closeMicroMenu(restoreFocus = false): void {
     this.cancelMenuOpen()
     this.cancelMenuClose()
+    this.menuPinnedOpen = false
+    this.chevronBtnEl?.setAttribute("aria-expanded", "false")
     if (this.microMenuEl) {
       this.microMenuEl.remove()
       this.microMenuEl = null
     }
     this.activeAnchorBtn = null
+    if (restoreFocus) {
+      this.chevronBtnEl?.focus({ preventScroll: true })
+    }
   }
 
   private openInlineSettingsModal(): void {
@@ -537,6 +886,9 @@ export class BiliShotPlayerController {
     if (this.settingsModalEl) {
       this.settingsModalEl.remove()
     }
+    const locale = getUiLocale()
+    const keys = getPlatformKeys()
+    const returnEl = (document.activeElement as HTMLElement | null) ?? this.chevronBtnEl
 
     const backdrop = document.createElement("div")
     backdrop.className = "bs-modal-backdrop"
@@ -544,6 +896,9 @@ export class BiliShotPlayerController {
     const closeModal = () => {
       backdrop.remove()
       this.settingsModalEl = null
+      if (returnEl && returnEl.isConnected) {
+        returnEl.focus({ preventScroll: true })
+      }
     }
 
     backdrop.addEventListener("click", (e) => {
@@ -561,22 +916,40 @@ export class BiliShotPlayerController {
     const modal = document.createElement("div")
     modal.className = "bs-settings-modal"
     modal.setAttribute("role", "dialog")
-    modal.setAttribute("aria-label", "BiliShot 偏好设置")
+    modal.setAttribute("aria-modal", "true")
+    modal.setAttribute("aria-label", t("BiliShot 偏好设置", "BiliShot Preferences", locale))
 
     const header = document.createElement("header")
     header.className = "bs-modal-header"
     const title = document.createElement("div")
     title.className = "bs-modal-title"
-    title.textContent = "⚙ BiliShot 偏好设置（100% 本地保存）"
+    title.textContent = t("⚙ 偏好设置（仅保存在本机）", "⚙ Preferences (saved on this device)", locale)
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
+    closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
     closeBtn.textContent = "✕"
     closeBtn.addEventListener("click", closeModal)
     header.append(title, closeBtn)
 
     const body = document.createElement("div")
     body.className = "bs-settings-body"
+
+    const persist = (patch: Partial<BiliShotSettings>, onSettled?: () => void) => {
+      void saveSettingsStrict(patch)
+        .then((next) => {
+          this.settings = next
+          this.syncCameraButtonLabels()
+          onSettled?.()
+        })
+        .catch(() => {
+          this.showToast(
+            t("设置未能保存，请重试", "Could not save setting. Please try again.", locale),
+            "error"
+          )
+          onSettled?.()
+        })
+    }
 
     const addSelectField = (
       labelText: string,
@@ -600,40 +973,40 @@ export class BiliShotPlayerController {
       sel.addEventListener("change", () => onChange(sel.value))
       lbl.append(span, sel)
       body.appendChild(lbl)
-    }
-
-    const persist = (patch: Partial<BiliShotSettings>) => {
-      void saveSettings(patch).then((next) => {
-        this.settings = next
-      })
+      return { lbl, sel }
     }
 
     addSelectField(
-      "主按钮左键默认动作",
+      t("点相机时", "Camera click", locale),
       [
-        ["save", "保存到本地"],
-        ["copy", "复制到剪贴板 (PNG)"]
+        ["save", t("保存截图", "Save screenshot", locale)],
+        ["copy", t("复制截图", "Copy screenshot", locale)]
       ],
       this.settings.defaultAction,
       (v) => persist({ defaultAction: v as DefaultAction })
     )
 
-    addSelectField(
-      "默认保存格式",
-      [
-        ["png", "PNG (无损)"],
-        ["jpeg", "JPG (轻量高画质)"]
-      ],
-      this.settings.defaultFormat,
-      (v) => persist({ defaultFormat: v as ImageFormat })
-    )
-
     const qField = document.createElement("label")
     qField.className = "bs-field"
+    qField.hidden = this.settings.defaultFormat !== "jpeg"
+
+    addSelectField(
+      t("默认保存格式", "Default file format", locale),
+      [
+        ["png", t("清晰图片 (PNG)", "Crisp image (PNG)", locale)],
+        ["jpeg", t("较小图片 (JPG)", "Smaller image (JPG)", locale)]
+      ],
+      this.settings.defaultFormat,
+      (v) => {
+        qField.hidden = v !== "jpeg"
+        persist({ defaultFormat: v as ImageFormat })
+      }
+    )
+
     const qLabel = document.createElement("span")
     qLabel.className = "bs-field-label"
     const qTitle = document.createElement("span")
-    qTitle.textContent = "JPG 压缩质量"
+    qTitle.textContent = t("JPG 画质（越高文件越大）", "JPG quality (higher = larger file)", locale)
     const qStrong = document.createElement("strong")
     qStrong.textContent = `${this.settings.jpegQuality}%`
     qLabel.append(qTitle, qStrong)
@@ -653,11 +1026,11 @@ export class BiliShotPlayerController {
     body.appendChild(qField)
 
     addSelectField(
-      "文件名模板",
+      t("文件名包含", "Filename includes", locale),
       [
-        ["{title}_{time}", "{title}_{time}（推荐）"],
-        ["{bvid}_{time}", "{bvid}_{time}"],
-        ["bilibili_{timestamp}", "bilibili_{timestamp}"]
+        ["{title}_{time}", t("标题和播放时间（推荐）", "Video title & time (Recommended)", locale)],
+        ["{bvid}_{time}", t("视频编号和播放时间", "Video ID & time", locale)],
+        ["bilibili_{timestamp}", t("截图日期时间", "Capture date & time", locale)]
       ],
       this.settings.filenameTemplate,
       (v) => persist({ filenameTemplate: v as FilenameTemplate })
@@ -678,22 +1051,27 @@ export class BiliShotPlayerController {
       span.textContent = labelText
       lbl.append(input, span)
       body.appendChild(lbl)
+      return input
     }
-
-    addCheckbox(
-      "启用快捷键（输入框聚焦时自动屏蔽）",
-      this.settings.shortcutsEnabled,
-      (v) => persist({ shortcutsEnabled: v })
-    )
 
     const kbdBox = document.createElement("div")
     kbdBox.className = "bs-shortcut-box"
+    kbdBox.style.opacity = this.settings.shortcutsEnabled ? "1" : "0.45"
+
+    addCheckbox(
+      t("启用快捷键（输入文字时不触发）", "Enable shortcuts (paused while typing)", locale),
+      this.settings.shortcutsEnabled,
+      (v) => {
+        kbdBox.style.opacity = v ? "1" : "0.45"
+        persist({ shortcutsEnabled: v })
+      }
+    )
+
     for (const line of [
-      "Alt+S：截屏保存",
-      "Alt+C：复制剪贴板",
-      "Shift+S：加入字幕叠图",
-      "Shift+Enter：复制长图并清空",
-      "Alt+X：开关切片条"
+      `${keys.saveShot} · ${t("保存截图", "Save screenshot", locale)}`,
+      `${keys.copyShot} · ${t("复制截图", "Copy screenshot", locale)}`,
+      `${keys.addStitch} · ${t("加入长图", "Add to stitch", locale)}`,
+      `${keys.openClip} · ${t("保存片段", "Save clip", locale)}`
     ]) {
       const s = document.createElement("span")
       s.textContent = line
@@ -701,16 +1079,44 @@ export class BiliShotPlayerController {
     }
     body.appendChild(kbdBox)
 
+    const subStyleSelRef: { sel?: HTMLSelectElement; note?: HTMLDivElement } = {}
     addCheckbox(
-      "单帧截屏时叠加 B 站外挂 CC 字幕",
+      t("截图带上播放器字幕", "Include player subtitles", locale),
       this.settings.includeExternalSubtitle,
-      (v) => persist({ includeExternalSubtitle: v })
+      (v) => {
+        if (subStyleSelRef.sel) subStyleSelRef.sel.disabled = !v
+        if (subStyleSelRef.note) subStyleSelRef.note.hidden = v
+        persist({ includeExternalSubtitle: v })
+      }
     )
+
+    const subStyleField = addSelectField(
+      t("字幕外观", "Subtitle style", locale),
+      [
+        ["outline", t("白字描边", "White text with outline", locale)],
+        ["capsule", t("深色底", "Dark pill background", locale)]
+      ],
+      this.settings.subtitleRenderStyle,
+      (v) => persist({ subtitleRenderStyle: v as SubtitleRenderStyle })
+    )
+    subStyleField.sel.disabled = !this.settings.includeExternalSubtitle
+    const subDisabledNote = document.createElement("div")
+    subDisabledNote.className = "bs-sub-note"
+    subDisabledNote.textContent = t(
+      "先开启「截图带上播放器字幕」，再调整字幕外观",
+      "Turn on \"Include player subtitles\" first to change style",
+      locale
+    )
+    subDisabledNote.hidden = this.settings.includeExternalSubtitle
+    subStyleField.lbl.appendChild(subDisabledNote)
+    subStyleSelRef.sel = subStyleField.sel
+    subStyleSelRef.note = subDisabledNote
 
     modal.append(header, body)
     backdrop.appendChild(modal)
     root.appendChild(backdrop)
     this.settingsModalEl = backdrop
+    closeBtn.focus()
   }
 
   private triggerDefaultAction(): void {
@@ -722,9 +1128,10 @@ export class BiliShotPlayerController {
   }
 
   private async captureAndSave(format: ImageFormat): Promise<void> {
+    const locale = getUiLocale()
     const video = this.findVideo()
     if (!video) {
-      this.showToast("未找到视频播放器", "error")
+      this.showToast(t("等画面出现后，再截图", "Wait for the video frame to appear, then capture.", locale), "error")
       return
     }
     try {
@@ -742,20 +1149,25 @@ export class BiliShotPlayerController {
         format
       })
       downloadBlob(blob, filename)
-      const fmtLabel = format === "jpeg" ? `JPG ${this.settings.jpegQuality}%` : "PNG"
       this.showToast(
-        `✓ 已保存原画 ${fmtLabel} (${captured.width}×${captured.height})`,
-        "success"
+        t(`截图已交给浏览器保存：${filename}`, `Sent screenshot to browser downloads: ${filename}`, locale),
+        "success",
+        {
+          detail: `${captured.width}×${captured.height} · ${format.toUpperCase()}`
+        }
       )
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : "截屏保存失败", "error")
+      const friendly = toFriendlyImageError(err, "capture", locale)
+      this.showToast(friendly.summary, "error", { detail: friendly.detail })
     }
   }
 
   private captureAndCopy(): void {
+    const locale = getUiLocale()
+    const keys = getPlatformKeys()
     const video = this.findVideo()
     if (!video) {
-      this.showToast("未找到视频播放器", "error")
+      this.showToast(t("等画面出现后，再截图", "Wait for the video frame to appear, then capture.", locale), "error")
       return
     }
     try {
@@ -763,29 +1175,79 @@ export class BiliShotPlayerController {
         overlaySubtitle: this.settings.includeExternalSubtitle,
         subtitleStyle: this.settings.subtitleRenderStyle
       })
+      const meta = getVideoMetadata()
       const pngBlobPromise = canvasToBlob(captured.canvas, "png")
-      void copyPngPromiseToClipboard(pngBlobPromise)
-        .then(() => {
-          this.showToast(
-            `✓ 已复制原画到剪贴板 (${captured.width}×${captured.height})`,
-            "success"
-          )
-        })
-        .catch((err) => {
-          this.showToast(
-            err instanceof Error ? err.message : "复制到剪贴板失败，请改用保存 PNG",
-            "error"
-          )
-        })
+
+      const saveCapturedFrame = () => {
+        void pngBlobPromise
+          .then((blob) => {
+            const filename = buildScreenshotFilename({
+              template: this.settings.filenameTemplate,
+              title: meta.title,
+              bvid: meta.bvid,
+              currentTimeSec: captured.currentTimeSec,
+              format: "png"
+            })
+            downloadBlob(blob, filename)
+            this.showToast(
+              t(`截图已交给浏览器保存：${filename}`, `Sent screenshot to browser downloads: ${filename}`, locale),
+              "success"
+            )
+          })
+          .catch((e) => {
+            const f = toFriendlyImageError(e, "capture", locale)
+            this.showToast(f.summary, "error", { detail: f.detail })
+          })
+      }
+
+      const tryCopyCapturedFrame = () => {
+        void copyPngPromiseToClipboard(pngBlobPromise)
+          .then(() => {
+            this.showToast(
+              t(`已复制截图，按 ${keys.paste} 粘贴`, `Screenshot copied. Press ${keys.paste} to paste`, locale),
+              "success"
+            )
+          })
+          .catch((err) => {
+            const friendly = toFriendlyImageError(err, "copy", locale)
+            // Persistent actionable failure toast reusing the EXACT already-captured frame!
+            this.showToast(friendly.summary, "error", {
+              persistent: true,
+              detail: friendly.detail,
+              actions: [
+                {
+                  label: t("重试", "Retry", locale),
+                  onClick: () => tryCopyCapturedFrame()
+                },
+                {
+                  label: t("另存图片", "Save image", locale),
+                  primary: true,
+                  onClick: () => saveCapturedFrame()
+                }
+              ]
+            })
+          })
+      }
+
+      tryCopyCapturedFrame()
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : "截屏失败", "error")
+      const friendly = toFriendlyImageError(err, "capture", locale)
+      this.showToast(friendly.summary, "error", { detail: friendly.detail })
     }
   }
 
   private handleFullscreenChange(): void {
-    this.closeMicroMenu()
+    this.closeMicroMenu(false)
     if (this.overlayHost) {
       this.ensureOverlayRoot()
+    }
+    // Flush any queued toasts once exiting native <video> fullscreen
+    if (!this.isNativeVideoFullscreen() && this.pendingNativeFsToasts.length > 0) {
+      const queued = [...this.pendingNativeFsToasts]
+      this.pendingNativeFsToasts = []
+      for (const item of queued) {
+        this.showToast(item.message, item.variant, item.options)
+      }
     }
   }
 
@@ -798,16 +1260,29 @@ export class BiliShotPlayerController {
     ) {
       return
     }
-    this.closeMicroMenu()
+    this.closeMicroMenu(false)
+  }
+
+  private hasPlayerShortcutContext(e: KeyboardEvent): boolean {
+    const active = document.activeElement
+    if (!active || active === document.body || active === document.documentElement) {
+      return true
+    }
+    const container = this.findPlayerContainer()
+    if (container && container.contains(active)) return true
+    if (this.overlayHost && (active === this.overlayHost || e.composedPath().includes(this.overlayHost))) {
+      return true
+    }
+    return false
   }
 
   private handleWindowKeydown(e: KeyboardEvent): void {
-    // P0-2 & P1-8: Require trusted user keystrokes, ignore IME composition and key auto-repeat
     if (!e.isTrusted || e.isComposing || e.repeat) return
     if (isEditableEvent(e)) return
     if (this.stitchController.isModalOpen() || this.settingsModalEl) return
     if (!this.findVideo()) return
     if (!this.settings.shortcutsEnabled) return
+    if (!this.hasPlayerShortcutContext(e)) return
 
     if (
       this.clipController.isOpen() &&
@@ -829,21 +1304,6 @@ export class BiliShotPlayerController {
         this.clipController.setEndToCurrent()
         return
       }
-    }
-
-    // Shift+Enter -> One-key copy stitched long image & auto-clear queue (if unchanged)
-    if (
-      e.shiftKey &&
-      !e.altKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      e.key === "Enter" &&
-      this.stitchController.hasFrames()
-    ) {
-      e.preventDefault()
-      e.stopPropagation()
-      this.stitchController.copyCurrentStitch({ clearAfter: true })
-      return
     }
 
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyS") {
@@ -894,7 +1354,8 @@ export class BiliShotPlayerController {
       window.clearInterval(this.routePollTimer)
       this.routePollTimer = null
     }
-    this.closeMicroMenu()
+    this.closeMicroMenu(false)
+    this.onboardTipEl?.remove()
     this.settingsModalEl?.remove()
     this.stitchController.destroy()
     this.clipController.destroy()

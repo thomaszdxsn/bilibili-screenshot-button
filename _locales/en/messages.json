@@ -4,7 +4,7 @@
     "description": "Extension name in English"
   },
   "extensionDescription": {
-    "message": "Capture crisp PNG/JPG frames, copy to clipboard, stitch subtitle collages, and clip short segments on Bilibili. 100% local.",
+    "message": "Take screenshots, turn subtitles into a single image, and save short clips from public Bilibili videos on your device.",
     "description": "Extension description in English"
   }
 }

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BiliShot 按需权限说明</title>
+    <title>BiliShot</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -12,7 +12,8 @@
         --text: #0f172a;
         --muted: #475569;
         --border: #e2e8f0;
-        --accent: #fb7299;
+        --accent: #d93b6a;
+        --accent-text: #ffffff;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -20,7 +21,9 @@
           --card: #181c26;
           --text: #f1f5f9;
           --muted: #94a3b8;
-          --border: rgba(255, 255, 255, 0.12);
+          --border: rgba(255, 255, 255, 0.14);
+          --accent: #fb7299;
+          --accent-text: #11141b;
         }
       }
       * {
@@ -47,29 +50,38 @@
       h1 {
         margin: 0;
         font-size: 16px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
+        line-height: 1.3;
       }
       p {
         margin: 0;
         color: var(--muted);
         font-size: 13px;
       }
-      ul {
-        margin: 0;
-        padding-left: 18px;
+      details {
+        font-size: 12px;
         color: var(--muted);
-        font-size: 12.5px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 10px;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--text);
+      }
+      details ul {
+        margin: 8px 0 0;
+        padding-left: 18px;
         display: flex;
         flex-direction: column;
         gap: 4px;
       }
       .actions {
         display: flex;
+        flex-wrap: wrap;
         justify-content: flex-end;
-        gap: 10px;
-        margin-top: 6px;
+        gap: 8px;
+        margin-top: 4px;
       }
       button {
         border-radius: 8px;
@@ -84,30 +96,32 @@
       button.primary {
         background: var(--accent);
         border-color: var(--accent);
-        color: #fff;
+        color: var(--accent-text);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
       }
       .status {
         font-size: 12px;
-        color: #ef4444;
+        color: #dc2626;
         min-height: 16px;
       }
     </style>
   </head>
   <body>
     <div class="card">
-      <h1>✂️ 公开视频短片段按需授权</h1>
-      <p>
-        为实现无损快速导出 MP4 片段，BiliShot 需要按需申请以下可选权限（仅在您主动触发片段截取时使用）：
-      </p>
-      <ul>
-        <li>访问 B 站视频分片域名（<code>*.bilivideo.com</code> / <code>*.bilivideo.cn</code> / <code>*.hdslb.com</code>），仅按 Byte-Range 拉取您选中的短片段</li>
-        <li>补齐当前扩展请求的防盗链 Referer 头，100% 在本地封装 MP4，不上传任何数据</li>
-        <li>若您暂不授权，仍可继续使用原画截屏、字幕叠图，或切换至零权限的「本地播放录制 (WebM)」模式</li>
-      </ul>
-      <div class="status" id="status"></div>
+      <h1 id="permTitle"></h1>
+      <p id="permBody"></p>
+      <details>
+        <summary id="detailsSummary"></summary>
+        <ul id="detailsList"></ul>
+      </details>
+      <div class="status" id="status" role="alert"></div>
       <div class="actions">
-        <button type="button" id="denyBtn">暂不授权</button>
-        <button type="button" id="grantBtn" class="primary">授权并继续</button>
+        <button type="button" id="recordBtn" hidden></button>
+        <button type="button" id="denyBtn"></button>
+        <button type="button" id="grantBtn" class="primary"></button>
       </div>
     </div>
     <script src="permission.js"></script>

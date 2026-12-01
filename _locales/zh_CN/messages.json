@@ -4,7 +4,7 @@
     "description": "Extension name in Simplified Chinese"
   },
   "extensionDescription": {
-    "message": "哔哩哔哩播放器增强工具：一键原画 PNG/JPG 截屏与剪贴板复制、电影感字幕叠图拼接，以及公开视频短片段本地截取，100% 本地处理无广告。",
+    "message": "在 B 站一键截图、把多句台词拼成长图、保存公开视频的小片段。图片和视频都在你的设备上生成。",
     "description": "Extension description in Simplified Chinese"
   }
 }

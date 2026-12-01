@@ -222,9 +222,7 @@ export async function recordVideoClip(
 
   // Fast-fail before seeking if browser lacks MP4 MediaRecorder entirely
   if (!pickSupportedRecorderMime(true) && !pickSupportedRecorderMime(false)) {
-    throw new Error(
-      "当前浏览器不支持可验证精确时长的 MP4 本地录制（请升级至 Chrome 126+ 或使用 DASH 切片模式）"
-    )
+    throw new Error("这个浏览器无法录制视频，可更新 Chrome 或尝试快速保存")
   }
 
   const wasPaused = video.paused
@@ -277,9 +275,7 @@ export async function recordVideoClip(
       resources.stream.getAudioTracks().some((t) => t.readyState === "live")
     const mimeType = pickSupportedRecorderMime(hasLiveAudio)
     if (!mimeType) {
-      throw new Error(
-        "当前浏览器不支持可验证精确时长的 MP4 本地录制（请升级至 Chrome 126+ 或使用 DASH 切片模式）"
-      )
+      throw new Error("这个浏览器无法录制视频，可更新 Chrome 或尝试快速保存")
     }
 
     const result = await new Promise<ClipResult>((resolve, reject) => {
@@ -445,9 +441,9 @@ export async function recordVideoClip(
         onProgress?.({
           phase: "record",
           percent: pct,
-          message: `本地录制中 (${Math.min(mediaElapsedSec, requestedRangeSec).toFixed(
-            1
-          )}s / ${requestedRangeSec.toFixed(1)}s)...`
+          message: `正在播放并录制：第 ${Math.round(
+            Math.min(mediaElapsedSec, requestedRangeSec)
+          )} 秒，共 ${Math.round(requestedRangeSec)} 秒`
         })
 
         if (

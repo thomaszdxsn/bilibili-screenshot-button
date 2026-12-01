@@ -30,19 +30,87 @@ export const OVERLAY_SHADOW_CSS = `
 }
 
 .bs-toast {
-  background: rgba(18, 21, 28, 0.92);
+  background: rgba(18, 21, 28, 0.94);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   color: #f8fafc;
   padding: 9px 14px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
   font-size: 13px;
   font-weight: 500;
   opacity: 0;
   transform: translateY(-6px);
   transition: opacity 0.18s ease, transform 0.18s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bs-toast.interactive {
+  pointer-events: auto;
+}
+
+.bs-toast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bs-toast-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bs-toast-btn {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bs-toast-btn.primary {
+  background: #d93b6a;
+  border-color: #d93b6a;
+  color: #ffffff;
+}
+
+.bs-toast-btn:hover {
+  filter: brightness(1.08);
+}
+
+.bs-toast-close {
+  border: none;
+  background: transparent;
+  color: rgba(226, 232, 240, 0.72);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 13px;
+}
+
+.bs-toast-detail {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.bs-toast-detail summary {
+  cursor: pointer;
+  color: #94a3b8;
+}
+
+.bs-toast-detail pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .bs-toast.visible {
@@ -63,20 +131,60 @@ export const OVERLAY_SHADOW_CSS = `
   border-color: rgba(56, 189, 248, 0.45);
 }
 
-/* Micro-menu above player button */
+/* One-time gentle onboarding tip above split control button */
+.bs-onboard-tip {
+  position: fixed;
+  background: rgba(20, 22, 29, 0.96);
+  color: #f8fafc;
+  border: 1px solid rgba(251, 114, 153, 0.55);
+  border-radius: 9px;
+  padding: 8px 11px;
+  font-size: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  pointer-events: auto;
+  z-index: 82;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 290px;
+}
+
+.bs-onboard-tip button {
+  border: none;
+  background: #d93b6a;
+  color: #fff;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* Micro-menu above player button (with continuous bottom hover bridge) */
 .bs-micro-menu {
   position: fixed;
-  min-width: 228px;
-  background: rgba(20, 22, 29, 0.95);
+  min-width: 236px;
+  background: rgba(20, 22, 29, 0.96);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 10px;
   padding: 6px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
   pointer-events: auto;
   z-index: 80;
   user-select: none;
+}
+
+.bs-micro-menu::after {
+  content: "";
+  position: absolute;
+  left: -8px;
+  right: -8px;
+  bottom: -18px;
+  height: 18px;
+  background: transparent;
 }
 
 .bs-menu-item {
@@ -251,14 +359,14 @@ export const OVERLAY_SHADOW_CSS = `
 }
 
 .bs-cap-btn.primary {
-  background: #fb7299;
-  border-color: #fb7299;
-  color: #fff;
+  background: #d93b6a;
+  border-color: #d93b6a;
+  color: #ffffff;
   font-weight: 600;
 }
 
 .bs-cap-btn.primary:hover:not(:disabled) {
-  background: #f55c88;
+  background: #c5305c;
 }
 
 .bs-cap-btn.recording {
@@ -601,7 +709,7 @@ export const OVERLAY_SHADOW_CSS = `
   height: 3px;
   background: #ef4444;
   cursor: ns-resize;
-  opacity: 0;
+  opacity: 0.78;
   transition: opacity 0.14s ease;
   z-index: 8;
 }
@@ -611,8 +719,8 @@ export const OVERLAY_SHADOW_CSS = `
   position: absolute;
   left: 0;
   right: 0;
-  top: -8px;
-  bottom: -8px;
+  top: -9px;
+  bottom: -9px;
 }
 
 .bs-seam-handle.top {
@@ -623,20 +731,22 @@ export const OVERLAY_SHADOW_CSS = `
   bottom: 0;
 }
 
-.bs-wysiwyg-slice:hover .bs-seam-handle {
-  opacity: 0.92;
+.bs-wysiwyg-slice:hover .bs-seam-handle,
+.bs-seam-handle:focus-visible {
+  opacity: 1;
 }
 
 .bs-seam-handle span {
   position: absolute;
   right: 10px;
   top: 3px;
-  background: #ef4444;
+  background: #dc2626;
   color: #fff;
-  font-size: 10px;
-  padding: 0 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 7px;
   border-radius: 3px;
-  line-height: 16px;
+  line-height: 17px;
   pointer-events: none;
 }
 
@@ -976,5 +1086,268 @@ export const OVERLAY_SHADOW_CSS = `
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 4px 10px;
+}
+
+/* Focus visibility & high-contrast primary buttons */
+.bs-btn.primary {
+  background: #d93b6a;
+  border-color: #d93b6a;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.bs-btn.primary:hover:not(:disabled) {
+  background: #c5305c;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+/* Compact Stitch Counter Pill (when Clip Bar is active -> single primary panel) */
+.bs-stitch-compact-badge {
+  position: absolute;
+  right: 16px;
+  top: 56px;
+  pointer-events: auto;
+  z-index: 66;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(18, 21, 28, 0.92);
+  color: #f8fafc;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+/* Recent CC Subtitles Picker inside Stitch Capsule */
+.bs-cc-recent-panel {
+  width: 260px;
+  max-height: 170px;
+  overflow-y: auto;
+  background: rgba(18, 21, 28, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bs-cc-recent-item {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #f1f5f9;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bs-cc-recent-item:hover {
+  background: rgba(217, 59, 106, 0.28);
+}
+
+.bs-cc-recent-ts {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+
+.bs-cc-recent-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Presets row (M2 Workbench & M3 Clip Bar) */
+.bs-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bs-preset-btn {
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.bs-preset-btn.active,
+.bs-preset-btn:hover:not(:disabled) {
+  background: rgba(217, 59, 106, 0.28);
+  border-color: rgba(251, 114, 153, 0.65);
+  color: #ffffff;
+}
+
+/* M3 Visual Dual-Handle Range Slider */
+.bs-range-slider {
+  position: relative;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  user-select: none;
+  touch-action: none;
+  padding: 0 8px;
+}
+
+.bs-range-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.bs-range-selection {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #d93b6a, #38bdf8);
+  cursor: grab;
+}
+
+.bs-range-selection:active {
+  cursor: grabbing;
+}
+
+.bs-range-playhead {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  background: #f8fafc;
+  pointer-events: none;
+  border-radius: 2px;
+}
+
+.bs-range-thumb {
+  position: absolute;
+  top: 50%;
+  width: 16px;
+  height: 22px;
+  margin-left: -8px;
+  transform: translateY(-50%);
+  border-radius: 5px;
+  border: 2px solid #ffffff;
+  background: #d93b6a;
+  cursor: ew-resize;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  padding: 0;
+}
+
+.bs-range-thumb:hover:not(:disabled) {
+  background: #fb7299;
+}
+
+.bs-inline-field-err {
+  font-size: 11px;
+  color: #fca5a5;
+  margin-left: 4px;
+}
+
+.bs-progress-fill.indeterminate {
+  width: 40% !important;
+  animation: bs-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes bs-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+.bs-clip-details {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.bs-clip-details summary {
+  cursor: pointer;
+}
+
+.bs-clip-details pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.bs-sub-note {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-top: 4px;
+}
+
+.bs-mini-preview-card-btn {
+  display: block;
+  width: 214px;
+  padding: 0;
+  text-align: left;
+  background: rgba(18, 21, 28, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  cursor: pointer;
+  color: inherit;
+}
+
+.bs-mini-preview-card-btn:hover {
+  border-color: rgba(251, 114, 153, 0.72);
+}
+
+.bs-slice-focus-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 18, 24, 0.85);
+  color: #e2e8f0;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+@media (max-width: 720px) {
+  .bs-clip-bar {
+    bottom: 54px;
+    padding: 9px 10px;
+    gap: 7px;
+  }
+  .bs-stitch-capsule-wrap {
+    right: 8px;
+    bottom: 56px;
+  }
+  .bs-mini-preview-card-btn {
+    width: 176px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bs-toast,
+  .bs-seam-handle,
+  .bs-progress-fill,
+  .bs-cap-btn.recording {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 `

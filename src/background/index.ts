@@ -128,11 +128,17 @@ if (chrome.permissions?.onRemoved) {
 }
 
 // ---- Per-Waiter Single-Flight Permission Consent Popup ----
+interface PermissionFlightResult {
+  granted: boolean
+  reason?: string
+  preferRecorder?: boolean
+}
+
 interface PermissionFlight {
   flightId: string
   requestId: string
   windowId?: number
-  waiters: Map<string, (result: { granted: boolean; reason?: string }) => void>
+  waiters: Map<string, (result: PermissionFlightResult) => void>
   cleanup: () => void
 }
 
@@ -140,7 +146,7 @@ let activePermissionFlight: PermissionFlight | null = null
 
 function settlePermissionFlight(
   expectedFlightId: string,
-  result: { granted: boolean; reason?: string }
+  result: PermissionFlightResult
 ): void {
   const flight = activePermissionFlight
   if (!flight || flight.flightId !== expectedFlightId) return
@@ -152,10 +158,10 @@ function settlePermissionFlight(
   flight.waiters.clear()
 }
 
-async function requestPermissionSingleFlight(waiterId: string): Promise<{
-  granted: boolean
-  reason?: string
-}> {
+async function requestPermissionSingleFlight(
+  waiterId: string,
+  canRecord = false
+): Promise<PermissionFlightResult> {
   if (await hasClipPermissions()) {
     return { granted: true }
   }
@@ -172,7 +178,9 @@ async function requestPermissionSingleFlight(waiterId: string): Promise<{
 
   const flightId = `flt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const requestId = `perm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-  const url = chrome.runtime.getURL(`permission.html?req=${encodeURIComponent(requestId)}`)
+  const url = chrome.runtime.getURL(
+    `permission.html?req=${encodeURIComponent(requestId)}${canRecord ? "&canRecord=1" : ""}`
+  )
 
   return new Promise((resolve) => {
     const onWindowRemoved = (closedId: number) => {
@@ -189,7 +197,7 @@ async function requestPermissionSingleFlight(waiterId: string): Promise<{
       }
     }
 
-    const waiters = new Map<string, (result: { granted: boolean; reason?: string }) => void>()
+    const waiters = new Map<string, (result: PermissionFlightResult) => void>()
     waiters.set(waiterId, resolve)
 
     const flight: PermissionFlight = {
@@ -207,7 +215,7 @@ async function requestPermissionSingleFlight(waiterId: string): Promise<{
       .create({
         url,
         type: "popup",
-        width: 440,
+        width: 460,
         height: 360,
         focused: true
       })
@@ -337,7 +345,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       typeof message.waiterId === "string" && message.waiterId.length > 0
         ? message.waiterId
         : `w_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-    requestPermissionSingleFlight(waiterId)
+    const canRecord = message.canRecord === true
+    requestPermissionSingleFlight(waiterId, canRecord)
       .then((res) => sendResponse(res))
       .catch((err) =>
         sendResponse({
@@ -380,6 +389,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((actuallyGranted) => {
         settlePermissionFlight(capturedFlightId, {
           granted: actuallyGranted,
+          preferRecorder: !actuallyGranted && message.preferRecorder === true,
           reason: actuallyGranted
             ? undefined
             : typeof message.reason === "string"

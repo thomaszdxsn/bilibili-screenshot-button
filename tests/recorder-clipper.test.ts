@@ -1,11 +1,12 @@
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import {
   measureMp4DurationSec,
-  parseMp4Duration
+  parseMp4Duration,
+  rationalExceedsSeconds
 } from "../src/core/clipper/mp4-duration"
 import {
   pickSupportedRecorderMime,
@@ -84,16 +85,28 @@ function mp4FullBox(type: string, version: number, flags: number, body: Uint8Arr
 
 /**
  * Builds a minimal spec-valid fragmented MP4 (ftyp + moov + moof + mdat) whose
- * `trun` sample durations sum to `durationMs` milliseconds (timescale=1000).
+ * `trun` sample durations sum to `durationMs` milliseconds (timescale=1000) and
+ * whose sample byte ranges land strictly inside `mdat` payload.
  */
-function buildValidSyntheticFmp4(durationMs: number): Uint8Array {
+function buildValidSyntheticFmp4(
+  durationMs: number,
+  options?: {
+    tfdtMs?: number
+    explicitZeroDur?: boolean
+    emptyMdatPayload?: boolean
+    shortenMdatPayloadBy?: number
+    openEndedMdat?: boolean
+    elstEmptyDelayMs?: number
+    omitMvhdDur?: boolean
+  }
+): Uint8Array {
   const ftypPayload = new Uint8Array(12)
   ftypPayload.set([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d])
   const ftyp = mp4Box("ftyp", ftypPayload)
 
   const mvhdBody = new Uint8Array(16)
   new DataView(mvhdBody.buffer).setUint32(8, 1000, false) // timescale = 1000
-  new DataView(mvhdBody.buffer).setUint32(12, 0, false) // empty_moov duration = 0
+  new DataView(mvhdBody.buffer).setUint32(12, options?.omitMvhdDur ? 0 : 0, false)
   const mvhd = mp4FullBox("mvhd", 0, 0, mvhdBody)
 
   const tkhdBody = new Uint8Array(12)
@@ -104,40 +117,73 @@ function buildValidSyntheticFmp4(durationMs: number): Uint8Array {
   new DataView(mdhdBody.buffer).setUint32(8, 1000, false) // timescale = 1000
   const mdhd = mp4FullBox("mdhd", 0, 0, mdhdBody)
   const mdia = mp4Box("mdia", mdhd)
-  const trak = mp4Box("trak", concatBytes([tkhd, mdia]))
+
+  const trakParts: Uint8Array[] = [tkhd]
+  if (options?.elstEmptyDelayMs && options.elstEmptyDelayMs > 0) {
+    // 2 v0 elst entries: [empty edit delay, normal 1x edit segment_duration=0 media_time=0]
+    const elstBody = new Uint8Array(4 + 2 * 12)
+    const ev = new DataView(elstBody.buffer)
+    ev.setUint32(0, 2, false)
+    ev.setUint32(4, options.elstEmptyDelayMs, false)
+    ev.setInt32(8, -1, false)
+    ev.setInt16(12, 1, false)
+    ev.setInt16(14, 0, false)
+    ev.setUint32(16, 0, false)
+    ev.setInt32(20, 0, false)
+    ev.setInt16(24, 1, false)
+    ev.setInt16(26, 0, false)
+    trakParts.push(mp4Box("edts", mp4FullBox("elst", 0, 0, elstBody)))
+  }
+  trakParts.push(mdia)
+  const trak = mp4Box("trak", concatBytes(trakParts))
 
   const trexBody = new Uint8Array(20)
   new DataView(trexBody.buffer).setUint32(0, 1, false) // trackId = 1
-  new DataView(trexBody.buffer).setUint32(8, 0, false)
   const trex = mp4FullBox("trex", 0, 0, trexBody)
   const mvex = mp4Box("mvex", trex)
 
   const moov = mp4Box("moov", concatBytes([mvhd, trak, mvex]))
 
+  // tfhd with default-base-is-moof (0x020000)
   const tfhdBody = new Uint8Array(4)
-  new DataView(tfhdBody.buffer).setUint32(0, 1, false) // trackId = 1
-  const tfhd = mp4FullBox("tfhd", 0, 0, tfhdBody)
+  new DataView(tfhdBody.buffer).setUint32(0, 1, false)
+  const tfhd = mp4FullBox("tfhd", 0, 0x020000, tfhdBody)
 
   const tfdtBody = new Uint8Array(4)
-  new DataView(tfdtBody.buffer).setUint32(0, 0, false) // baseMediaDecodeTime = 0
+  new DataView(tfdtBody.buffer).setUint32(0, options?.tfdtMs ?? 0, false)
   const tfdt = mp4FullBox("tfdt", 0, 0, tfdtBody)
 
-  // 2 samples totaling `durationMs`
-  const s1 = Math.floor(durationMs / 2)
-  const s2 = durationMs - s1
-  const trunBody = new Uint8Array(4 + 2 * 8)
-  const tv = new DataView(trunBody.buffer)
-  tv.setUint32(0, 2, false) // sample_count = 2
-  tv.setUint32(4, s1, false)
-  tv.setUint32(8, 4, false)
-  tv.setUint32(12, s2, false)
-  tv.setUint32(16, 4, false)
-  // flags: sample-duration-present (0x100) | sample-size-present (0x200)
-  const trun = mp4FullBox("trun", 0, 0x000300, trunBody)
+  // 2 samples totaling `durationMs`, each 4 bytes -> 8 bytes in mdat payload
+  const s1 = options?.explicitZeroDur ? 0 : Math.floor(durationMs / 2)
+  const s2 = options?.explicitZeroDur ? 0 : durationMs - s1
 
-  const traf = mp4Box("traf", concatBytes([tfhd, tfdt, trun]))
-  const moof = mp4Box("moof", traf)
-  const mdat = mp4Box("mdat", new Uint8Array(8))
+  // trun with data-offset-present (0x000001) | sample-duration-present (0x000100) | sample-size-present (0x000200)
+  const buildTrun = (dataOffset: number) => {
+    const trunBody = new Uint8Array(8 + 2 * 8)
+    const tv = new DataView(trunBody.buffer)
+    tv.setUint32(0, 2, false) // sample_count = 2
+    tv.setInt32(4, dataOffset, false) // signed data_offset from moof start
+    tv.setUint32(8, s1, false)
+    tv.setUint32(12, 4, false)
+    tv.setUint32(16, s2, false)
+    tv.setUint32(20, 4, false)
+    return mp4FullBox("trun", 0, 0x000301, trunBody)
+  }
+
+  // First compute moof size so data_offset points exactly to `moof.byteLength + 8` (mdat payload start)
+  const probeMoof = mp4Box("moof", mp4Box("traf", concatBytes([tfhd, tfdt, buildTrun(0)])))
+  const moof = mp4Box(
+    "moof",
+    mp4Box("traf", concatBytes([tfhd, tfdt, buildTrun(probeMoof.byteLength + 8)]))
+  )
+
+  const mdatPayloadLen = options?.emptyMdatPayload
+    ? 0
+    : Math.max(0, 8 - (options?.shortenMdatPayloadBy ?? 0))
+  const mdat = mp4Box("mdat", new Uint8Array(mdatPayloadLen))
+  if (options?.openEndedMdat) {
+    new DataView(mdat.buffer).setUint32(0, 0, false)
+  }
 
   return concatBytes([ftyp, moov, moof, mdat])
 }
@@ -493,22 +539,34 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
         const filePath = join(dir, `${key}.mp4`)
         writeFileSync(filePath, rec.bytes)
 
-        // 1) Strict FFmpeg decode with zero stderr & exit 0
-        const decodeStderr = execFileSync(
+        // 1) Strict FFmpeg decode asserting BOTH exit status 0 AND empty stderr
+        const decodeProc = spawnSync(
           "ffmpeg",
           ["-v", "error", "-xerror", "-i", filePath, "-map", "0", "-f", "null", "-"],
           { encoding: "utf8" }
         )
-        expect(decodeStderr.trim()).toBe("")
+        expect(decodeProc.status).toBe(0)
+        expect((decodeProc.stderr || "").trim()).toBe("")
 
-        // 2) Exact ffprobe duration matches our pure-TS parseMp4Duration (zero guessing!)
-        const probeSec = Number.parseFloat(
+        // 2) Verify ffprobe stream list (video-only vs AV) AND exact duration match with parseMp4Duration
+        const probeJson = JSON.parse(
           execFileSync(
             "ffprobe",
-            ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", filePath],
+            ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "json", filePath],
             { encoding: "utf8" }
-          ).trim()
-        )
+          )
+        ) as {
+          format?: { duration?: string }
+          streams?: Array<{ codec_type?: string; codec_name?: string }>
+        }
+        const streamTypes = (probeJson.streams ?? []).map((s) => s.codec_type)
+        expect(streamTypes).toContain("video")
+        if (key === "default_av" || key === "vp9_opus_mp4") {
+          expect(streamTypes).toContain("audio")
+        } else {
+          expect(streamTypes).not.toContain("audio")
+        }
+        const probeSec = Number.parseFloat(probeJson.format?.duration || "0")
         const parsed = parseMp4Duration(rec.bytes)
         expect(parsed).not.toBeNull()
         expect(parsed!.fragmentCount).toBeGreaterThanOrEqual(1)
@@ -526,7 +584,7 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
           }).valid
         ).toBe(true)
 
-        // 4) Truncating the final 1 byte MUST fail closed (null -> valid: false)
+        // 4) Truncating the final 1 byte (mfra/mdat physical truncation) MUST fail closed
         const trunc1 = rec.bytes.subarray(0, rec.bytes.length - 1)
         expect(parseMp4Duration(trunc1)).toBeNull()
         expect(
@@ -542,7 +600,52 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
     }
   }, 45_000)
 
-  it("enforces strict <= 300.0s zero-grace fence and 1-byte truncation rejection on real FFmpeg 300.0s & 300.2s fMP4 fixtures", () => {
+  it("enforces unified movie timeline (edts/elst & delayed tracks), mdat payload coverage, explicit-zero rejection, and <= 300.0s zero-grace fence on real FFmpeg fMP4", () => {
+    // 1) Synthetic mdat payload & timeline edge-case checks (Blockers 1 & 2)
+    expect(measureMp4DurationSec(buildValidSyntheticFmp4(300_000, { omitMvhdDur: true }))).toBe(300)
+    const over1ms = parseMp4Duration(buildValidSyntheticFmp4(300_001, { omitMvhdDur: true }))
+    expect(over1ms).not.toBeNull()
+    expect(rationalExceedsSeconds(over1ms!.exactDuration, 300)).toBe(true)
+    expect(
+      verifyRecordedOutputDuration({
+        wallElapsedSec: 1,
+        rawMediaElapsedSec: 1,
+        mediaDurationSec: over1ms!.durationSec
+      }).valid
+    ).toBe(false)
+
+    // Delayed track via non-zero tfdt (299.5s + 1.0s = 300.5s) MUST NOT be zeroed per-track!
+    const delayedTfdt = parseMp4Duration(buildValidSyntheticFmp4(1_000, { tfdtMs: 299_500 }))
+    expect(delayedTfdt).not.toBeNull()
+    expect(delayedTfdt!.durationSec).toBeCloseTo(300.5, 2)
+    expect(
+      verifyRecordedOutputDuration({
+        wallElapsedSec: 1,
+        rawMediaElapsedSec: 1,
+        mediaDurationSec: delayedTfdt!.durationSec
+      }).valid
+    ).toBe(false)
+
+    // Delayed track via `edts/elst` empty edit (299.5s delay + 1.0s media = 300.5s) MUST reject!
+    const delayedElst = parseMp4Duration(
+      buildValidSyntheticFmp4(1_000, { elstEmptyDelayMs: 299_500 })
+    )
+    expect(delayedElst).not.toBeNull()
+    expect(delayedElst!.durationSec).toBeCloseTo(300.5, 2)
+    expect(
+      verifyRecordedOutputDuration({
+        wallElapsedSec: 1,
+        rawMediaElapsedSec: 1,
+        mediaDurationSec: delayedElst!.durationSec
+      }).valid
+    ).toBe(false)
+
+    // Blocker 2: Empty mdat payload, 1-byte shortened mdat payload (valid box length!), open-ended size=0 box, explicit 0 sample_duration -> ALL return null!
+    expect(parseMp4Duration(buildValidSyntheticFmp4(1_000, { emptyMdatPayload: true }))).toBeNull()
+    expect(parseMp4Duration(buildValidSyntheticFmp4(1_000, { shortenMdatPayloadBy: 1 }))).toBeNull()
+    expect(parseMp4Duration(buildValidSyntheticFmp4(1_000, { openEndedMdat: true }))).toBeNull()
+    expect(parseMp4Duration(buildValidSyntheticFmp4(1_000, { explicitZeroDur: true }))).toBeNull()
+
     const hasTools = hasFfmpegAndFfprobe()
     if (process.env.CI) {
       expect(hasTools).toBe(true)
@@ -551,6 +654,69 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
 
     const dir = mkdtempSync(join(tmpdir(), "bilishot-fmp4-300-"))
     try {
+      // 2) Real FFmpeg H.264/AAC fMP4 with 1s video + 299.5s-delayed 1s audio -> ffprobe ~300.5s -> HARD REJECT!
+      const delayedAudioPath = join(dir, "delayed_audio.mp4")
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error", "-y",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=10:d=1.0",
+          "-itsoffset", "299.5",
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+          "-c:v", "libx264", "-preset", "ultrafast",
+          "-c:a", "aac",
+          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+          delayedAudioPath
+        ],
+        { stdio: "ignore" }
+      )
+      const delayedDec = spawnSync(
+        "ffmpeg",
+        ["-v", "error", "-xerror", "-i", delayedAudioPath, "-map", "0", "-f", "null", "-"],
+        { encoding: "utf8" }
+      )
+      expect(delayedDec.status).toBe(0)
+      expect((delayedDec.stderr || "").trim()).toBe("")
+      const delayedAudioBytes = new Uint8Array(readFileSync(delayedAudioPath))
+      const parsedDelayedAudio = parseMp4Duration(delayedAudioBytes)
+      expect(parsedDelayedAudio).not.toBeNull()
+      expect(parsedDelayedAudio!.durationSec).toBeGreaterThan(300.0)
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 1.0,
+          rawMediaElapsedSec: 1.0,
+          mediaDurationSec: parsedDelayedAudio!.durationSec
+        }).valid
+      ).toBe(false)
+
+      // 3) Real FFmpeg delayed video track (299.5s video delay + 1s audio) -> HARD REJECT!
+      const delayedVideoPath = join(dir, "delayed_video.mp4")
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error", "-y",
+          "-itsoffset", "299.5",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=10:d=1.0",
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+          "-c:v", "libx264", "-preset", "ultrafast",
+          "-c:a", "aac",
+          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+          delayedVideoPath
+        ],
+        { stdio: "ignore" }
+      )
+      const parsedDelayedVideo = parseMp4Duration(new Uint8Array(readFileSync(delayedVideoPath)))
+      expect(parsedDelayedVideo).not.toBeNull()
+      expect(parsedDelayedVideo!.durationSec).toBeGreaterThan(300.0)
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 1.0,
+          rawMediaElapsedSec: 1.0,
+          mediaDurationSec: parsedDelayedVideo!.durationSec
+        }).valid
+      ).toBe(false)
+
+      // 4) Real FFmpeg 300.0s fMP4 (empty_moov -> no mvhd/mehd duration) -> PASS
       const f300 = join(dir, "fmp4_300.mp4")
       execFileSync(
         "ffmpeg",
@@ -575,6 +741,7 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
         }).valid
       ).toBe(true)
 
+      // 5) Real FFmpeg 300.2s fMP4 -> HARD REJECT + physical truncation of mfra & mdat + emptied mdat box -> null!
       const f300_2 = join(dir, "fmp4_300_2.mp4")
       execFileSync(
         "ffmpeg",
@@ -600,16 +767,32 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
         }).valid
       ).toBe(false)
 
-      // Truncating 1 byte off 300.2s fMP4 -> strictly null & fail-closed rejected
-      const trunc1 = bytes300_2.subarray(0, bytes300_2.length - 1)
-      expect(parseMp4Duration(trunc1)).toBeNull()
-      expect(
-        verifyRecordedOutputDuration({
-          wallElapsedSec: 299.8,
-          rawMediaElapsedSec: 299.8,
-          mediaDurationSec: measureMp4DurationSec(trunc1)
-        }).valid
-      ).toBe(false)
+      // Physical 1-byte truncation of trailing mfra -> null
+      expect(parseMp4Duration(bytes300_2.subarray(0, bytes300_2.length - 1))).toBeNull()
+
+      // Rebuild file with last mdat payload emptied (keeping valid box length 8!) -> MUST return null!
+      const view300 = new DataView(bytes300_2.buffer, bytes300_2.byteOffset, bytes300_2.byteLength)
+      const rebuiltParts: Uint8Array[] = []
+      let p = 0
+      let emptiedOne = false
+      while (p + 8 <= bytes300_2.length) {
+        const sz = view300.getUint32(p, false)
+        const tp = String.fromCharCode(
+          bytes300_2[p + 4],
+          bytes300_2[p + 5],
+          bytes300_2[p + 6],
+          bytes300_2[p + 7]
+        )
+        if (tp === "mdat" && !emptiedOne) {
+          emptiedOne = true
+          rebuiltParts.push(mp4Box("mdat", new Uint8Array(0)))
+        } else {
+          rebuiltParts.push(bytes300_2.subarray(p, p + sz))
+        }
+        p += sz
+      }
+      expect(emptiedOne).toBe(true)
+      expect(parseMp4Duration(concatBytes(rebuiltParts))).toBeNull()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -785,7 +968,7 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
           endSec: 20,
           nowMs: () => nowClock
         })
-      ).rejects.toThrow("Chrome 126+")
+      ).rejects.toThrow("无法录制视频")
     } finally {
       Object.defineProperty(globalThis, "MediaRecorder", {
         value: origMR,

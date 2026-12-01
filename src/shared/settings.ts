@@ -16,6 +16,7 @@ export interface BiliShotSettings {
   subtitleRenderStyle: SubtitleRenderStyle
   stitchSubtitleHeightPct: number
   stitchBottomOffsetPct: number
+  onboardingTipSeen: boolean
 }
 
 export const DEFAULT_SETTINGS: BiliShotSettings = {
@@ -27,7 +28,8 @@ export const DEFAULT_SETTINGS: BiliShotSettings = {
   includeExternalSubtitle: false,
   subtitleRenderStyle: "outline",
   stitchSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
-  stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT
+  stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
+  onboardingTipSeen: false
 }
 
 export const SETTINGS_STORAGE_KEY = "bilishot_settings_v1"
@@ -104,6 +106,11 @@ export function normalizeSettings(
     )
   )
 
+  const onboardingTipSeen =
+    typeof input.onboardingTipSeen === "boolean"
+      ? input.onboardingTipSeen
+      : DEFAULT_SETTINGS.onboardingTipSeen
+
   return {
     defaultAction,
     defaultFormat,
@@ -113,7 +120,8 @@ export function normalizeSettings(
     includeExternalSubtitle,
     subtitleRenderStyle,
     stitchSubtitleHeightPct,
-    stitchBottomOffsetPct
+    stitchBottomOffsetPct,
+    onboardingTipSeen
   }
 }
 
@@ -137,20 +145,28 @@ export async function loadSettings(): Promise<BiliShotSettings> {
   }
 }
 
-export async function saveSettings(
+export async function saveSettingsStrict(
   patch: Partial<BiliShotSettings>
 ): Promise<BiliShotSettings> {
   const current = await loadSettings()
   const next = normalizeSettings({ ...current, ...patch })
   const area = getLocalStorageArea()
-  if (area) {
-    try {
-      await area.set({ [SETTINGS_STORAGE_KEY]: next })
-    } catch {
-      // ignore quota/context errors cleanly
-    }
+  if (!area) {
+    throw new Error("Storage unavailable")
   }
+  await area.set({ [SETTINGS_STORAGE_KEY]: next })
   return next
+}
+
+export async function saveSettings(
+  patch: Partial<BiliShotSettings>
+): Promise<BiliShotSettings> {
+  try {
+    return await saveSettingsStrict(patch)
+  } catch {
+    const current = await loadSettings()
+    return normalizeSettings({ ...current, ...patch })
+  }
 }
 
 export function subscribeSettings(

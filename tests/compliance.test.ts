@@ -29,7 +29,7 @@ describe("M3 clip compliance guardrails", () => {
     })
     expect(bangumi.allowed).toBe(false)
     expect(bangumi.category).toBe("bangumi")
-    expect(bangumi.reason).toContain("截屏与字幕叠图仍可正常使用")
+    expect(bangumi.reason).toContain("公开投稿")
 
     const cheese = evaluateClipCompliance({
       url: "https://www.bilibili.com/cheese/play/ss9999"

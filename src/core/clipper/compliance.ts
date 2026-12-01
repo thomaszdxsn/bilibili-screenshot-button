@@ -23,7 +23,7 @@ export interface ComplianceCheckResult {
 }
 
 export const COMPLIANCE_BLOCK_MESSAGE =
-  "为遵守平台版权与商店规范，片段截取仅支持普通公开投稿视频；截屏与字幕叠图仍可正常使用"
+  "只能保存公开投稿的片段，这条视频不支持保存。你仍可在支持的视频上截图或做长图"
 
 const PUBLIC_UGC_PATH_PATTERNS = [
   /^\/video\/BV[0-9A-Za-z]+(?:\/|$)/i,
@@ -83,7 +83,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "drm",
-      reason: "检测到受版权保护的加密流，已禁用片段截取；截屏与字幕叠图仍可正常使用"
+      reason: "试看、付费或受保护的视频不能保存片段。你仍可在支持的视频上截图或做长图"
     }
   }
 
@@ -100,7 +100,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "unsupported",
-      reason: "当前页面暂无可播放的公开视频流，请等待播放开始后再试"
+      reason: "还没找到可保存的画面，请等视频开始播放后再试"
     }
   }
 
@@ -128,7 +128,7 @@ export function validateClipRange(
     return { valid: false, durationSec: 0, reason: "起止时间不能为负数" }
   }
   if (endSec <= startSec) {
-    return { valid: false, durationSec: 0, reason: "终点 B 必须大于起点 A" }
+    return { valid: false, durationSec: 0, reason: "结束要晚于开始" }
   }
   const durationSec = endSec - startSec
   if (durationSec < MIN_CLIP_DURATION_SEC) {
@@ -142,7 +142,7 @@ export function validateClipRange(
     return {
       valid: false,
       durationSec,
-      reason: "单次片段截取上限为 5 分钟（05:00），请缩短区间"
+      reason: "保存的片段不能超过 5 分钟，请缩短后重试"
     }
   }
   if (
@@ -151,10 +151,10 @@ export function validateClipRange(
     videoDurationSec > 0
   ) {
     if (startSec >= videoDurationSec) {
-      return { valid: false, durationSec, reason: "起点 A 超出视频总时长" }
+      return { valid: false, durationSec, reason: "开始时间超出了视频总时长" }
     }
     if (endSec > videoDurationSec + DURATION_EPSILON_SEC) {
-      return { valid: false, durationSec, reason: "终点 B 超出视频总时长" }
+      return { valid: false, durationSec, reason: "结束时间超出了视频总时长" }
     }
   }
 
@@ -180,9 +180,7 @@ export function validateActualExportDuration(
     return {
       valid: false,
       durationSec,
-      reason: `对齐关键帧分片后的实际导出时长为 ${Math.ceil(
-        durationSec
-      )} 秒，超过单次 5 分钟（300 秒）上限，请适当缩短区间`
+      reason: `保存时需要多带前后一点，选中的片段超过 5 分钟（300 秒）上限，请稍微缩短`
     }
   }
   return { valid: true, durationSec }

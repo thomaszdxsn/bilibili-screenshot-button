@@ -101,10 +101,20 @@ function createFakeDomNode(tag = "div") {
     textContent: "",
     value: "",
     type: "",
+    id: "",
+    htmlFor: "",
     title: "",
+    hidden: false,
     disabled: false,
+    checked: false,
     isConnected: true,
-    style: {},
+    dataset: {} as Record<string, string>,
+    style: {} as Record<string, string>,
+    classList: {
+      toggle() {},
+      add() {},
+      remove() {}
+    },
     children: [] as unknown[],
     append(...items: unknown[]) {
       ;(this.children as unknown[]).push(...items)
@@ -116,7 +126,10 @@ function createFakeDomNode(tag = "div") {
     replaceChildren(...items: unknown[]) {
       this.children = [...items]
     },
+    setAttribute() {},
+    getAttribute: () => null,
     addEventListener() {},
+    removeEventListener() {},
     remove() {
       this.isConnected = false
     }
@@ -755,7 +768,11 @@ describe("Background independent public UGC verification & strict playurl fail-c
       await new Promise((r) => setTimeout(r, 15))
       await webmController.exportClip(true)
       expect(recorderCalled).toBe(false)
-      expect(mismatchToasts.some((t) => t.includes("不一致"))).toBe(true)
+      expect(
+        mismatchToasts.some(
+          (m) => m.includes("不一致") || m.toLowerCase().includes("does not match")
+        )
+      ).toBe(true)
     } finally {
       Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })

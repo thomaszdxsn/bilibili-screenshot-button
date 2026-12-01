@@ -44,6 +44,7 @@ function concatUint8Arrays(chunks: readonly Uint8Array[]): Uint8Array {
 export interface ClipPermissionStatus {
   granted: boolean
   reason?: string
+  preferRecorder?: boolean
 }
 
 export interface VerifiedPublicMediaGrantResponse {
@@ -149,17 +150,22 @@ export async function checkClipPermissions(): Promise<ClipPermissionStatus> {
 }
 
 export async function requestClipPermissions(
-  waiterId: string
+  waiterId: string,
+  canRecord = false
 ): Promise<ClipPermissionStatus> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage(
-      { type: "BILISHOT_REQUEST_CLIP_PERMISSIONS", waiterId },
+      { type: "BILISHOT_REQUEST_CLIP_PERMISSIONS", waiterId, canRecord },
       (res) => {
         if (chrome.runtime.lastError) {
           resolve({ granted: false, reason: chrome.runtime.lastError.message })
           return
         }
-        resolve({ granted: Boolean(res?.granted), reason: res?.reason })
+        resolve({
+          granted: Boolean(res?.granted),
+          reason: res?.reason,
+          preferRecorder: Boolean(res?.preferRecorder)
+        })
       }
     )
   })
