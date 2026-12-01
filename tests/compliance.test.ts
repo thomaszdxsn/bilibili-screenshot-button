@@ -75,6 +75,14 @@ describe("M3 clip compliance guardrails", () => {
     expect(validateClipRange(50, 40, 600).valid).toBe(false)
     expect(validateClipRange(10, 10.2, 600).valid).toBe(false)
     expect(validateClipRange(-1, 10, 600).valid).toBe(false)
+
+    // U3 IEEE-754 tenths boundary: 8.2 - 7.7 === 0.4999999999999991 in JS, MUST be accepted as 0.5s!
+    expect(validateClipRange(7.7, 8.2, 600)).toEqual({ valid: true, durationSec: 0.5 })
+    expect(validateClipRange(0.2, 0.7, 600)).toEqual({ valid: true, durationSec: 0.5 })
+    // Truly < 0.5s MUST still be rejected
+    expect(validateClipRange(0.2, 0.6, 600)).toMatchObject({ valid: false, reasonCode: "TOO_SHORT" })
+    // 300.0s hard ceiling MUST NEVER be relaxed
+    expect(validateClipRange(0, 300.001, 600)).toMatchObject({ valid: false, reasonCode: "OVER_MAX_DURATION" })
   })
 
   it("enforces 300s ceiling on actual keyframe-aligned export range (P0-3)", () => {

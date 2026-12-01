@@ -372,6 +372,22 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
     expect(hasChinese(en503.summary)).toBe(false)
     expect(en503.summary.toLowerCase()).toContain("try again")
 
+    // U8 Round 9: English `detail` (View details) MUST also have zero Chinese even when raw error is Chinese!
+    const en503FromZh = toFriendlyClipError(
+      "公开播放流核验失败 (HTTP 503)，请稍后重试",
+      "en",
+      "NETWORK_ERROR"
+    )
+    expect(hasChinese(en503FromZh.summary)).toBe(false)
+    expect(en503FromZh.detail).toBeDefined()
+    expect(hasChinese(en503FromZh.detail!)).toBe(false)
+    expect(en503FromZh.detail).toContain("HTTP 503")
+
+    const enImgFromZh = toFriendlyImageError(new Error("视频画面尚未加载完成，请稍候再试"), "capture", "en")
+    expect(hasChinese(enImgFromZh.summary)).toBe(false)
+    expect(enImgFromZh.detail).toBeDefined()
+    expect(hasChinese(enImgFromZh.detail!)).toBe(false)
+
     // U2: resolvePlayerSubtitleRoot climbs from <video> to .bpx-player-container
     const fakeContainer = { id: "player-container" } as unknown as Element
     const fakeVideo = {

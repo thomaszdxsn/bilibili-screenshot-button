@@ -150,6 +150,8 @@ export class StitchWorkbenchController {
   private compactMode = false
   private modalOpen = false
   private modalReturnFocusEl: HTMLElement | null = null
+  private modalReturnFocusRole: string | null = null
+  private modalKeydownCleanup: (() => void) | null = null
 
   // Undo buffers (1-step clear/delete undo + 1-step workbench edit undo)
   private undoClearedSnapshot: ClearedUndoSnapshot | null = null
@@ -654,7 +656,7 @@ export class StitchWorkbenchController {
     }
   }
 
-  public openWorkbench(): void {
+  public openWorkbench(triggerRole?: string): void {
     const locale = getUiLocale()
     if (!this.requestExpandPrimaryPanel()) {
       this.compactMode = true
@@ -674,16 +676,26 @@ export class StitchWorkbenchController {
       )
       return
     }
-    this.modalReturnFocusEl =
+    const activeEl =
       (this.deps.getOverlayRoot().activeElement as HTMLElement | null) ??
       (document.activeElement as HTMLElement | null)
+    this.modalReturnFocusEl = activeEl
+    this.modalReturnFocusRole = triggerRole ?? activeEl?.dataset?.role ?? null
     this.stopAutoCapture()
     this.modalOpen = true
     this.renderModal()
   }
 
+  private detachModalKeydownGuard(): void {
+    if (this.modalKeydownCleanup) {
+      this.modalKeydownCleanup()
+      this.modalKeydownCleanup = null
+    }
+  }
+
   public closeWorkbenchForOtherPanel(): void {
     if (!this.modalOpen) return
+    this.detachModalKeydownGuard()
     this.cleanupActivePointer()
     this.cancelWysiwygRender()
     this.modalOpen = false
@@ -695,9 +707,12 @@ export class StitchWorkbenchController {
       this.modalEl = null
     }
     this.modalReturnFocusEl = null
+    this.modalReturnFocusRole = null
   }
 
   public closeWorkbench(): void {
+    if (!this.modalOpen && !this.modalEl) return
+    this.detachModalKeydownGuard()
     this.cleanupActivePointer()
     this.cancelWysiwygRender()
     this.modalOpen = false
@@ -715,10 +730,16 @@ export class StitchWorkbenchController {
       this.renderCapsule()
       this.requestMiniPreviewRender(true)
     }
+    const returnRole = this.modalReturnFocusRole
+    const roleMatch = returnRole
+      ? this.capsuleEl?.querySelector<HTMLElement>(`[data-role="${returnRole}"]`) ?? null
+      : null
     const stableTrigger =
       this.capsuleEl?.querySelector<HTMLElement>('[data-role="stitch-edit-btn"]') ??
       this.compactBadgeEl
-    if (
+    if (roleMatch && roleMatch.isConnected) {
+      roleMatch.focus({ preventScroll: true })
+    } else if (
       this.modalReturnFocusEl &&
       this.modalReturnFocusEl.isConnected &&
       this.modalReturnFocusEl !== document.body
@@ -728,6 +749,7 @@ export class StitchWorkbenchController {
       stableTrigger.focus({ preventScroll: true })
     }
     this.modalReturnFocusEl = null
+    this.modalReturnFocusRole = null
   }
 
   public clearQueue(options: { allowUndo?: boolean; silent?: boolean } = {}): void {
@@ -740,6 +762,7 @@ export class StitchWorkbenchController {
     this.cancelMiniPreviewTimer()
     this.cancelWysiwygRender()
     this.cleanupActivePointer()
+    this.detachModalKeydownGuard()
     this.returnTimeSec = null
     this.recentCcOpen = false
     this.lastEditUndo = null
@@ -1330,10 +1353,11 @@ export class StitchWorkbenchController {
       })
       const editBtn = document.createElement("button")
       editBtn.type = "button"
+      editBtn.dataset.role = "stitch-notice-edit-btn"
       editBtn.textContent = t("继续编辑", "Continue editing", locale)
       editBtn.addEventListener("click", (e) => {
         e.stopPropagation()
-        this.openWorkbench()
+        this.openWorkbench("stitch-notice-edit-btn")
       })
       const startNewBtn = document.createElement("button")
       startNewBtn.type = "button"
@@ -1371,9 +1395,10 @@ export class StitchWorkbenchController {
     }
 
     if (this.frames.length > 0) {
-      // Tab-focusable <button> instead of <div>
+      // Tab-focusable <button> with stable data-role for exact Esc focus return
       const previewCard = document.createElement("button")
       previewCard.type = "button"
+      previewCard.dataset.role = "stitch-preview-card"
       previewCard.className = "bs-mini-preview-card-btn"
       previewCard.title = t("点击编辑长图", "Click to edit stitched image", locale)
 
@@ -1399,7 +1424,7 @@ export class StitchWorkbenchController {
       previewCard.append(previewHeader, canvasWrap)
       previewCard.addEventListener("click", (e) => {
         e.stopPropagation()
-        this.openWorkbench()
+        this.openWorkbench("stitch-preview-card")
       })
       this.capsuleEl.appendChild(previewCard)
     }
@@ -1475,7 +1500,7 @@ export class StitchWorkbenchController {
     editBtn.disabled = this.frames.length === 0
     editBtn.addEventListener("click", (e) => {
       e.stopPropagation()
-      this.openWorkbench()
+      this.openWorkbench("stitch-edit-btn")
     })
 
     pill.append(addBtn, backBtn)
@@ -1663,11 +1688,34 @@ export class StitchWorkbenchController {
 
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
+    closeBtn.dataset.role = "modal-close-btn"
     closeBtn.className = "bs-btn-icon"
     closeBtn.textContent = "✕"
     closeBtn.title = t("收起（保留画面）", "Collapse (keeps frames)", locale)
     closeBtn.setAttribute("aria-label", t("收起", "Collapse", locale))
     closeBtn.addEventListener("click", () => this.closeWorkbench())
+
+    // Window capture-phase Escape safety net so Esc ALWAYS closes the workbench
+    // even if focus briefly transitioned after removing an inline editor.
+    this.detachModalKeydownGuard()
+    const onWindowModalKeydown = (e: KeyboardEvent) => {
+      if (!this.modalOpen || !this.modalEl) return
+      if (e.key !== "Escape") return
+      const active =
+        (this.deps.getOverlayRoot().activeElement as HTMLElement | null) ??
+        (document.activeElement as HTMLElement | null)
+      if (active && active.classList.contains("bs-inline-sub-edit")) {
+        // Let the inline subtitle editor handle the first Esc (cancels draft & restores focus inside modal)
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      this.closeWorkbench()
+    }
+    window.addEventListener("keydown", onWindowModalKeydown, true)
+    this.modalKeydownCleanup = () => {
+      window.removeEventListener("keydown", onWindowModalKeydown, true)
+    }
 
     headerActions.append(undoBtn, captureMoreBtn, clearAllBtn, closeBtn)
     header.append(titleWrap, headerActions)
@@ -2208,13 +2256,13 @@ export class StitchWorkbenchController {
           makeBtn("↓", t("下移", "Move down", locale), () => this.moveFrame(index, index + 1))
         )
       }
-      btnGroup.appendChild(
-        makeBtn(
-          t("修改播放器字幕", "Edit subtitle", locale),
-          t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player subtitle overlay only", locale),
-          () => this.openInlineSubtitleEditor(sliceEl, frame)
-        )
+      const editSubBtn = makeBtn(
+        t("修改播放器字幕", "Edit subtitle", locale),
+        t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player subtitle overlay only", locale),
+        () => this.openInlineSubtitleEditor(sliceEl, frame)
       )
+      editSubBtn.dataset.role = "slice-edit-sub-btn"
+      btnGroup.appendChild(editSubBtn)
       btnGroup.appendChild(
         makeBtn(
           t("重新截这张", "Recapture", locale),
@@ -2587,6 +2635,18 @@ export class StitchWorkbenchController {
     btnRow.style.gap = "6px"
 
     let closed = false
+    const restoreFocusInsideModal = () => {
+      const editSubBtn = sliceEl.querySelector<HTMLElement>('[data-role="slice-edit-sub-btn"]')
+      if (editSubBtn && editSubBtn.isConnected) {
+        editSubBtn.focus({ preventScroll: true })
+        return
+      }
+      const closeModalBtn = this.modalEl?.querySelector<HTMLElement>('[data-role="modal-close-btn"]')
+      if (closeModalBtn && closeModalBtn.isConnected) {
+        closeModalBtn.focus({ preventScroll: true })
+      }
+    }
+
     const commit = () => {
       if (closed) return
       closed = true
@@ -2595,6 +2655,7 @@ export class StitchWorkbenchController {
       frame.subtitleEnabled = frame.subtitleText.length > 0
       this.editRevision++
       editorBar.remove()
+      restoreFocusInsideModal()
       // Incremental in-place redraw preserves other slices & scroll position!
       this.refreshSliceCanvasesInPlace()
     }
@@ -2603,6 +2664,7 @@ export class StitchWorkbenchController {
       if (closed) return
       closed = true
       editorBar.remove()
+      restoreFocusInsideModal()
     }
 
     const cancelBtn = document.createElement("button")

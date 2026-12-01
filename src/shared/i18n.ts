@@ -188,6 +188,52 @@ export interface FriendlyErrorInfo {
   detail?: string
 }
 
+const CJK_RE = /[\u4e00-\u9fff]/
+
+function buildLocalizedDetail(
+  raw: string,
+  locale: UiLocale,
+  reasonCode?: string,
+  fallbackEnglish?: string
+): string | undefined {
+  if (!raw && !reasonCode) return undefined
+  if (locale === "zh") {
+    return raw || reasonCode
+  }
+  // English UI MUST NEVER leak raw Chinese diagnostic strings into View details.
+  const httpMatch = raw.match(/HTTP\s+(\d{3})/i)
+  const httpPrefix = httpMatch ? `HTTP ${httpMatch[1]}` : ""
+  const codeMatch = raw.match(/code\s*[:=]?\s*(-?\d+)/i)
+  const codePrefix = codeMatch ? `API code ${codeMatch[1]}` : ""
+
+  if (reasonCode === "NETWORK_ERROR") {
+    if (httpPrefix) return `${httpPrefix} — Bilibili verification service unavailable`
+    return "Network or timeout error while contacting Bilibili verification service"
+  }
+  if (reasonCode === "PROTECTED_OR_PAID") {
+    return codePrefix
+      ? `${codePrefix} — Protected, paid, preview, or DRM-restricted stream`
+      : "Protected, paid, preview, or DRM-restricted stream"
+  }
+  if (reasonCode === "UNSUPPORTED_PAGE") {
+    return "Non-public or unsupported page route"
+  }
+  if (reasonCode === "NO_PUBLIC_STREAM") {
+    return "No public playable stream metadata returned"
+  }
+
+  if (raw && !CJK_RE.test(raw)) {
+    return raw
+  }
+  if (httpPrefix) {
+    return `${httpPrefix} — ${fallbackEnglish || "Request failed"}`
+  }
+  if (codePrefix) {
+    return `${codePrefix} — ${fallbackEnglish || "Operation rejected"}`
+  }
+  return fallbackEnglish || undefined
+}
+
 /**
  * Translates structured reason codes or runtime errors into calm, bilingual human-friendly copy.
  * Network/HTTP errors are ALWAYS checked before generic content keywords so HTTP 503 is never
@@ -201,7 +247,10 @@ export function toFriendlyClipError(
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : ""
   const fromCode = formatVerifyReason(reasonCode, locale)
   if (fromCode) {
-    return { summary: fromCode, detail: raw || undefined }
+    return {
+      summary: fromCode,
+      detail: buildLocalizedDetail(raw, locale, reasonCode)
+    }
   }
 
   const lower = raw.toLowerCase()
@@ -223,7 +272,7 @@ export function toFriendlyClipError(
   ) {
     return {
       summary: t("B 站暂时没有响应，请重试", "Bilibili did not respond in time. Please try again.", locale),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, "NETWORK_ERROR", "Upstream request failed or timed out")
     }
   }
 
@@ -235,7 +284,7 @@ export function toFriendlyClipError(
         "Saved clips cannot exceed 5 minutes. Please shorten the selection and try again.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Clip duration exceeds 300s limit")
     }
   }
 
@@ -243,7 +292,7 @@ export function toFriendlyClipError(
   if (raw.includes("权限") || lower.includes("permission")) {
     return {
       summary: t("还没允许快速保存", "Quick Save permission has not been granted yet.", locale),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Optional host permission not granted")
     }
   }
 
@@ -255,7 +304,7 @@ export function toFriendlyClipError(
         "Preview, paid, or protected videos cannot be clipped.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, "PROTECTED_OR_PAID")
     }
   }
 
@@ -267,7 +316,7 @@ export function toFriendlyClipError(
         "Only public user-uploaded videos can be clipped. This video is not supported.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, "UNSUPPORTED_PAGE")
     }
   }
 
@@ -279,7 +328,7 @@ export function toFriendlyClipError(
         "Playback position moved during recording. Please try again.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Manual seek interrupted recording")
     }
   }
 
@@ -290,7 +339,7 @@ export function toFriendlyClipError(
         "Video changed or main playback hasn't started yet. Please reselect the clip.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Media source or duration mismatch")
     }
   }
 
@@ -301,7 +350,7 @@ export function toFriendlyClipError(
         "This browser cannot record clips locally. Update Chrome or try Quick Save.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Local MediaRecorder unavailable")
     }
   }
 
@@ -312,7 +361,7 @@ export function toFriendlyClipError(
         "The recorded clip was incomplete and not saved. Try again or pick a shorter range.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Recorded output failed integrity check")
     }
   }
 
@@ -323,7 +372,7 @@ export function toFriendlyClipError(
         "Video frame isn't ready yet. Wait for playback to start and try again.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Video element not ready for capture")
     }
   }
 
@@ -333,7 +382,7 @@ export function toFriendlyClipError(
       "Quick Save failed. Try again or record while playing.",
       locale
     ),
-    detail: raw
+    detail: buildLocalizedDetail(raw, locale, undefined, "Clip export failed")
   }
 }
 
@@ -348,7 +397,7 @@ export function toFriendlyImageError(
   if (lower.includes("ready") || raw.includes("加载") || raw.includes("未就绪")) {
     return {
       summary: t("等画面出现后，再截图", "Wait for the video frame to appear, then capture.", locale),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Video frame not decoded yet")
     }
   }
 
@@ -360,7 +409,7 @@ export function toFriendlyImageError(
           "This browser cannot copy images directly. You can still save the image.",
           locale
         ),
-        detail: raw
+        detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard image write unsupported")
       }
     }
     return {
@@ -369,12 +418,12 @@ export function toFriendlyImageError(
         "Could not copy. Click the video page and retry, or save the image.",
         locale
       ),
-      detail: raw
+      detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard write rejected")
     }
   }
 
   return {
     summary: t("没能生成图片，请重试", "Could not create the image. Please try again.", locale),
-    detail: raw
+    detail: buildLocalizedDetail(raw, locale, undefined, "Image encoding failed")
   }
 }

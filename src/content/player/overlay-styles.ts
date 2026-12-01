@@ -878,6 +878,27 @@ export const OVERLAY_SHADOW_CSS = `
   gap: 9px;
 }
 
+/* External fixed docking for short/narrow players (e.g. 460x205) so subtitles & controls have 0px overlap */
+.bs-clip-bar.bs-clip-external {
+  position: fixed;
+  transform: none;
+  width: min(720px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: 9px 12px;
+  gap: 7px;
+  z-index: 2147483001;
+}
+
+/* Compact scrollable internal fallback (e.g. short fullscreen viewport) staying above bottom subtitle/control zone */
+.bs-clip-bar.bs-clip-compact {
+  top: 6px;
+  padding: 7px 10px;
+  gap: 5px;
+  max-height: calc(58% - 8px);
+  overflow-y: auto;
+}
+
 .bs-clip-head {
   display: flex;
   align-items: center;

@@ -152,8 +152,19 @@ export function validateClipRange(
   if (endSec <= startSec) {
     return { valid: false, durationSec: 0, reasonCode: "END_BEFORE_START", reason: "结束要晚于开始" }
   }
-  const durationSec = endSec - startSec
-  if (durationSec < MIN_CLIP_DURATION_SEC) {
+  const rawDurationSec = endSec - startSec
+  const durationSec = Math.round(rawDurationSec * 1000) / 1000
+  // Compare minimum 0.5s duration in integer tenths when endpoints are tenths-aligned
+  // (fixes IEEE-754 8.2 - 7.7 === 0.4999999999999991 < 0.5) while keeping > 300.0s zero-grace fence untouched!
+  const startTenths = Math.round(startSec * 10)
+  const endTenths = Math.round(endSec * 10)
+  const bothTenthsAligned =
+    Math.abs(startSec * 10 - startTenths) < 1e-6 &&
+    Math.abs(endSec * 10 - endTenths) < 1e-6
+  const isBelowMin = bothTenthsAligned
+    ? endTenths - startTenths < Math.round(MIN_CLIP_DURATION_SEC * 10)
+    : rawDurationSec < MIN_CLIP_DURATION_SEC - 1e-9
+  if (isBelowMin) {
     return {
       valid: false,
       durationSec,
@@ -161,7 +172,7 @@ export function validateClipRange(
       reason: `片段时长至少需要 ${MIN_CLIP_DURATION_SEC} 秒`
     }
   }
-  if (durationSec > MAX_CLIP_DURATION_SEC) {
+  if (rawDurationSec > MAX_CLIP_DURATION_SEC) {
     return {
       valid: false,
       durationSec,

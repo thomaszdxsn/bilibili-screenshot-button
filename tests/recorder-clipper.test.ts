@@ -535,6 +535,7 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
     ])
 
     const dir = mkdtempSync(join(tmpdir(), "bilishot-chrome-check-"))
+    let allPassed = false
     try {
       for (const [key, rec] of Object.entries(recordings)) {
         expect(rec.actualMime.toLowerCase()).toContain("mp4")
@@ -543,25 +544,59 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
         const filePath = join(dir, `${key}.mp4`)
         writeFileSync(filePath, rec.bytes)
 
-        // 1) Strict FFmpeg decode asserting BOTH exit status 0 AND empty stderr
+        // 1) Strict FFmpeg decode asserting BOTH exit status 0 AND empty stderr.
+        //    Pass `-fps_mode passthrough -enc_time_base -1` so the `null` muxer preserves the
+        //    demuxer's exact 30kHz/48kHz timebase instead of quantizing VFR frames to coarse
+        //    1/r_frame_rate integer ticks (which caused false `3 >= 3` muxer warnings on valid VFR MP4s).
         const decodeProc = spawnSync(
           "ffmpeg",
-          ["-v", "error", "-xerror", "-i", filePath, "-map", "0", "-f", "null", "-"],
+          [
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            filePath,
+            "-map",
+            "0",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "-1",
+            "-f",
+            "null",
+            "-"
+          ],
           { encoding: "utf8" }
         )
-        expect(decodeProc.status).toBe(0)
-        expect((decodeProc.stderr || "").trim()).toBe("")
+        const decodeStderr = (decodeProc.stderr || "").trim()
+        if (decodeProc.status !== 0 || decodeStderr !== "") {
+          throw new Error(
+            `FFmpeg decode failed for [${key}] (selectedMime=${rec.selectedMime}, actualMime=${rec.actualMime}, kept=${filePath}): status=${String(
+              decodeProc.status
+            )}, stderr=${decodeStderr}`
+          )
+        }
 
-        // 2) Verify ffprobe stream list (video-only vs AV) AND exact duration match with parseMp4Duration
+        // 2) Verify ffprobe stream list (video-only vs AV), strictly monotonic per-stream packet DTS,
+        //    AND exact duration match with parseMp4Duration.
         const probeJson = JSON.parse(
           execFileSync(
             "ffprobe",
-            ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "json", filePath],
+            [
+              "-v",
+              "error",
+              "-show_entries",
+              "format=duration:stream=index,codec_type,codec_name:packet=stream_index,dts",
+              "-of",
+              "json",
+              filePath
+            ],
             { encoding: "utf8" }
           )
         ) as {
           format?: { duration?: string }
-          streams?: Array<{ codec_type?: string; codec_name?: string }>
+          streams?: Array<{ index?: number; codec_type?: string; codec_name?: string }>
+          packets?: Array<{ stream_index?: number; dts?: string | number }>
         }
         const streamTypes = (probeJson.streams ?? []).map((s) => s.codec_type)
         expect(streamTypes).toContain("video")
@@ -570,6 +605,23 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
         } else {
           expect(streamTypes).not.toContain("audio")
         }
+
+        // Explicitly assert every recorded stream's raw packet DTS is strictly monotonically increasing!
+        const lastDtsByStream = new Map<number, number>()
+        for (const pkt of probeJson.packets ?? []) {
+          if (typeof pkt.stream_index !== "number" || pkt.dts === undefined) continue
+          const dtsNum = Number(pkt.dts)
+          expect(Number.isFinite(dtsNum)).toBe(true)
+          const prev = lastDtsByStream.get(pkt.stream_index)
+          if (prev !== undefined && dtsNum <= prev) {
+            throw new Error(
+              `Non-monotonic packet DTS in [${key}] stream ${pkt.stream_index} (selectedMime=${rec.selectedMime}, kept=${filePath}): prev=${prev}, cur=${dtsNum}`
+            )
+          }
+          lastDtsByStream.set(pkt.stream_index, dtsNum)
+        }
+        expect(lastDtsByStream.size).toBeGreaterThanOrEqual(1)
+
         const probeSec = Number.parseFloat(probeJson.format?.duration || "0")
         const parsed = parseMp4Duration(rec.bytes)
         expect(parsed).not.toBeNull()
@@ -599,8 +651,12 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
           }).valid
         ).toBe(false)
       }
+      allPassed = true
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      // Preserve failing sample files for ffprobe triage; clean up on pass.
+      if (allPassed) {
+        rmSync(dir, { recursive: true, force: true })
+      }
     }
   }, 45_000)
 

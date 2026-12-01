@@ -215,6 +215,8 @@ export class ClipBarController {
   private previewTimer: number | null = null
   private playheadBoundVideo: HTMLVideoElement | null = null
   private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
+  private layoutResizeObserver: ResizeObserver | null = null
+  private readonly onViewportLayoutBound = () => this.updateBarDockingLayout()
 
   constructor(private readonly deps: ClipControllerDeps) {}
 
@@ -298,9 +300,116 @@ export class ClipBarController {
     this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
     this.ensureBarMounted()
+    this.attachLayoutObservers()
     this.syncDom(true)
+    this.updateBarDockingLayout()
     void this.verifyCurrentMediaNow()
     void this.refreshQuickSavePermissionHint()
+  }
+
+  private resolvePlayerContainerElement(): HTMLElement | null {
+    const root = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
+    const hostParent = root?.host?.parentElement ?? null
+    if (hostParent) return hostParent
+    const video = this.deps.getVideo()
+    if (video && typeof video.closest === "function") {
+      return (
+        video.closest<HTMLElement>(".bpx-player-container") ||
+        video.closest<HTMLElement>(".bpx-player-primary-area") ||
+        video.closest<HTMLElement>("#bilibili-player") ||
+        video.parentElement
+      )
+    }
+    return null
+  }
+
+  private attachLayoutObservers(): void {
+    this.detachLayoutObservers()
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", this.onViewportLayoutBound, { passive: true })
+      window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
+    }
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => this.updateBarDockingLayout())
+      const container = this.resolvePlayerContainerElement()
+      if (container) ro.observe(container)
+      if (this.barEl) ro.observe(this.barEl)
+      this.layoutResizeObserver = ro
+    }
+  }
+
+  private detachLayoutObservers(): void {
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("resize", this.onViewportLayoutBound)
+      window.removeEventListener("scroll", this.onViewportLayoutBound, true)
+    }
+    if (this.layoutResizeObserver) {
+      this.layoutResizeObserver.disconnect()
+      this.layoutResizeObserver = null
+    }
+  }
+
+  private updateBarDockingLayout(): void {
+    if (!this.open || !this.barEl) return
+    if (
+      typeof this.barEl.getBoundingClientRect !== "function" ||
+      typeof window === "undefined" ||
+      typeof window.innerHeight !== "number"
+    ) {
+      return
+    }
+    const container = this.resolvePlayerContainerElement()
+    if (!container || typeof container.getBoundingClientRect !== "function") return
+
+    const cRect = container.getBoundingClientRect()
+    if (cRect.width <= 0 || cRect.height <= 0) return
+
+    const barRect = this.barEl.getBoundingClientRect()
+    const barH = Math.max(120, barRect.height || 185)
+    const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
+
+    // Keep internal top-docking ONLY when player has enough width & height so the Clip Bar stays
+    // strictly above the bottom 38% subtitle + native control bar safe zone.
+    const fitsSafelyInside =
+      cRect.height >= 360 &&
+      cRect.width >= 560 &&
+      12 + barH <= cRect.height * 0.62
+
+    if (fitsSafelyInside) {
+      this.barEl.classList.remove("bs-clip-external")
+      this.barEl.classList.remove("bs-clip-compact")
+      this.barEl.style.left = ""
+      this.barEl.style.top = ""
+      return
+    }
+
+    if (!isFullscreen) {
+      const spaceBelow = window.innerHeight - cRect.bottom - 10
+      const spaceAbove = cRect.top - 10
+      if (spaceBelow >= 90 || spaceAbove >= 90) {
+        this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.add("bs-clip-external")
+        const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
+        const left = clampNumber(
+          cRect.left + (cRect.width - barW) / 2,
+          12,
+          Math.max(12, window.innerWidth - barW - 12)
+        )
+        const dockBelow = spaceBelow >= barH || spaceBelow >= spaceAbove
+        const top = dockBelow
+          ? clampNumber(cRect.bottom + 8, 8, Math.max(8, window.innerHeight - Math.min(barH, 160) - 8))
+          : Math.max(8, cRect.top - barH - 8)
+        this.barEl.style.left = `${Math.round(left)}px`
+        this.barEl.style.top = `${Math.round(top)}px`
+        return
+      }
+    }
+
+    // Fallback when in fullscreen or zero space outside player: compact scrollable bar above subtitle band
+    this.barEl.classList.remove("bs-clip-external")
+    this.barEl.classList.add("bs-clip-compact")
+    this.barEl.style.left = ""
+    this.barEl.style.top = ""
   }
 
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
@@ -367,6 +476,9 @@ export class ClipBarController {
       if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
 
       if (!res.ok) {
+        if (locale === "en" && res.reason && /[\u4e00-\u9fff]/.test(res.reason)) {
+          console.warn("[BiliShot] Public media verification failed:", res.reason)
+        }
         const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
         this.verifiedMedia = null
         this.verificationError = friendly.summary
@@ -487,6 +599,7 @@ export class ClipBarController {
   public close(options: { restorePreview?: boolean } = {}): void {
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
+    this.detachLayoutObservers()
     this.verifyGeneration++
     this.verifyingMedia = false
     this.cancelActiveJob()
@@ -1724,5 +1837,7 @@ export class ClipBarController {
     } else {
       r.detailsWrap.hidden = true
     }
+
+    this.updateBarDockingLayout()
   }
 }
