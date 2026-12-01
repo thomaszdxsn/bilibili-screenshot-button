@@ -286,79 +286,97 @@ async function runRealChromeMediaRecorderCases(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
-      "--remote-debugging-port=0",
+      "--remote-debugging-pipe",
       "--autoplay-policy=no-user-gesture-required",
       "--use-fake-ui-for-media-stream",
       `--user-data-dir=${userData}`,
       "about:blank"
     ],
-    { stdio: ["ignore", "pipe", "pipe"] }
+    { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] }
   )
 
-  let ws: WebSocket | null = null
+  const pipeWrite = proc.stdio[3] as NodeJS.WritableStream | null
+  const pipeRead = proc.stdio[4] as NodeJS.ReadableStream | null
+  if (!pipeWrite || !pipeRead) {
+    proc.kill("SIGKILL")
+    rmSync(userData, { recursive: true, force: true })
+    throw new Error("Failed to open Chrome --remote-debugging-pipe streams")
+  }
+
+  let stderrBuf = ""
+  proc.stderr?.on("data", (d) => {
+    stderrBuf += d.toString()
+  })
+
   try {
-    const wsUrl = await new Promise<string>((resolve, reject) => {
-      let buf = ""
-      const timer = setTimeout(() => reject(new Error(`Chrome CDP startup timeout: ${buf}`)), 15_000)
-      proc.stderr.on("data", (d) => {
-        buf += d.toString()
-        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/)
-        if (m) {
-          clearTimeout(timer)
-          resolve(m[1])
-        }
-      })
-      proc.once("exit", (code) => {
-        clearTimeout(timer)
-        reject(new Error(`Chrome exited early (${String(code)}): ${buf}`))
-      })
-    })
-
-    const port = new URL(wsUrl).port
-    const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{
-      type: string
-      webSocketDebuggerUrl: string
-    }>
-    const pageTarget = targets.find((t) => t.type === "page")
-    if (!pageTarget) throw new Error("No page target found in Chrome CDP")
-
-    ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
-    await new Promise<void>((resolve, reject) => {
-      ws!.addEventListener("open", () => resolve(), { once: true })
-      ws!.addEventListener("error", () => reject(new Error("CDP WebSocket error")), { once: true })
-    })
-
     let nextId = 1
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
-    ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(String(ev.data)) as {
-        id?: number
-        result?: unknown
-        error?: { message?: string }
-      }
-      if (msg.id && pending.has(msg.id)) {
-        const p = pending.get(msg.id)!
-        pending.delete(msg.id)
-        if (msg.error) p.reject(new Error(msg.error.message || "CDP error"))
-        else p.resolve(msg.result)
+    let rawBuf: Buffer = Buffer.alloc(0)
+
+    pipeRead.on("data", (chunk: Buffer) => {
+      rawBuf = Buffer.concat([rawBuf, chunk])
+      let nulIdx: number
+      while ((nulIdx = rawBuf.indexOf(0)) !== -1) {
+        const text = rawBuf.subarray(0, nulIdx).toString("utf8")
+        rawBuf = rawBuf.subarray(nulIdx + 1)
+        const msg = JSON.parse(text) as {
+          id?: number
+          result?: unknown
+          error?: { message?: string }
+        }
+        if (msg.id && pending.has(msg.id)) {
+          const p = pending.get(msg.id)!
+          pending.delete(msg.id)
+          if (msg.error) p.reject(new Error(msg.error.message || "CDP error"))
+          else p.resolve(msg.result)
+        }
       }
     })
 
-    const cdp = (method: string, params: Record<string, unknown> = {}) =>
+    proc.once("exit", (code) => {
+      for (const p of pending.values()) {
+        p.reject(new Error(`Chrome exited early (${String(code)}): ${stderrBuf}`))
+      }
+      pending.clear()
+    })
+
+    const cdp = (
+      method: string,
+      params: Record<string, unknown> = {},
+      sessionId?: string
+    ) =>
       new Promise<Record<string, unknown>>((resolve, reject) => {
         const id = nextId++
+        const timer = setTimeout(() => {
+          pending.delete(id)
+          reject(new Error(`CDP call timed out: ${method} (${stderrBuf})`))
+        }, 25_000)
         pending.set(id, {
-          resolve: (v) => resolve(v as Record<string, unknown>),
-          reject
+          resolve: (v) => {
+            clearTimeout(timer)
+            resolve(v as Record<string, unknown>)
+          },
+          reject: (e) => {
+            clearTimeout(timer)
+            reject(e)
+          }
         })
-        ws!.send(JSON.stringify({ id, method, params }))
+        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params }
+        pipeWrite.write(`${JSON.stringify(payload)}\0`)
       })
 
-    await cdp("Runtime.enable")
-    const evalOut = await cdp("Runtime.evaluate", {
-      awaitPromise: true,
-      returnByValue: true,
-      expression: `(async () => {
+    const targetRes = await cdp("Target.createTarget", { url: "about:blank" })
+    const targetId = String(targetRes.targetId || "")
+    const attachRes = await cdp("Target.attachToTarget", { targetId, flatten: true })
+    const sessionId = String(attachRes.sessionId || "")
+
+    await cdp("Runtime.enable", {}, sessionId)
+    const evalOut = await cdp(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
         const specs = ${JSON.stringify(cases)};
         async function recordOne(mime, withAudio) {
           const canvas = document.createElement("canvas");
@@ -421,7 +439,9 @@ async function runRealChromeMediaRecorderCases(
         }
         return out;
       })()`
-    })
+      },
+      sessionId
+    )
 
     const resultObj = (evalOut.result as { value?: Record<string, { selectedMime: string; actualMime: string; b64: string }> })
       ?.value
@@ -439,7 +459,6 @@ async function runRealChromeMediaRecorderCases(
     }
     return decoded
   } finally {
-    ws?.close()
     if (proc.exitCode === null) {
       proc.kill("SIGKILL")
       await new Promise<void>((r) => proc.once("exit", () => r()))
