@@ -509,7 +509,11 @@ async function runRealChromeMediaRecorderCases(
       proc.kill("SIGKILL")
       await new Promise<void>((r) => proc.once("exit", () => r()))
     }
-    rmSync(userData, { recursive: true, force: true })
+    try {
+      rmSync(userData, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+    } catch {
+      // Chrome helper subprocesses may release profile locks asynchronously on Linux/macOS CI
+    }
   }
 }
 
