@@ -7,7 +7,6 @@ import {
 } from "./range-guard"
 
 const STREAM_CHUNK_BYTES = 256 * 1024 // 256 KB per IPC chunk
-const MAX_ALLOWED_URLS_PER_JOB = 2
 
 export interface MinimalPort {
   postMessage: (msg: unknown) => void
@@ -16,8 +15,14 @@ export interface MinimalPort {
   onDisconnect: { addListener: (cb: () => void) => void }
 }
 
+export interface ResolvedJobGrant {
+  allowedUrls: ReadonlySet<string>
+}
+
 export interface ClipPortHandlerDeps {
   hasClipPermissions: () => Promise<boolean>
+  /** Resolves a Background-issued public-media verification grant. Never trusts client-supplied URLs! */
+  resolveGrant: (grantId: string) => ResolvedJobGrant | null
   acquireDnrLease: (leaseId: string) => Promise<void>
   releaseDnrLease: (leaseId: string) => Promise<void>
   registerActiveAbort: (leaseId: string, controller: AbortController) => void
@@ -44,10 +49,11 @@ interface ActiveJobState {
 /**
  * Attaches the hardened clip-fetch Port protocol handler:
  * - Single `START_JOB` per Port (cannot reset total byte budget)
- * - Binds `allowedUrls` (1-2 allowlisted CDN URLs) to the job; rejects arbitrary unbound URLs
+ * - `START_JOB` ONLY accepts a Background-issued `grantId` verified via `api.bilibili.com`;
+ *   NEVER trusts client-supplied URL lists from content scripts or page scripts!
  * - Rejects duplicate active `requestId`s
- * - Separates `userAbortCtrl` (explicit CANCEL / disconnect / permission revoke) from internal
- *   CDN guard aborts so every security rejection ALWAYS delivers an `ERROR` terminal message.
+ * - Separates `userAbortCtrl` from internal CDN guard aborts so every security rejection ALWAYS
+ *   delivers an `ERROR` terminal message.
  */
 export function attachClipFetchPortHandler(
   port: MinimalPort,
@@ -93,23 +99,42 @@ export function attachClipFetchPortHandler(
         safePost({ type: "ERROR", requestId: "", error: "无效的任务 ID" })
         return
       }
-      const rawUrls = Array.isArray(msg.allowedUrls) ? msg.allowedUrls : []
-      if (rawUrls.length === 0 || rawUrls.length > MAX_ALLOWED_URLS_PER_JOB) {
-        safePost({ type: "ERROR", requestId: "", error: "任务缺少合法的绑定流地址集合" })
+
+      const grantId = typeof msg.grantId === "string" ? msg.grantId : ""
+      if (!grantId || grantId.length > 80) {
+        safePost({
+          type: "ERROR",
+          requestId: "",
+          error: "缺少后台公开媒体核验凭证 (grantId)，已拒绝启动切片任务"
+        })
         return
       }
-      const allowedUrls = new Set<string>()
-      for (const u of rawUrls) {
-        if (!isAllowedCdnHttpsUrl(u)) {
-          safePost({
-            type: "ERROR",
-            requestId: "",
-            error: "任务绑定的流地址不在允许的 B 站 CDN 白名单内"
-          })
-          return
-        }
-        allowedUrls.add(u)
+
+      const grant = deps.resolveGrant(grantId)
+      if (!grant || grant.allowedUrls.size === 0) {
+        safePost({
+          type: "ERROR",
+          requestId: "",
+          error: "公开媒体核验凭证无效、已过期或与当前页面不匹配"
+        })
+        return
       }
+
+      const allowedUrls = new Set<string>()
+      for (const u of grant.allowedUrls) {
+        if (isAllowedCdnHttpsUrl(u)) {
+          allowedUrls.add(u)
+        }
+      }
+      if (allowedUrls.size === 0) {
+        safePost({
+          type: "ERROR",
+          requestId: "",
+          error: "核验凭证不包含合法的 CDN 流地址"
+        })
+        return
+      }
+
       activeJob = { jobId, allowedUrls, totalBytes: 0 }
       return
     }
@@ -163,7 +188,7 @@ export function attachClipFetchPortHandler(
         safePost({
           type: "ERROR",
           requestId,
-          error: "请求的流地址未绑定到当前公开切片任务"
+          error: "请求的流地址未在后台公开媒体核验白名单内"
         })
         return
       }
@@ -188,7 +213,6 @@ export function attachClipFetchPortHandler(
       }
       activeJob.totalBytes += rangeCheck.requestedLength
 
-      // Dedicated user-cancel controller: ONLY aborted by explicit CANCEL, disconnect, or perm revoke!
       const userAbortCtrl = new AbortController()
       const leaseId = `${activeJob.jobId}:${requestId}`
       activeRequests.set(requestId, userAbortCtrl)
@@ -235,9 +259,6 @@ export function attachClipFetchPortHandler(
             safePost({ type: "DONE", requestId })
           }
         } catch (err) {
-          // Only suppress ERROR on genuine user cancel or port disconnect;
-          // ALL CDN guard rejections (non-206, bad Content-Range, byte overflow, opaque redirect)
-          // MUST send ERROR so the client settles cleanly and offers WebM fallback!
           if (userAbortCtrl.signal.aborted || portDisconnected) {
             return
           }

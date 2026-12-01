@@ -1,7 +1,9 @@
 import { MAX_CLIP_DURATION_SEC, validateClipRange } from "./compliance"
 import type { ClipProgress, ClipResult } from "./types"
+import { measureWebmDurationSec } from "./webm-duration"
 
-const RECORDER_DURATION_GRACE_SEC = 0.25
+// Stop slightly ahead of the hard 300.0s ceiling so MediaRecorder flush latency never overshoots 300.0s
+const RECORDER_STOP_LEAD_SEC = 0.15
 
 export interface RecorderClipParams {
   video: HTMLVideoElement
@@ -127,94 +129,6 @@ function stopAllStreamTracks(stream: MediaStream | null): void {
   }
 }
 
-function readEbmlVintValue(
-  buf: Uint8Array,
-  offset: number
-): { value: number; length: number } | null {
-  if (offset >= buf.length) return null
-  const first = buf[offset]
-  if (first === 0) return null
-  let mask = 0x80
-  let length = 1
-  while (length <= 8 && (first & mask) === 0) {
-    mask >>= 1
-    length++
-  }
-  if (length > 8 || offset + length > buf.length) return null
-  let value = first & (mask - 1)
-  for (let i = 1; i < length; i++) {
-    value = value * 256 + buf[offset + i]
-  }
-  return { value, length }
-}
-
-function readBigEndianUint(buf: Uint8Array, offset: number, size: number): number {
-  let v = 0
-  for (let i = 0; i < size && offset + i < buf.length; i++) {
-    v = v * 256 + buf[offset + i]
-  }
-  return v
-}
-
-/**
- * Lightweight EBML WebM scanner: extracts TimecodeScale (`0x2AD7B1`, default 1,000,000 ns)
- * and all Cluster (`0x1F43B675`) Timecodes (`0xE7`) to measure the actual recorded media span
- * directly from the WebM bytes without requiring external libraries.
- */
-export function measureWebmClusterSpanSec(bytes: Uint8Array): number | null {
-  if (bytes.length < 16) return null
-  let timecodeScaleNs = 1_000_000 // WebM default: 1ms per tick
-  let minClusterTc: number | null = null
-  let maxClusterTc: number | null = null
-
-  // Locate TimecodeScale (0x2A 0xD7 0xB1) inside Segment Info near start of file
-  const headerScanLimit = Math.min(bytes.length - 4, 8192)
-  for (let i = 0; i < headerScanLimit; i++) {
-    if (bytes[i] === 0x2a && bytes[i + 1] === 0xd7 && bytes[i + 2] === 0xb1) {
-      const sz = readEbmlVintValue(bytes, i + 3)
-      if (sz && sz.value >= 1 && sz.value <= 8 && i + 3 + sz.length + sz.value <= bytes.length) {
-        const parsed = readBigEndianUint(bytes, i + 3 + sz.length, sz.value)
-        if (parsed > 0) timecodeScaleNs = parsed
-        break
-      }
-    }
-  }
-
-  // Scan for Cluster ID (0x1F 0x43 0xB6 0x75) and its leading Timecode element (0xE7)
-  for (let i = 0; i <= bytes.length - 8; i++) {
-    if (
-      bytes[i] === 0x1f &&
-      bytes[i + 1] === 0x43 &&
-      bytes[i + 2] === 0xb6 &&
-      bytes[i + 3] === 0x75
-    ) {
-      const clusterSize = readEbmlVintValue(bytes, i + 4)
-      if (!clusterSize) continue
-      const innerStart = i + 4 + clusterSize.length
-      const innerLimit = Math.min(bytes.length - 2, innerStart + 48)
-      for (let j = innerStart; j < innerLimit; j++) {
-        if (bytes[j] === 0xe7) {
-          const tcSize = readEbmlVintValue(bytes, j + 1)
-          if (
-            tcSize &&
-            tcSize.value >= 1 &&
-            tcSize.value <= 8 &&
-            j + 1 + tcSize.length + tcSize.value <= bytes.length
-          ) {
-            const tc = readBigEndianUint(bytes, j + 1 + tcSize.length, tcSize.value)
-            if (minClusterTc === null || tc < minClusterTc) minClusterTc = tc
-            if (maxClusterTc === null || tc > maxClusterTc) maxClusterTc = tc
-            break
-          }
-        }
-      }
-    }
-  }
-
-  if (minClusterTc === null || maxClusterTc === null) return null
-  return ((maxClusterTc - minClusterTc) * timecodeScaleNs) / 1e9
-}
-
 export interface RecordedDurationVerification {
   valid: boolean
   effectiveDurationSec: number
@@ -222,34 +136,47 @@ export interface RecordedDurationVerification {
 }
 
 /**
- * P0-3: Real hard 300-second compliance gate on ACTUAL recorded output — never trusts
- * a clamped UI display end time! Checks wall-clock recording span, un-clamped media
- * progression, and (when parseable) actual WebM cluster span.
+ * Strict <= 300.0s ZERO-GRACE, FAIL-CLOSED compliance gate on actual WebM output:
+ * 1. Requires structured EBML duration proof (`webmDurationSec !== null`); unparseable or
+ *    corrupt WebM blobs are rejected (never fall back to external timers).
+ * 2. Rejects if ANY of actual EBML sample-end duration, wall-clock elapsed duration, or
+ *    unclamped media elapsed duration exceeds strictly 300.0 seconds.
  */
 export function verifyRecordedOutputDuration(params: {
   wallElapsedSec: number
   rawMediaElapsedSec: number
-  webmClusterSpanSec: number | null
+  webmDurationSec: number | null
 }): RecordedDurationVerification {
+  if (
+    params.webmDurationSec === null ||
+    !Number.isFinite(params.webmDurationSec) ||
+    params.webmDurationSec <= 0
+  ) {
+    return {
+      valid: false,
+      effectiveDurationSec: 0,
+      reason: "无法解析并验证录制产物的真实 WebM 时长，为满足合规上限已拒绝导出"
+    }
+  }
+
   const wall = Number.isFinite(params.wallElapsedSec) ? Math.max(0, params.wallElapsedSec) : 0
   const media = Number.isFinite(params.rawMediaElapsedSec)
     ? Math.max(0, params.rawMediaElapsedSec)
     : 0
-  const webm =
-    params.webmClusterSpanSec !== null && Number.isFinite(params.webmClusterSpanSec)
-      ? Math.max(0, params.webmClusterSpanSec)
-      : 0
+  const webm = params.webmDurationSec
 
   const effectiveDurationSec = Math.max(wall, media, webm)
-  if (effectiveDurationSec > MAX_CLIP_DURATION_SEC + RECORDER_DURATION_GRACE_SEC) {
+  // STRICT <= 300.0s with ZERO grace period!
+  if (effectiveDurationSec > MAX_CLIP_DURATION_SEC) {
     return {
       valid: false,
       effectiveDurationSec,
       reason: `实际录制产物时长 (${effectiveDurationSec.toFixed(
-        1
-      )}s) 超过单次 5 分钟（300 秒）合规上限，已拒绝导出，请缩短区间或在页面前台录制`
+        2
+      )}s) 超过单次 5 分钟（300.0 秒）硬上限，已拒绝导出，请适当缩短区间`
     }
   }
+
   return { valid: true, effectiveDurationSec }
 }
 
@@ -324,7 +251,11 @@ export async function recordVideoClipToWebm(
       let stopRequested = false
       let lastObservedMediaTime = startSec
       const recStartWallMs = nowMs()
-      const targetRangeSec = Math.min(MAX_CLIP_DURATION_SEC, Math.max(0.5, endSec - startSec))
+      const requestedRangeSec = Math.min(MAX_CLIP_DURATION_SEC, Math.max(0.5, endSec - startSec))
+      const safeStopBudgetSec = Math.max(
+        0.4,
+        Math.min(requestedRangeSec, MAX_CLIP_DURATION_SEC - RECORDER_STOP_LEAD_SEC)
+      )
 
       try {
         resources.recorder = new MediaRecorder(resources.stream!, {
@@ -367,13 +298,11 @@ export async function recordVideoClipToWebm(
       const onMediaError = () => fail(new Error("视频播放异常，本地录制已中止"))
       const onEncrypted = () => fail(new Error("检测到加密流，本地录制已中止"))
 
-      // P1-6: Abort immediately on ANY user manual seek (including forward jumps inside A-B!)
       const onManualSeek = () => {
         if (settled || stopRequested) return
         fail(new Error("检测到播放进度被手动拖动，本地录制已中止以保证片段连续"))
       }
 
-      // Natural video `ended` stops cleanly and STILL goes through full 300s duration verification in `onstop`
       const onEnded = () => {
         if (settled) return
         if (Number.isFinite(video.currentTime) && video.currentTime > lastObservedMediaTime) {
@@ -430,20 +359,13 @@ export async function recordVideoClipToWebm(
               Math.max(lastObservedMediaTime, video.currentTime || 0) - startSec
             )
 
-            let webmClusterSpanSec: number | null = null
-            if (typeof blob.arrayBuffer === "function") {
-              try {
-                const rawBytes = new Uint8Array(await blob.arrayBuffer())
-                webmClusterSpanSec = measureWebmClusterSpanSec(rawBytes)
-              } catch {
-                // fallback to wall/media measurements
-              }
-            }
+            const rawBytes = new Uint8Array(await blob.arrayBuffer())
+            const webmDurationSec = measureWebmDurationSec(rawBytes)
 
             const check = verifyRecordedOutputDuration({
               wallElapsedSec,
               rawMediaElapsedSec,
-              webmClusterSpanSec
+              webmDurationSec
             })
             if (!check.valid) {
               reject(new Error(check.reason || "录制时长超出单次 5 分钟合规上限"))
@@ -468,12 +390,11 @@ export async function recordVideoClipToWebm(
         })()
       }
 
-      // Hard deadline stop at exact targetRangeSec (clamped <= 300s)
       resources.hardStopTimer = setTimeout(() => {
         if (!settled) {
           safeStopRecorder()
         }
-      }, Math.round(targetRangeSec * 1000))
+      }, Math.round(safeStopBudgetSec * 1000))
 
       resources.pollTimer = setInterval(() => {
         if (settled || stopRequested) return
@@ -482,27 +403,25 @@ export async function recordVideoClipToWebm(
           lastObservedMediaTime = video.currentTime
         }
         const mediaElapsedSec = Math.max(0, lastObservedMediaTime - startSec)
-        const pct = Math.min(99, Math.round((mediaElapsedSec / targetRangeSec) * 100))
+        const pct = Math.min(99, Math.round((mediaElapsedSec / requestedRangeSec) * 100))
 
         onProgress?.({
           phase: "record",
           percent: pct,
-          message: `本地录制中 (${Math.min(mediaElapsedSec, targetRangeSec).toFixed(
+          message: `本地录制中 (${Math.min(mediaElapsedSec, requestedRangeSec).toFixed(
             1
-          )}s / ${targetRangeSec.toFixed(1)}s)...`
+          )}s / ${requestedRangeSec.toFixed(1)}s)...`
         })
 
-        // Stop immediately when either media reaches endSec OR wall/media approaches 300s hard cap
         if (
           video.currentTime >= endSec - 0.04 ||
-          mediaElapsedSec >= MAX_CLIP_DURATION_SEC - 0.05 ||
-          wallElapsedSec >= MAX_CLIP_DURATION_SEC - 0.05
+          mediaElapsedSec >= MAX_CLIP_DURATION_SEC - RECORDER_STOP_LEAD_SEC ||
+          wallElapsedSec >= MAX_CLIP_DURATION_SEC - RECORDER_STOP_LEAD_SEC
         ) {
           safeStopRecorder()
         }
       }, 80)
 
-      // Synchronous `recorder.start()` throw is caught by outer unified `finally`!
       activeRecorder.start(250)
       void video.play().catch(() => {
         fail(new Error("无法自动播放视频进行本地录制，请先手动点击播放后重试"))
@@ -511,7 +430,6 @@ export async function recordVideoClipToWebm(
 
     return result
   } finally {
-    // P1-6: Unified cleanup guarantees zero leaked timers, listeners, recorders, or capture tracks
     if (resources.pollTimer !== null) {
       clearInterval(resources.pollTimer)
       resources.pollTimer = null

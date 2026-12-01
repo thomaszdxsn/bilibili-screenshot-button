@@ -16,6 +16,12 @@ describe("Manifest V3 permissions & store compliance guard", () => {
       host_permissions: string[]
       optional_permissions: string[]
       optional_host_permissions: string[]
+      content_scripts: Array<{
+        matches: string[]
+        js: string[]
+        run_at?: string
+        world?: string
+      }>
     }
 
     expect(manifest.manifest_version).toBe(3)
@@ -33,6 +39,12 @@ describe("Manifest V3 permissions & store compliance guard", () => {
       "https://*.bilivideo.cn/*",
       "https://*.hdslb.com/*"
     ])
+
+    // No MAIN-world bridge script: public UGC verification runs strictly in Background SW
+    expect(manifest.content_scripts.length).toBe(1)
+    expect(manifest.content_scripts[0].world).toBeUndefined()
+    expect(manifest.content_scripts[0].js).toEqual(["content.js"])
+    expect(manifest.content_scripts[0].run_at).toBe("document_idle")
   })
 
   it("provides compliant zh_CN and en locales without sensitive wording", () => {

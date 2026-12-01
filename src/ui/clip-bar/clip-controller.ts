@@ -15,18 +15,19 @@ import {
   cancelPendingClipPermissions,
   checkClipPermissions,
   clipDashStreamToMp4,
-  requestClipPermissions
+  requestClipPermissions,
+  requestVerifiedPublicMedia,
+  type PublicMediaGrantResponse,
+  type VerifiedPublicMediaGrantResponse
 } from "../../core/clipper/dash-clipper"
 import { recordVideoClipToWebm } from "../../core/clipper/recorder-clipper"
-import { selectBestDashStreams } from "../../core/clipper/sidx-parser"
-import type { CapturedPlayInfo, ClipProgress } from "../../core/clipper/types"
+import type { ClipProgress } from "../../core/clipper/types"
 
 export interface MediaIdentitySnapshot {
   videoEl: HTMLVideoElement | null
   href: string
   videoKey: string
   bvid: string
-  cid?: number
   routeGeneration: number
 }
 
@@ -34,9 +35,13 @@ export interface ClipControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getMediaSnapshot: () => MediaIdentitySnapshot
   getOverlayRoot: () => ShadowRoot
-  getPlayInfo: () => CapturedPlayInfo | null
   isDrmDetected: () => boolean
   showToast: (message: string, variant?: "success" | "info" | "error") => void
+  /** Injectable verifier for deterministic unit tests */
+  verifyPublicMedia?: (
+    targetWidth: number,
+    targetHeight: number
+  ) => Promise<PublicMediaGrantResponse>
 }
 
 function isSameMediaSnapshot(
@@ -47,7 +52,6 @@ function isSameMediaSnapshot(
   if (a.videoKey !== b.videoKey) return false
   if (a.routeGeneration !== b.routeGeneration) return false
   if (a.bvid.toLowerCase() !== b.bvid.toLowerCase()) return false
-  if (a.cid !== undefined && b.cid !== undefined && a.cid !== b.cid) return false
   return true
 }
 
@@ -56,6 +60,14 @@ export class ClipBarController {
   private startSec = 0
   private endSec = 15
   private busy = false
+  private verifyingMedia = false
+  private verifyGeneration = 0
+  private verifiedMedia: {
+    snapshot: MediaIdentitySnapshot
+    grant: VerifiedPublicMediaGrantResponse
+  } | null = null
+  private verificationError: string | null = null
+
   private jobGeneration = 0
   private activeJobController: AbortController | null = null
   private activePermissionWaiterId: string | null = null
@@ -74,15 +86,26 @@ export class ClipBarController {
     return this.busy
   }
 
+  public getVerifiedGrant(): VerifiedPublicMediaGrantResponse | null {
+    if (!this.verifiedMedia) return null
+    const cur = this.deps.getMediaSnapshot()
+    return isSameMediaSnapshot(this.verifiedMedia.snapshot, cur)
+      ? this.verifiedMedia.grant
+      : null
+  }
+
+  public getPreferredEngine(): "dash" | "recorder" {
+    return this.preferredEngine
+  }
+
   public getComplianceStatus(): ComplianceCheckResult {
     const video = this.deps.getVideo()
-    const playInfo = this.deps.getPlayInfo()
     return evaluateClipCompliance({
       url: window.location.href,
       hasMediaKeys: Boolean(
         video && (video as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
       ),
-      isDrmFlag: Boolean(this.deps.isDrmDetected() || playInfo?.isDrm),
+      isDrmFlag: this.deps.isDrmDetected(),
       hasPlayableVideo: Boolean(video && video.readyState >= 1)
     })
   }
@@ -122,15 +145,72 @@ export class ClipBarController {
 
     this.fallbackHint = null
     this.progress = null
-    this.preferredEngine = this.hasUsableDash() ? "dash" : "recorder"
+    this.verificationError = null
     this.open = true
     this.render()
+    void this.verifyCurrentMediaNow()
+  }
+
+  public async verifyCurrentMediaNow(): Promise<VerifiedPublicMediaGrantResponse | null> {
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video) {
+      this.verificationError = "未找到视频播放器"
+      this.render()
+      return null
+    }
+
+    const existing = this.getVerifiedGrant()
+    if (existing) {
+      return existing
+    }
+
+    const myVerifyGen = ++this.verifyGeneration
+    this.verifyingMedia = true
+    this.verificationError = null
+    this.render()
+
+    const verifier = this.deps.verifyPublicMedia ?? requestVerifiedPublicMedia
+    try {
+      const res = await verifier(video.videoWidth, video.videoHeight)
+      if (myVerifyGen !== this.verifyGeneration) return null
+      if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
+
+      if (!res.ok) {
+        this.verifiedMedia = null
+        this.verificationError = res.reason
+        if (res.isComplianceBlock) {
+          this.deps.showToast(res.reason, "info")
+          this.close()
+        }
+        return null
+      }
+
+      this.verifiedMedia = { snapshot, grant: res }
+      this.verificationError = null
+      this.preferredEngine = res.hasDash && res.playInfo ? "dash" : "recorder"
+      return res
+    } catch (err) {
+      if (myVerifyGen !== this.verifyGeneration) return null
+      this.verifiedMedia = null
+      this.verificationError =
+        err instanceof Error ? err.message : "无法独立核验当前视频为公开投稿"
+      return null
+    } finally {
+      if (myVerifyGen === this.verifyGeneration) {
+        this.verifyingMedia = false
+        this.render()
+      }
+    }
   }
 
   public close(): void {
+    this.verifyGeneration++
+    this.verifyingMedia = false
     this.cancelActiveJob()
     this.open = false
     this.fallbackHint = null
+    this.verificationError = null
     this.progress = null
     if (this.barEl) {
       this.barEl.remove()
@@ -139,12 +219,16 @@ export class ClipBarController {
   }
 
   public onVideoRouteChanged(): void {
+    this.verifiedMedia = null
+    this.verifyGeneration++
     if (this.busy || this.open) {
       this.close()
     }
   }
 
   public onDrmOrMediaInvalidated(reason?: string): void {
+    this.verifiedMedia = null
+    this.verifyGeneration++
     if (this.busy || this.open) {
       this.close()
       if (reason) {
@@ -188,53 +272,29 @@ export class ClipBarController {
     this.close()
   }
 
-  private isPlayInfoBoundToSnapshot(
-    playInfo: CapturedPlayInfo | null,
-    snapshot: MediaIdentitySnapshot
-  ): playInfo is CapturedPlayInfo {
-    if (!playInfo) return false
-    if (playInfo.routeGeneration !== snapshot.routeGeneration) return false
-    // P0-2: Whenever page has a BV ID, playInfo MUST carry the exact matching BV ID!
-    if (snapshot.bvid) {
-      if (!playInfo.bvid || playInfo.bvid.toLowerCase() !== snapshot.bvid.toLowerCase()) {
-        return false
-      }
-    }
-    if (snapshot.cid !== undefined && playInfo.cid !== undefined && playInfo.cid !== snapshot.cid) {
-      return false
-    }
-    return true
-  }
-
-  private hasUsableDash(): boolean {
-    const snapshot = this.deps.getMediaSnapshot()
-    const playInfo = this.deps.getPlayInfo()
-    const video = snapshot.videoEl
-    if (!video || !this.isPlayInfoBoundToSnapshot(playInfo, snapshot)) return false
-    const selected = selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight)
-    if (!selected) return false
-    if (selected.hasDeclaredAudio && !selected.audio) return false
-    return true
+  private hasVerifiedDash(): boolean {
+    const grant = this.getVerifiedGrant()
+    return Boolean(grant && grant.hasDash && grant.playInfo)
   }
 
   private getStreamQualityLabel(): string {
-    const video = this.deps.getVideo()
-    const playInfo = this.deps.getPlayInfo()
-    if (this.preferredEngine === "recorder" || !this.hasUsableDash()) {
-      return "本地播放录制 (WebM)"
+    if (this.verifyingMedia) {
+      return "正在独立核验公开流..."
     }
-    if (playInfo && video) {
-      const selected = selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight)
-      if (selected?.video) {
-        const h = selected.video.height ?? video.videoHeight
-        const safeH =
-          typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384
-            ? `${h}P `
-            : ""
-        return `当前播放流 (${safeH}DASH MP4)`
-      }
+    const grant = this.getVerifiedGrant()
+    if (!grant) {
+      return "未完成公开视频核验"
     }
-    return "本地播放录制 (WebM)"
+    if (this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo) {
+      return "已核验公开投稿 · 本地录制 (WebM)"
+    }
+    const track = grant.playInfo.dash?.video[0]
+    const h = track?.height ?? this.deps.getVideo()?.videoHeight
+    const safeH =
+      typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384
+        ? `${h}P `
+        : ""
+    return `已核验公开流 (${safeH}DASH MP4)`
   }
 
   private isJobOwner(
@@ -242,7 +302,11 @@ export class ClipBarController {
     controller: AbortController,
     initialSnapshot: MediaIdentitySnapshot
   ): boolean {
-    if (gen !== this.jobGeneration || this.activeJobController !== controller || controller.signal.aborted) {
+    if (
+      gen !== this.jobGeneration ||
+      this.activeJobController !== controller ||
+      controller.signal.aborted
+    ) {
       return false
     }
     return isSameMediaSnapshot(initialSnapshot, this.deps.getMediaSnapshot())
@@ -295,7 +359,29 @@ export class ClipBarController {
       return
     }
 
-    const validation = validateClipRange(this.startSec, this.endSec, video.duration)
+    // Independently verify public UGC identity via Background SW before ANY engine (DASH or WebM)!
+    let grant = this.getVerifiedGrant()
+    if (!grant) {
+      grant = await this.verifyCurrentMediaNow()
+      if (!grant || !isSameMediaSnapshot(initialSnapshot, this.deps.getMediaSnapshot())) {
+        if (this.verificationError) {
+          this.deps.showToast(this.verificationError, "error")
+        }
+        return
+      }
+    }
+
+    const effectiveDuration =
+      grant.authoritativeDurationSec > 0
+        ? Math.min(
+            grant.authoritativeDurationSec,
+            Number.isFinite(video.duration) && video.duration > 0
+              ? video.duration
+              : grant.authoritativeDurationSec
+          )
+        : video.duration
+
+    const validation = validateClipRange(this.startSec, this.endSec, effectiveDuration)
     if (!validation.valid) {
       this.deps.showToast(validation.reason ?? "区间无效", "error")
       return
@@ -309,15 +395,10 @@ export class ClipBarController {
     this.fallbackHint = null
 
     const useRecorder =
-      forceRecorder || this.preferredEngine === "recorder" || !this.hasUsableDash()
+      forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
 
     try {
-      if (!useRecorder) {
-        const playInfo = this.deps.getPlayInfo()
-        if (!this.isPlayInfoBoundToSnapshot(playInfo, initialSnapshot)) {
-          throw new Error("当前播放流尚未与页面视频完成绑定，请切换本地录制模式或刷新后重试")
-        }
-
+      if (!useRecorder && grant.playInfo) {
         this.progress = {
           phase: "permission",
           percent: 3,
@@ -343,7 +424,6 @@ export class ClipBarController {
           this.activePermissionWaiterId = null
         }
 
-        // Re-verify compliance & identical media snapshot after async permission dialog (P1-2)
         const postPermCompliance = this.getComplianceStatus()
         if (!postPermCompliance.allowed) {
           this.deps.showToast(postPermCompliance.reason ?? "当前页面已不再允许切片", "info")
@@ -359,7 +439,8 @@ export class ClipBarController {
         }
 
         const result = await clipDashStreamToMp4({
-          playInfo,
+          grantId: grant.grantId,
+          playInfo: grant.playInfo,
           videoWidth: video.videoWidth,
           videoHeight: video.videoHeight,
           startSec: this.startSec,
@@ -432,7 +513,6 @@ export class ClipBarController {
         }
       }
     } finally {
-      // Only the owning job generation may clear shared busy/controller/waiter state (P1-3)
       if (myGen === this.jobGeneration && this.activeJobController === controller) {
         if (this.activePermissionWaiterId === waiterId) {
           this.activePermissionWaiterId = null
@@ -470,8 +550,10 @@ export class ClipBarController {
     }
 
     const video = this.deps.getVideo()
-    const validation = validateClipRange(this.startSec, this.endSec, video?.duration)
-    const hasDash = this.hasUsableDash()
+    const grant = this.getVerifiedGrant()
+    const effectiveDur = grant?.authoritativeDurationSec || video?.duration
+    const validation = validateClipRange(this.startSec, this.endSec, effectiveDur)
+    const hasDash = this.hasVerifiedDash()
     const isRecorder = this.preferredEngine === "recorder" || !hasDash
 
     this.barEl.replaceChildren()
@@ -603,7 +685,20 @@ export class ClipBarController {
 
     const statusDiv = document.createElement("div")
     statusDiv.className = "bs-clip-status"
-    if (validation.valid) {
+    if (this.verificationError) {
+      const errSpan = document.createElement("span")
+      errSpan.className = "bs-clip-err"
+      errSpan.textContent = this.verificationError
+      const retryBtn = document.createElement("button")
+      retryBtn.type = "button"
+      retryBtn.className = "bs-link-btn"
+      retryBtn.textContent = "重新核验"
+      retryBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        void this.verifyCurrentMediaNow()
+      })
+      statusDiv.append(errSpan, retryBtn)
+    } else if (validation.valid) {
       const durWrap = document.createElement("span")
       durWrap.append(document.createTextNode("已选时长："))
       const strong = document.createElement("strong")
@@ -649,12 +744,14 @@ export class ClipBarController {
       const exportBtn = document.createElement("button")
       exportBtn.type = "button"
       exportBtn.className = "bs-btn primary"
-      exportBtn.textContent = isRecorder
-        ? "💾 本地录制保存 (WebM)"
-        : "💾 保存片段 (MP4)"
-      exportBtn.disabled = !validation.valid
+      exportBtn.textContent = this.verifyingMedia
+        ? "核验中..."
+        : isRecorder
+          ? "💾 本地录制保存 (WebM)"
+          : "💾 保存片段 (MP4)"
+      exportBtn.disabled =
+        this.verifyingMedia || !validation.valid || Boolean(this.verificationError) || !grant
       exportBtn.addEventListener("click", (e) => {
-        // P0-2: Privileged export entrypoint strictly requires a trusted user gesture
         if (!e.isTrusted) return
         e.stopPropagation()
         void this.startExport(false)
@@ -683,7 +780,7 @@ export class ClipBarController {
       this.barEl.appendChild(progDiv)
     }
 
-    if (this.fallbackHint) {
+    if (this.fallbackHint && grant) {
       const fbDiv = document.createElement("div")
       fbDiv.className = "bs-clip-fallback"
       const fbText = document.createElement("span")

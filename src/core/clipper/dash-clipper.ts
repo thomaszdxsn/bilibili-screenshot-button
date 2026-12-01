@@ -17,7 +17,7 @@ import type {
 
 const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per chunk (under 4 MiB server cap)
 const FALLBACK_HEADER_PROBE_END = 65535
-const FETCH_RANGE_TIMEOUT_MS = 30_000 // P0-1: Bounded deadline prevents indefinite hang
+const FETCH_RANGE_TIMEOUT_MS = 30_000
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const binary = atob(base64)
@@ -44,6 +44,68 @@ function concatUint8Arrays(chunks: readonly Uint8Array[]): Uint8Array {
 export interface ClipPermissionStatus {
   granted: boolean
   reason?: string
+}
+
+export interface VerifiedPublicMediaGrantResponse {
+  ok: true
+  grantId: string
+  bvid: string
+  cid: number
+  authoritativeDurationSec: number
+  isPublicUgc: true
+  hasDash: boolean
+  rawHadAudio: boolean
+  playInfo: CapturedPlayInfo | null
+}
+
+export interface FailedPublicMediaGrantResponse {
+  ok: false
+  reason: string
+  isComplianceBlock?: boolean
+}
+
+export type PublicMediaGrantResponse =
+  | VerifiedPublicMediaGrantResponse
+  | FailedPublicMediaGrantResponse
+
+/**
+ * Requests Background SW to independently verify the current tab's real URL against
+ * `api.bilibili.com` and issue a bound capability `grantId`.
+ */
+export async function requestVerifiedPublicMedia(
+  targetWidth: number,
+  targetHeight: number
+): Promise<PublicMediaGrantResponse> {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      {
+        type: "BILISHOT_VERIFY_PUBLIC_MEDIA",
+        targetWidth,
+        targetHeight
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({
+            ok: false,
+            reason: chrome.runtime.lastError.message || "后台公开视频核验通道异常"
+          })
+          return
+        }
+        if (res && res.ok === true && typeof res.grantId === "string") {
+          resolve(res as VerifiedPublicMediaGrantResponse)
+          return
+        }
+        resolve({
+          ok: false,
+          reason:
+            typeof res?.reason === "string"
+              ? res.reason
+              : "无法独立证实当前视频为公开投稿，已拒绝切片",
+          isComplianceBlock: Boolean(res?.isComplianceBlock)
+        })
+      }
+    )
+  })
 }
 
 export async function checkClipPermissions(): Promise<ClipPermissionStatus> {
@@ -103,20 +165,20 @@ class ClipFetchSession {
   >()
   private closed = false
 
-  constructor(allowedUrls: readonly string[]) {
+  constructor(grantId: string) {
     this.jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     this.port = chrome.runtime.connect({ name: "bilishot-clip-fetch" })
+    // Send ONLY the Background-issued capability grantId — NEVER client-supplied URL allowlists!
     this.port.postMessage({
       type: "START_JOB",
       jobId: this.jobId,
-      allowedUrls: [...allowedUrls]
+      grantId
     })
 
     this.port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== "object") return
       const reqId = String(msg.requestId || "")
       if (msg.type === "ERROR" && !reqId) {
-        // Session-level error (e.g. START_JOB rejected): fail all pending requests immediately
         const err = new Error(typeof msg.error === "string" ? msg.error : "切片会话启动失败")
         for (const req of this.pending.values()) {
           window.clearTimeout(req.timer)
@@ -280,7 +342,6 @@ async function fetchInitAndSidx(
     return { initBytes, sidx }
   }
 
-  // Only the initial fallback probe (0..65535) is permitted to shorten at EOF
   const probe = await fetchStreamRangeChunked(
     session,
     stream,
@@ -327,6 +388,7 @@ async function raceFailFast<T extends readonly unknown[]>(
 }
 
 export interface DashClipParams {
+  grantId: string
   playInfo: CapturedPlayInfo
   videoWidth: number
   videoHeight: number
@@ -337,23 +399,19 @@ export interface DashClipParams {
 }
 
 export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipResult> {
-  const { playInfo, videoWidth, videoHeight, startSec, endSec, signal, onProgress } = params
+  const { grantId, playInfo, videoWidth, videoHeight, startSec, endSec, signal, onProgress } =
+    params
 
   const streams = selectBestDashStreams(playInfo, videoWidth, videoHeight)
   if (!streams) {
     throw new Error("未检测到可切片的 DASH 播放流，可切换至本地录制模式")
   }
 
-  // P1-5: Never silently produce muted MP4 if raw media declared audio tracks
   if (streams.hasDeclaredAudio && !streams.audio) {
     throw new Error("当前视频声明包含音轨但未匹配到有效音频流，请切换至本地录制模式")
   }
 
-  // P0-2: Bind ONLY the selected 1-2 stream URLs to this job's background session
-  const boundUrls = streams.audio
-    ? [streams.video.baseUrl, streams.audio.baseUrl]
-    : [streams.video.baseUrl]
-  const session = new ClipFetchSession(boundUrls)
+  const session = new ClipFetchSession(grantId)
 
   try {
     onProgress?.({
@@ -390,7 +448,6 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
           )
         : null
 
-    // Enforce 300-second ceiling on actual keyframe-aligned span BEFORE fetching media bytes
     const actualVideoCheck = validateActualExportDuration(
       videoSelection.actualStartSec,
       videoSelection.actualEndSec
@@ -470,7 +527,6 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
       audioMediaOffset: audioSelection?.byteStart ?? 0
     })
 
-    // P1-4: Post-mux 300s duration assertion using exact sample-level presentation span
     const muxedDurationCheck = validateActualExportDuration(0, remuxed.durationSec)
     if (!muxedDurationCheck.valid) {
       throw new Error(muxedDurationCheck.reason || "封装后的片段时长超过 5 分钟上限")

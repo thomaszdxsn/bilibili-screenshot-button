@@ -58,12 +58,6 @@ async function run() {
     },
     {
       ...commonConfig,
-      entryPoints: [join(ROOT, "src", "content", "page-bridge.ts")],
-      outfile: join(OUT_DIR, "page-bridge.js"),
-      format: "iife"
-    },
-    {
-      ...commonConfig,
       entryPoints: [join(ROOT, "src", "background", "index.ts")],
       outfile: join(OUT_DIR, "background.js"),
       format: "esm"

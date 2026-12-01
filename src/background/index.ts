@@ -3,9 +3,14 @@ import {
   OPTIONAL_CLIP_PERMISSIONS
 } from "../shared/settings"
 import { attachClipFetchPortHandler } from "./clip-port-handler"
+import {
+  VerifiedMediaGrantStore,
+  verifyPublicMediaFromBilibiliApi
+} from "./public-media-verifier"
 import { isAuthorizedContentSender } from "./range-guard"
 
 const DNR_REFERER_RULE_ID = 9101
+const grantStore = new VerifiedMediaGrantStore()
 
 async function hasClipPermissions(): Promise<boolean> {
   return chrome.permissions.contains({
@@ -14,7 +19,7 @@ async function hasClipPermissions(): Promise<boolean> {
   })
 }
 
-// ---- Lease-based DNR Referer Rule Management (P1-3) ----
+// ---- Lease-based DNR Referer Rule Management ----
 const activeDnrLeases = new Set<string>()
 const activeAbortRegistry = new Map<string, AbortController>()
 let dnrInstalled = false
@@ -34,12 +39,10 @@ async function removeDnrSessionRule(): Promise<void> {
     })
     dnrInstalled = false
   } catch (err) {
-    // Keep `dnrInstalled = true` on removal failure so future cleanup attempts still know to retry
     console.error("[BiliShot] Failed to remove DNR session rule:", err)
   }
 }
 
-// Proactively clear any stale DNR session rule left behind across Service Worker restarts
 void runDnrSerialized(async () => {
   if (activeDnrLeases.size === 0) {
     await removeDnrSessionRule()
@@ -101,7 +104,6 @@ async function releaseDnrLease(leaseId: string): Promise<void> {
 }
 
 function revokeAllLeasesAndClearDnr(): void {
-  // First abort every active fetch so in-flight requests terminate cleanly before clearing DNR
   for (const ctrl of activeAbortRegistry.values()) {
     ctrl.abort()
   }
@@ -118,7 +120,7 @@ if (chrome.permissions?.onRemoved) {
   })
 }
 
-// ---- Per-Waiter Single-Flight Permission Consent Popup (P1-3) ----
+// ---- Per-Waiter Single-Flight Permission Consent Popup ----
 interface PermissionFlight {
   flightId: string
   requestId: string
@@ -226,7 +228,6 @@ function cancelSinglePermissionWaiter(waiterId: string): void {
   flight.waiters.delete(waiterId)
   resolver({ granted: false, reason: "已取消授权请求" })
 
-  // Only close the shared consent window once the LAST waiter has cancelled!
   if (flight.waiters.size === 0) {
     const winId = flight.windowId
     const fid = flight.flightId
@@ -239,6 +240,63 @@ function cancelSinglePermissionWaiter(waiterId: string): void {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false
+
+  // Independent Background-side public UGC verification via api.bilibili.com (uses browser-trusted sender.url!)
+  if (message.type === "BILISHOT_VERIFY_PUBLIC_MEDIA") {
+    if (!isAuthorizedContentSender(sender, chrome.runtime.id) || !sender.url) {
+      sendResponse({ ok: false, reason: "未授权的发送方或缺少可信页面地址" })
+      return false
+    }
+    const targetWidth =
+      typeof message.targetWidth === "number" && Number.isFinite(message.targetWidth)
+        ? message.targetWidth
+        : 0
+    const targetHeight =
+      typeof message.targetHeight === "number" && Number.isFinite(message.targetHeight)
+        ? message.targetHeight
+        : 0
+
+    verifyPublicMediaFromBilibiliApi({
+      pageUrl: sender.url,
+      targetWidth,
+      targetHeight
+    })
+      .then((outcome) => {
+        if (!outcome.ok) {
+          sendResponse(outcome)
+          return
+        }
+        const grant = grantStore.issue({
+          sender: {
+            tabId: sender.tab?.id,
+            frameId: sender.frameId,
+            url: sender.url
+          },
+          bvid: outcome.bvid,
+          cid: outcome.cid,
+          partNumber: outcome.partNumber,
+          allowedUrls: outcome.allowedUrls
+        })
+        sendResponse({
+          ok: true,
+          grantId: grant.grantId,
+          bvid: outcome.bvid,
+          cid: outcome.cid,
+          authoritativeDurationSec: outcome.authoritativeDurationSec,
+          isPublicUgc: true,
+          hasDash: outcome.hasDash,
+          rawHadAudio: outcome.rawHadAudio,
+          playInfo: outcome.playInfo
+        })
+      })
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          reason: err instanceof Error ? err.message : "公开视频核验失败"
+        })
+      })
+    return true
+  }
 
   if (message.type === "BILISHOT_CHECK_CLIP_PERMISSIONS") {
     if (!isAuthorizedContentSender(sender, chrome.runtime.id)) {
@@ -343,6 +401,12 @@ chrome.runtime.onConnect.addListener((port) => {
 
   attachClipFetchPortHandler(port, {
     hasClipPermissions,
+    resolveGrant: (grantId) =>
+      grantStore.resolveForSender(grantId, {
+        tabId: port.sender?.tab?.id,
+        frameId: port.sender?.frameId,
+        url: port.sender?.url
+      }),
     acquireDnrLease,
     releaseDnrLease,
     registerActiveAbort: (leaseId, ctrl) => activeAbortRegistry.set(leaseId, ctrl),

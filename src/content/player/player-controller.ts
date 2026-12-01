@@ -1,9 +1,4 @@
 import {
-  CONTENT_SOURCE,
-  validateBridgeMessage
-} from "../../core/clipper/bridge-protocol"
-import type { CapturedPlayInfo } from "../../core/clipper/types"
-import {
   buildScreenshotFilename,
   canvasToBlob,
   copyPngPromiseToClipboard,
@@ -45,7 +40,6 @@ const CAMERA_SVG = `
 
 export class BiliShotPlayerController {
   private settings: BiliShotSettings = { ...DEFAULT_SETTINGS }
-  private playInfo: CapturedPlayInfo | null = null
   private currentVideoKey = ""
   private routeGeneration = 0
   private drmDetectedOnCurrentMedia = false
@@ -65,7 +59,7 @@ export class BiliShotPlayerController {
   private unsubscribeSettings: (() => void) | null = null
   private routePollTimer: number | null = null
 
-  private readonly onWindowMessageBound = (e: MessageEvent) => this.handleWindowMessage(e)
+  private readonly onRouteEventBound = () => this.checkRouteChange()
   private readonly onFullscreenChangeBound = () => this.handleFullscreenChange()
   private readonly onDocumentClickBound = (e: MouseEvent) => this.handleDocumentClick(e)
   private readonly onWindowKeydownBound = (e: KeyboardEvent) => this.handleWindowKeydown(e)
@@ -87,7 +81,6 @@ export class BiliShotPlayerController {
       getVideo: () => this.findVideo(),
       getMediaSnapshot: () => this.getMediaSnapshot(),
       getOverlayRoot: () => this.ensureOverlayRoot(),
-      getPlayInfo: () => this.playInfo,
       isDrmDetected: () => this.drmDetectedOnCurrentMedia,
       showToast: (msg, variant) => this.showToast(msg, variant)
     })
@@ -107,7 +100,9 @@ export class BiliShotPlayerController {
 
     this.currentVideoKey = getVideoKeyFromUrl(window.location.href)
 
-    window.addEventListener("message", this.onWindowMessageBound)
+    // Listen only to browser-native route events; NEVER accept MAIN-world window.postMessage playInfo!
+    window.addEventListener("popstate", this.onRouteEventBound)
+    window.addEventListener("hashchange", this.onRouteEventBound)
     document.addEventListener("fullscreenchange", this.onFullscreenChangeBound)
     document.addEventListener("webkitfullscreenchange", this.onFullscreenChangeBound)
     document.addEventListener("click", this.onDocumentClickBound)
@@ -115,11 +110,6 @@ export class BiliShotPlayerController {
 
     this.startDomObserver()
     this.ensureInjected()
-
-    window.postMessage(
-      { source: CONTENT_SOURCE, type: "REQUEST_PLAYINFO" },
-      window.location.origin
-    )
   }
 
   private getMediaSnapshot(): MediaIdentitySnapshot {
@@ -133,7 +123,6 @@ export class BiliShotPlayerController {
       href,
       videoKey: getVideoKeyFromUrl(href),
       bvid,
-      cid: this.playInfo?.cid,
       routeGeneration: this.routeGeneration
     }
   }
@@ -171,9 +160,7 @@ export class BiliShotPlayerController {
 
     this.boundVideoEl = video
 
-    // P1-2: Switching <video> elements immediately invalidates cached playInfo, stops auto-capture & aborts clip jobs
     if (hadPreviousVideo) {
-      this.playInfo = null
       this.drmDetectedOnCurrentMedia = false
       this.stitchController.onVideoSourceInvalidated()
       this.clipController.onDrmOrMediaInvalidated("播放器视频源已变更，已中止旧切片会话")
@@ -199,8 +186,6 @@ export class BiliShotPlayerController {
   }
 
   private handleVideoSourceReset(): void {
-    // P1-2: `emptied` clears stale playInfo, stops auto-capture, and aborts active clip jobs
-    this.playInfo = null
     this.drmDetectedOnCurrentMedia = Boolean(
       this.boundVideoEl &&
         (this.boundVideoEl as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
@@ -295,17 +280,13 @@ export class BiliShotPlayerController {
     }, 1500)
   }
 
-  private checkRouteChange(bridgeRouteGen?: number): void {
+  private checkRouteChange(): void {
     const nextKey = getVideoKeyFromUrl(window.location.href)
-    const genChanged =
-      typeof bridgeRouteGen === "number" && bridgeRouteGen > this.routeGeneration
-    if (nextKey === this.currentVideoKey && !genChanged) return
+    if (nextKey === this.currentVideoKey) return
 
     this.currentVideoKey = nextKey
-    this.routeGeneration = genChanged ? bridgeRouteGen! : this.routeGeneration + 1
-    this.playInfo = null
+    this.routeGeneration++
 
-    // P1-2: Do NOT wipe DRM detection if the active video element already holds mediaKeys!
     const currentVideo = this.findVideo()
     this.drmDetectedOnCurrentMedia = Boolean(
       currentVideo && (currentVideo as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
@@ -314,10 +295,6 @@ export class BiliShotPlayerController {
     this.closeMicroMenu()
     this.clipController.onVideoRouteChanged()
     this.stitchController.onVideoRouteChanged(nextKey)
-    window.postMessage(
-      { source: CONTENT_SOURCE, type: "REQUEST_PLAYINFO" },
-      window.location.origin
-    )
   }
 
   private ensureInjected(): void {
@@ -803,44 +780,6 @@ export class BiliShotPlayerController {
     }
   }
 
-  private handleWindowMessage(event: MessageEvent): void {
-    if (event.source !== window) return
-    const validated = validateBridgeMessage(
-      event.data,
-      event.origin,
-      window.location.origin
-    )
-    if (!validated) return
-
-    if (validated.type === "ROUTE_CHANGE") {
-      this.checkRouteChange(validated.routeGeneration)
-      return
-    }
-
-    if (validated.type === "PLAYINFO") {
-      // P0-2 & P1-2: Require exact routeGeneration match and strict BV match whenever page URL has a BV
-      if (validated.payload.routeGeneration !== this.routeGeneration) {
-        return
-      }
-      const currentBvid =
-        extractBvidFromUrl(window.location.href) ||
-        new URLSearchParams(window.location.search).get("bvid") ||
-        ""
-      if (currentBvid) {
-        if (
-          !validated.payload.bvid ||
-          currentBvid.toLowerCase() !== validated.payload.bvid.toLowerCase()
-        ) {
-          return
-        }
-      }
-      this.playInfo = validated.payload
-      if (validated.payload.isDrm) {
-        this.handleVideoEncrypted()
-      }
-    }
-  }
-
   private handleFullscreenChange(): void {
     this.closeMicroMenu()
     if (this.overlayHost) {
@@ -934,7 +873,8 @@ export class BiliShotPlayerController {
   }
 
   public destroy(): void {
-    window.removeEventListener("message", this.onWindowMessageBound)
+    window.removeEventListener("popstate", this.onRouteEventBound)
+    window.removeEventListener("hashchange", this.onRouteEventBound)
     document.removeEventListener("fullscreenchange", this.onFullscreenChangeBound)
     document.removeEventListener("webkitfullscreenchange", this.onFullscreenChangeBound)
     document.removeEventListener("click", this.onDocumentClickBound)
