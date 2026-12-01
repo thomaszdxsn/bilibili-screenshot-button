@@ -3,6 +3,9 @@ export type ImageFormat = "png" | "jpeg"
 export type FilenameTemplate = "{title}_{time}" | "{bvid}_{time}" | "bilibili_{timestamp}"
 export type SubtitleRenderStyle = "outline" | "capsule"
 
+export const DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT = 18
+export const DEFAULT_STITCH_BOTTOM_OFFSET_PCT = 0
+
 export interface BiliShotSettings {
   defaultAction: DefaultAction
   defaultFormat: ImageFormat
@@ -11,6 +14,8 @@ export interface BiliShotSettings {
   shortcutsEnabled: boolean
   includeExternalSubtitle: boolean
   subtitleRenderStyle: SubtitleRenderStyle
+  stitchSubtitleHeightPct: number
+  stitchBottomOffsetPct: number
 }
 
 export const DEFAULT_SETTINGS: BiliShotSettings = {
@@ -20,7 +25,9 @@ export const DEFAULT_SETTINGS: BiliShotSettings = {
   filenameTemplate: "{title}_{time}",
   shortcutsEnabled: true,
   includeExternalSubtitle: false,
-  subtitleRenderStyle: "outline"
+  subtitleRenderStyle: "outline",
+  stitchSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
+  stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT
 }
 
 export const SETTINGS_STORAGE_KEY = "bilishot_settings_v1"
@@ -78,6 +85,25 @@ export function normalizeSettings(
   const subtitleRenderStyle: SubtitleRenderStyle =
     input.subtitleRenderStyle === "capsule" ? "capsule" : "outline"
 
+  const stitchSubtitleHeightPct = Math.round(
+    clampNumber(
+      typeof input.stitchSubtitleHeightPct === "number"
+        ? input.stitchSubtitleHeightPct
+        : DEFAULT_SETTINGS.stitchSubtitleHeightPct,
+      8,
+      35
+    )
+  )
+  const stitchBottomOffsetPct = Math.round(
+    clampNumber(
+      typeof input.stitchBottomOffsetPct === "number"
+        ? input.stitchBottomOffsetPct
+        : DEFAULT_SETTINGS.stitchBottomOffsetPct,
+      0,
+      15
+    )
+  )
+
   return {
     defaultAction,
     defaultFormat,
@@ -85,30 +111,29 @@ export function normalizeSettings(
     filenameTemplate,
     shortcutsEnabled,
     includeExternalSubtitle,
-    subtitleRenderStyle
+    subtitleRenderStyle,
+    stitchSubtitleHeightPct,
+    stitchBottomOffsetPct
   }
 }
 
-function getStorageArea(): chrome.storage.StorageArea | null {
-  if (typeof chrome === "undefined" || !chrome.storage) return null
-  return chrome.storage.sync ?? chrome.storage.local ?? null
+/**
+ * Strictly use `chrome.storage.local` so all preferences remain 100% local on-device
+ * without syncing to any cloud account.
+ */
+function getLocalStorageArea(): chrome.storage.StorageArea | null {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) return null
+  return chrome.storage.local
 }
 
 export async function loadSettings(): Promise<BiliShotSettings> {
-  const area = getStorageArea()
+  const area = getLocalStorageArea()
   if (!area) return { ...DEFAULT_SETTINGS }
   try {
     const result = await area.get(SETTINGS_STORAGE_KEY)
     return normalizeSettings(result[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>)
   } catch {
-    try {
-      const localResult = await chrome.storage.local.get(SETTINGS_STORAGE_KEY)
-      return normalizeSettings(
-        localResult[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>
-      )
-    } catch {
-      return { ...DEFAULT_SETTINGS }
-    }
+    return { ...DEFAULT_SETTINGS }
   }
 }
 
@@ -117,14 +142,12 @@ export async function saveSettings(
 ): Promise<BiliShotSettings> {
   const current = await loadSettings()
   const next = normalizeSettings({ ...current, ...patch })
-  const area = getStorageArea()
+  const area = getLocalStorageArea()
   if (area) {
     try {
       await area.set({ [SETTINGS_STORAGE_KEY]: next })
     } catch {
-      if (chrome.storage?.local) {
-        await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next })
-      }
+      // ignore quota/context errors cleanly
     }
   }
   return next
@@ -140,7 +163,7 @@ export function subscribeSettings(
     changes: Record<string, chrome.storage.StorageChange>,
     areaName: string
   ) => {
-    if (areaName !== "sync" && areaName !== "local") return
+    if (areaName !== "local") return
     const change = changes[SETTINGS_STORAGE_KEY]
     if (!change?.newValue) return
     listener(normalizeSettings(change.newValue as Partial<BiliShotSettings>))

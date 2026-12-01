@@ -1,5 +1,9 @@
-import type { SubtitleRenderStyle } from "../shared/settings"
-import { clampNumber } from "../shared/settings"
+import {
+  clampNumber,
+  DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
+  DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
+  type SubtitleRenderStyle
+} from "../shared/settings"
 import { drawSubtitleOverlay } from "./subtitle-adapter"
 
 export const MAX_STITCH_FRAMES = 20
@@ -46,8 +50,8 @@ export interface StitchConfig {
 }
 
 export const DEFAULT_STITCH_CONFIG: StitchConfig = {
-  globalSubtitleHeightPct: 16,
-  globalBottomOffsetPct: 0,
+  globalSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
+  globalBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
   gapStyle: "thin",
   exportWidthMode: "social1280",
   burnExternalSubtitles: true,
@@ -121,9 +125,21 @@ export function getGapPixels(gapStyle: GapStyle): number {
   }
 }
 
+export interface ComputeLayoutOptions {
+  /** Optional width ceiling used for lightweight downsampled previews (e.g. capsule / workbench). */
+  maxWidthOverride?: number
+}
+
+/**
+ * Computes exact integer slice coordinates and guarantees:
+ * 1. `srcY` is always clamped within `[0, frame.height - 1]` and `srcY + srcH <= frame.height` (even for 1px frames).
+ * 2. Total final height (sum of all `destH` + all `gapPx` + `footerHeight`) NEVER exceeds `MAX_CANVAS_HEIGHT (16,384px)`
+ *    and total pixels NEVER exceed `MAX_CANVAS_AREA`, with zero slice/footer overlap or truncation.
+ */
 export function computeStitchLayout(
   frames: readonly StitchFrameMeta[],
-  config: StitchConfig
+  config: StitchConfig,
+  options: ComputeLayoutOptions = {}
 ): StitchLayoutResult {
   const visibleFrames = frames.filter((f) => !f.hidden && f.width > 0 && f.height > 0)
   if (visibleFrames.length === 0) {
@@ -141,15 +157,21 @@ export function computeStitchLayout(
   }
 
   const maxSourceWidth = Math.max(...visibleFrames.map((f) => f.width))
-  const widthCap = config.exportWidthMode === "original" ? 1920 : 1280
+  const modeCap = config.exportWidthMode === "original" ? 1920 : 1280
+  const widthCap =
+    options.maxWidthOverride && options.maxWidthOverride > 0
+      ? Math.min(modeCap, Math.floor(options.maxWidthOverride))
+      : modeCap
   const baseWidth = Math.max(1, Math.min(widthCap, maxSourceWidth))
   const baseGapPx = getGapPixels(config.gapStyle)
 
   const rawSlices = visibleFrames.map((frame) => {
     const range = resolveFrameCropRange(frame, config)
-    const srcY = Math.round((frame.height * range.topPct) / 100)
-    const srcBottom = Math.round((frame.height * range.bottomPct) / 100)
-    const srcH = Math.max(1, Math.min(frame.height - srcY, srcBottom - srcY))
+    const rawSrcY = Math.round((frame.height * range.topPct) / 100)
+    const srcY = clampNumber(rawSrcY, 0, Math.max(0, frame.height - 1))
+    const rawSrcBottom = Math.round((frame.height * range.bottomPct) / 100)
+    const srcBottom = clampNumber(rawSrcBottom, srcY + 1, frame.height)
+    const srcH = Math.max(1, srcBottom - srcY)
     const destH = Math.max(1, Math.round((srcH * baseWidth) / frame.width))
     return {
       frameId: frame.id,
@@ -162,15 +184,16 @@ export function computeStitchLayout(
     }
   })
 
-  const baseFooterHeight =
-    config.showAttributionFooter && config.attributionText.trim()
-      ? Math.round(clampNumber(baseWidth * 0.042, 36, 60))
-      : 0
+  const hasFooter = Boolean(config.showAttributionFooter && config.attributionText.trim())
+  const baseFooterHeight = hasFooter
+    ? Math.round(clampNumber(baseWidth * 0.042, 36, 60))
+    : 0
 
-  const totalGaps = Math.max(0, rawSlices.length - 1) * baseGapPx
-  const originalHeight =
-    rawSlices.reduce((acc, s) => acc + s.destH, 0) + totalGaps + baseFooterHeight
+  const gapCount = Math.max(0, rawSlices.length - 1)
+  const rawSliceSum = rawSlices.reduce((acc, s) => acc + s.destH, 0)
+  const originalHeight = rawSliceSum + gapCount * baseGapPx + baseFooterHeight
 
+  // Compute exact integer-safe scale factor
   let scaleFactor = 1
   if (originalHeight > MAX_CANVAS_HEIGHT) {
     scaleFactor = Math.min(scaleFactor, MAX_CANVAS_HEIGHT / originalHeight)
@@ -183,16 +206,57 @@ export function computeStitchLayout(
   }
 
   const wasScaledForLimit = scaleFactor < 0.9999
-  const outputWidth = Math.max(1, Math.floor(baseWidth * scaleFactor))
-  const gapPx = baseGapPx > 0 ? Math.max(1, Math.floor(baseGapPx * scaleFactor)) : 0
-  const footerHeight =
-    baseFooterHeight > 0 ? Math.max(24, Math.floor(baseFooterHeight * scaleFactor)) : 0
+
+  // Reserve exact integer gaps & footer FIRST, then fit slices strictly within remaining budget
+  let gapPx = baseGapPx > 0 ? Math.max(1, Math.floor(baseGapPx * scaleFactor)) : 0
+  let footerHeight = hasFooter
+    ? Math.max(20, Math.floor(baseFooterHeight * scaleFactor))
+    : 0
+
+  const minSlicesBudget = rawSlices.length
+  if (gapCount * gapPx + footerHeight + minSlicesBudget > MAX_CANVAS_HEIGHT) {
+    gapPx = 0
+    footerHeight = Math.max(0, Math.min(footerHeight, MAX_CANVAS_HEIGHT - minSlicesBudget))
+  }
+
+  const availableSliceHeight = MAX_CANVAS_HEIGHT - gapCount * gapPx - footerHeight
+  const sliceScale =
+    rawSliceSum > 0 ? Math.min(scaleFactor, availableSliceHeight / rawSliceSum) : scaleFactor
+
+  const destHeights = rawSlices.map((item) =>
+    Math.max(1, Math.floor(item.destH * sliceScale))
+  )
+
+  // Guarantee sum(destHeights) <= availableSliceHeight even after Math.max(1, ...) rounding
+  let sumDestHeights = destHeights.reduce((a, b) => a + b, 0)
+  while (sumDestHeights > availableSliceHeight) {
+    // Reduce tallest slice(s) by 1px until strictly within integer budget
+    let maxIdx = -1
+    let maxVal = 1
+    for (let i = 0; i < destHeights.length; i++) {
+      if (destHeights[i] > maxVal) {
+        maxVal = destHeights[i]
+        maxIdx = i
+      }
+    }
+    if (maxIdx < 0) break
+    destHeights[maxIdx]--
+    sumDestHeights--
+  }
+
+  let outputWidth = Math.max(1, Math.floor(baseWidth * sliceScale))
+  const finalTotalHeight = sumDestHeights + gapCount * gapPx + footerHeight
+
+  // Ensure pixel area also stays within MAX_CANVAS_AREA
+  if (outputWidth * finalTotalHeight > MAX_CANVAS_AREA) {
+    outputWidth = Math.max(1, Math.floor(MAX_CANVAS_AREA / Math.max(1, finalTotalHeight)))
+  }
 
   const slices: StitchSliceLayout[] = []
   let cursorY = 0
   for (let i = 0; i < rawSlices.length; i++) {
     const item = rawSlices[i]
-    const destH = Math.max(1, Math.floor(item.destH * scaleFactor))
+    const destH = destHeights[i]
     slices.push({
       frameId: item.frameId,
       isMain: item.isMain,
@@ -211,7 +275,7 @@ export function computeStitchLayout(
     }
   }
 
-  const outputHeight = Math.min(MAX_CANVAS_HEIGHT, cursorY + footerHeight)
+  const outputHeight = cursorY + footerHeight
 
   return {
     outputWidth,
@@ -222,17 +286,47 @@ export function computeStitchLayout(
     footerHeight,
     slices,
     wasScaledForLimit,
-    scaleFactor
+    scaleFactor: sliceScale
   }
 }
 
-function loadImageFromUrl(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error("无法加载帧图像"))
-    img.src = url
+interface DecodedImageHandle {
+  source: CanvasImageSource
+  dispose: () => void
+}
+
+async function decodeFrameBlob(frame: StitchFrame): Promise<DecodedImageHandle> {
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(frame.blob)
+    return {
+      source: bitmap,
+      dispose: () => {
+        try {
+          bitmap.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image()
+    el.onload = () => resolve(el)
+    el.onerror = () => reject(new Error("无法加载帧图像"))
+    el.src = frame.objectUrl
   })
+  return {
+    source: img,
+    dispose: () => {
+      img.src = ""
+    }
+  }
+}
+
+export interface RenderStitchOptions {
+  maxWidthOverride?: number
+  signal?: AbortSignal
 }
 
 export interface RenderedStitchResult {
@@ -240,11 +334,19 @@ export interface RenderedStitchResult {
   layout: StitchLayoutResult
 }
 
+/**
+ * Renders the stitched long image sequentially — decoding and disposing one frame at a time
+ * (`ImageBitmap.close()`) so peak RAM stays tiny even for 20×4K queues, and respecting
+ * cancellation (`AbortSignal`) for single-flight preview rendering.
+ */
 export async function renderStitchedCanvas(
   frames: readonly StitchFrame[],
-  config: StitchConfig
+  config: StitchConfig,
+  options: RenderStitchOptions = {}
 ): Promise<RenderedStitchResult> {
-  const layout = computeStitchLayout(frames, config)
+  const layout = computeStitchLayout(frames, config, {
+    maxWidthOverride: options.maxWidthOverride
+  })
   const canvas = document.createElement("canvas")
   if (layout.outputWidth <= 0 || layout.outputHeight <= 0) {
     canvas.width = 1
@@ -267,43 +369,63 @@ export async function renderStitchedCanvas(
     frameMap.set(frame.id, frame)
   }
 
-  const loadedImages = await Promise.all(
-    layout.slices.map(async (slice) => {
-      const frame = frameMap.get(slice.frameId)!
-      const img = await loadImageFromUrl(frame.objectUrl)
-      return { slice, frame, img }
-    })
-  )
-
   // Reusable scratch canvas when burning external CC/AI subtitles before cropping
   let scratchCanvas: HTMLCanvasElement | null = null
   let scratchCtx: CanvasRenderingContext2D | null = null
 
-  for (const { slice, frame, img } of loadedImages) {
-    const shouldBurnSubtitle =
-      config.burnExternalSubtitles &&
-      frame.subtitleEnabled &&
-      frame.subtitleText.trim().length > 0
-
-    if (shouldBurnSubtitle) {
-      if (!scratchCanvas) {
-        scratchCanvas = document.createElement("canvas")
-        scratchCtx = scratchCanvas.getContext("2d")
+  try {
+    for (const slice of layout.slices) {
+      if (options.signal?.aborted) {
+        throw new DOMException("拼图渲染已取消", "AbortError")
       }
-      if (scratchCanvas && scratchCtx) {
-        scratchCanvas.width = frame.width
-        scratchCanvas.height = frame.height
-        scratchCtx.clearRect(0, 0, frame.width, frame.height)
-        scratchCtx.drawImage(img, 0, 0, frame.width, frame.height)
-        drawSubtitleOverlay(
-          scratchCtx,
-          frame.width,
-          frame.height,
-          frame.subtitleText,
-          config.subtitleStyle
-        )
+      const frame = frameMap.get(slice.frameId)
+      if (!frame) continue
+
+      const decoded = await decodeFrameBlob(frame)
+      try {
+        if (options.signal?.aborted) {
+          throw new DOMException("拼图渲染已取消", "AbortError")
+        }
+
+        const shouldBurnSubtitle =
+          config.burnExternalSubtitles &&
+          frame.subtitleEnabled &&
+          frame.subtitleText.trim().length > 0
+
+        if (shouldBurnSubtitle) {
+          if (!scratchCanvas) {
+            scratchCanvas = document.createElement("canvas")
+            scratchCtx = scratchCanvas.getContext("2d")
+          }
+          if (scratchCanvas && scratchCtx) {
+            scratchCanvas.width = frame.width
+            scratchCanvas.height = frame.height
+            scratchCtx.clearRect(0, 0, frame.width, frame.height)
+            scratchCtx.drawImage(decoded.source, 0, 0, frame.width, frame.height)
+            drawSubtitleOverlay(
+              scratchCtx,
+              frame.width,
+              frame.height,
+              frame.subtitleText,
+              config.subtitleStyle
+            )
+            ctx.drawImage(
+              scratchCanvas,
+              slice.srcX,
+              slice.srcY,
+              slice.srcW,
+              slice.srcH,
+              slice.destX,
+              slice.destY,
+              slice.destW,
+              slice.destH
+            )
+            continue
+          }
+        }
+
         ctx.drawImage(
-          scratchCanvas,
+          decoded.source,
           slice.srcX,
           slice.srcY,
           slice.srcW,
@@ -313,21 +435,15 @@ export async function renderStitchedCanvas(
           slice.destW,
           slice.destH
         )
-        continue
+      } finally {
+        decoded.dispose()
       }
     }
-
-    ctx.drawImage(
-      img,
-      slice.srcX,
-      slice.srcY,
-      slice.srcW,
-      slice.srcH,
-      slice.destX,
-      slice.destY,
-      slice.destW,
-      slice.destH
-    )
+  } finally {
+    if (scratchCanvas) {
+      scratchCanvas.width = 0
+      scratchCanvas.height = 0
+    }
   }
 
   if (layout.footerHeight > 0 && config.attributionText.trim()) {
@@ -335,7 +451,7 @@ export async function renderStitchedCanvas(
     ctx.fillStyle = "#101218"
     ctx.fillRect(0, footerY, layout.outputWidth, layout.footerHeight)
     ctx.fillStyle = "rgba(255, 255, 255, 0.72)"
-    const fontSize = Math.max(12, Math.round(layout.footerHeight * 0.38))
+    const fontSize = Math.max(10, Math.round(layout.footerHeight * 0.38))
     ctx.font = `500 ${fontSize}px "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif`
     ctx.textAlign = "center"
     ctx.textBaseline = "middle"
@@ -343,7 +459,7 @@ export async function renderStitchedCanvas(
       config.attributionText.trim(),
       layout.outputWidth / 2,
       footerY + layout.footerHeight / 2,
-      layout.outputWidth - 32
+      Math.max(16, layout.outputWidth - 24)
     )
   }
 

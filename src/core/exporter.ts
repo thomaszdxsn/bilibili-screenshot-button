@@ -23,10 +23,12 @@ export function sanitizeFilename(raw: string, maxLength = 60): string {
   if (chars.length <= maxLength) {
     return cleaned
   }
-  return chars
-    .slice(0, maxLength)
-    .join("")
-    .replace(/[\s.]+$/g, "") || "bilibili_video"
+  return (
+    chars
+      .slice(0, maxLength)
+      .join("")
+      .replace(/[\s.]+$/g, "") || "bilibili_video"
+  )
 }
 
 export function formatMediaTime(seconds: number, separator = "-"): string {
@@ -155,17 +157,67 @@ export function canvasToBlob(
   })
 }
 
-/**
- * Always encode as `image/png` when writing to ClipboardItem so Chrome/WeChat/Feishu/Notion
- * accept the pasted image reliably regardless of the user's preferred download format.
- */
-export async function copyCanvasToClipboard(canvas: HTMLCanvasElement): Promise<Blob> {
-  if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-    throw new Error("当前浏览器环境不支持图片剪贴板写入")
+export class ClipboardWriteError extends Error {
+  public readonly kind: "permission" | "unsupported" | "encoding"
+  constructor(message: string, kind: "permission" | "unsupported" | "encoding") {
+    super(message)
+    this.name = "ClipboardWriteError"
+    this.kind = kind
   }
-  const pngBlob = await canvasToBlob(canvas, "png")
-  await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })])
-  return pngBlob
+}
+
+/**
+ * Initiates `navigator.clipboard.write()` synchronously inside the user-gesture call stack
+ * using an async `Promise<Blob>` inside `ClipboardItem({ "image/png": pngBlobPromise })`.
+ * This preserves transient user activation even for slow 4K/stitched canvas encoding and
+ * always encodes as `image/png` so Chrome/WeChat/Feishu/Notion paste reliably.
+ */
+export async function copyPngPromiseToClipboard(
+  pngBlobPromise: Promise<Blob>
+): Promise<Blob> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    // Prevent unhandled rejection if caller passed an already-started promise
+    pngBlobPromise.catch(() => {})
+    throw new ClipboardWriteError(
+      "当前页面环境不支持图片剪贴板写入，请点击保存 PNG",
+      "unsupported"
+    )
+  }
+
+  let resolvedBlob: Blob | null = null
+  const trackedPromise = pngBlobPromise.then((blob) => {
+    resolvedBlob = blob
+    return blob
+  })
+
+  try {
+    const item = new ClipboardItem({ "image/png": trackedPromise })
+    await navigator.clipboard.write([item])
+    return resolvedBlob ?? (await trackedPromise)
+  } catch (err) {
+    const name = err instanceof Error ? err.name : ""
+    if (name === "NotAllowedError" || name === "SecurityError") {
+      throw new ClipboardWriteError(
+        "剪贴板写入被浏览器拒绝（页面失焦或嵌入帧权限受限），请改用「保存 PNG」",
+        "permission"
+      )
+    }
+    if (err instanceof ClipboardWriteError) {
+      throw err
+    }
+    throw new ClipboardWriteError(
+      err instanceof Error ? `复制失败：${err.message}` : "复制到剪贴板失败，请改用保存 PNG",
+      "encoding"
+    )
+  }
+}
+
+export function copyCanvasToClipboard(canvas: HTMLCanvasElement): Promise<Blob> {
+  return copyPngPromiseToClipboard(canvasToBlob(canvas, "png"))
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -190,6 +242,14 @@ export function isEditableElement(node: EventTarget | null): boolean {
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
       return true
     }
+    // Known Bilibili custom/closed-shadow comment & search host elements
+    if (
+      tag === "BILI-COMMENTS" ||
+      tag === "BILI-COMMENT-BOX" ||
+      tag === "BILI-RICH-TEXT"
+    ) {
+      return true
+    }
   }
   if (el.isContentEditable === true) {
     return true
@@ -199,11 +259,17 @@ export function isEditableElement(node: EventTarget | null): boolean {
     if (attr !== null && attr.toLowerCase() !== "false") {
       return true
     }
+    const role = el.getAttribute("role")
+    if (role === "textbox" || role === "combobox" || role === "searchbox") {
+      return true
+    }
   }
   return false
 }
 
-export function isEditableEvent(event: Pick<KeyboardEvent, "target"> & { composedPath?: () => EventTarget[] }): boolean {
+export function isEditableEvent(
+  event: Pick<KeyboardEvent, "target"> & { composedPath?: () => EventTarget[] }
+): boolean {
   if (isEditableElement(event.target)) return true
   if (typeof event.composedPath === "function") {
     for (const node of event.composedPath()) {

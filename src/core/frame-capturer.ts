@@ -71,6 +71,19 @@ export function getVideoMetadata(doc: Document = document): VideoMetadata {
   }
 }
 
+function resolvePlayerSubtitleRoot(
+  video: HTMLVideoElement,
+  explicitRoot?: Document | Element
+): Document | Element {
+  if (explicitRoot) return explicitRoot
+  return (
+    video.closest(".bpx-player-container") ||
+    video.closest(".bpx-player-primary-area") ||
+    video.closest("#bilibili-player") ||
+    document
+  )
+}
+
 export function captureVideoFrame(
   video: HTMLVideoElement,
   options: CaptureOptions = {}
@@ -92,7 +105,8 @@ export function captureVideoFrame(
 
   ctx.drawImage(video, 0, 0, width, height)
 
-  const detectedSubtitle = extractVisibleSubtitle(options.subtitleRoot ?? document)
+  const subtitleRoot = resolvePlayerSubtitleRoot(video, options.subtitleRoot)
+  const detectedSubtitle = extractVisibleSubtitle(subtitleRoot)
   if (options.overlaySubtitle && detectedSubtitle) {
     drawSubtitleOverlay(
       ctx,

@@ -1,24 +1,39 @@
 import type { SubtitleRenderStyle } from "../shared/settings"
 
-const SUBTITLE_SELECTORS = [
-  ".bpx-player-subtitle-panel-text",
+const BILINGUAL_GROUP_SELECTORS = [
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-major-group .bpx-player-subtitle-panel-text",
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-major-group span",
-  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group span",
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group .bpx-player-subtitle-panel-text",
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group span"
+]
+
+const FALLBACK_SUBTITLE_SELECTORS = [
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-text",
+  ".bpx-player-subtitle-panel-text",
   ".bili-subtitle-x-subtitle-panel-text",
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-group span"
 ]
 
-function isNodeVisible(el: Element): boolean {
-  if (typeof window === "undefined") return true
-  const style = window.getComputedStyle(el)
-  if (
-    style.display === "none" ||
-    style.visibility === "hidden" ||
-    Number(style.opacity) === 0
-  ) {
-    return false
+function isNodeAndAncestorsVisible(el: Element, stopAt: Document | Element): boolean {
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return true
   }
-  if (el instanceof HTMLElement) {
+
+  let current: Element | null = el
+  while (current) {
+    const style = window.getComputedStyle(current)
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      Number(style.opacity) === 0
+    ) {
+      return false
+    }
+    if (current === stopAt) break
+    current = current.parentElement
+  }
+
+  if (typeof HTMLElement !== "undefined" && el instanceof HTMLElement) {
     const rect = el.getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) {
       return false
@@ -27,26 +42,50 @@ function isNodeVisible(el: Element): boolean {
   return true
 }
 
+function appendUniqueLines(
+  nodes: Iterable<Element>,
+  stopAt: Document | Element,
+  seen: Set<string>,
+  lines: string[]
+): void {
+  for (const node of nodes) {
+    if (!isNodeAndAncestorsVisible(node, stopAt)) continue
+    const raw = (node.textContent ?? "").trim()
+    if (!raw) continue
+    for (const line of raw.split(/\r?\n/)) {
+      const cleaned = line.trim()
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned)
+        lines.push(cleaned)
+      }
+    }
+  }
+}
+
+/**
+ * Extracts visible external CC / AI subtitles scoped strictly to the active player container.
+ * Collects BOTH major and minor groups (for bilingual subtitles) in order with deduplication.
+ */
 export function extractVisibleSubtitle(root: Document | Element = document): string {
   const seen = new Set<string>()
   const lines: string[] = []
 
-  for (const selector of SUBTITLE_SELECTORS) {
+  // First collect bilingual major + minor groups together (do NOT stop after major only!)
+  for (const selector of BILINGUAL_GROUP_SELECTORS) {
+    const nodes = root.querySelectorAll(selector)
+    if (nodes.length > 0) {
+      appendUniqueLines(Array.from(nodes), root, seen, lines)
+    }
+  }
+  if (lines.length > 0) {
+    return lines.join("\n")
+  }
+
+  // Fallback for single-group or legacy subtitle DOM structures
+  for (const selector of FALLBACK_SUBTITLE_SELECTORS) {
     const nodes = root.querySelectorAll(selector)
     if (!nodes.length) continue
-
-    for (const node of Array.from(nodes)) {
-      if (!isNodeVisible(node)) continue
-      const raw = (node.textContent ?? "").trim()
-      if (!raw) continue
-      for (const line of raw.split(/\r?\n/)) {
-        const cleaned = line.trim()
-        if (cleaned && !seen.has(cleaned)) {
-          seen.add(cleaned)
-          lines.push(cleaned)
-        }
-      }
-    }
+    appendUniqueLines(Array.from(nodes), root, seen, lines)
     if (lines.length > 0) {
       break
     }

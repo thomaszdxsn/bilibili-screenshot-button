@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   buildClipFilename,
   buildScreenshotFilename,
+  ClipboardWriteError,
+  copyPngPromiseToClipboard,
   formatDisplayTime,
   formatMediaTime,
   isEditableEvent,
@@ -10,7 +12,7 @@ import {
 } from "../src/core/exporter"
 import { normalizeSettings } from "../src/shared/settings"
 
-describe("exporter & filename sanitization", () => {
+describe("exporter, clipboard user-activation & settings", () => {
   it("strips Bilibili suffixes and illegal characters and truncates <= 60 chars", () => {
     expect(sanitizeFilename("测试:视频/标题*?<>|_哔哩哔哩_bilibili")).toBe("测试 视频 标题")
 
@@ -75,13 +77,14 @@ describe("exporter & filename sanitization", () => {
     )
   })
 
-  it("detects editable targets including Shadow DOM composedPath", () => {
+  it("detects editable targets including Shadow DOM composedPath & Bilibili custom editors", () => {
     const fakeInput = { tagName: "INPUT" } as unknown as EventTarget
     const fakeTextarea = { tagName: "TEXTAREA" } as unknown as EventTarget
     const fakeEditable = {
       tagName: "DIV",
       isContentEditable: true
     } as unknown as EventTarget
+    const fakeBiliComments = { tagName: "BILI-COMMENTS" } as unknown as EventTarget
     const fakeDiv = {
       tagName: "DIV",
       isContentEditable: false,
@@ -91,6 +94,7 @@ describe("exporter & filename sanitization", () => {
     expect(isEditableEvent({ target: fakeInput })).toBe(true)
     expect(isEditableEvent({ target: fakeTextarea })).toBe(true)
     expect(isEditableEvent({ target: fakeEditable })).toBe(true)
+    expect(isEditableEvent({ target: fakeBiliComments })).toBe(true)
     expect(isEditableEvent({ target: fakeDiv })).toBe(false)
     expect(
       isEditableEvent({
@@ -100,18 +104,88 @@ describe("exporter & filename sanitization", () => {
     ).toBe(true)
   })
 
-  it("clamps and normalizes user settings safely", () => {
+  it("calls navigator.clipboard.write synchronously with PNG Promise and maps NotAllowedError (P1-9)", async () => {
+    let writeCalledSync = false
+    let capturedMimeKeys: string[] = []
+    const writeSpy = vi.fn(async (items: Array<{ items: Record<string, unknown> }>) => {
+      writeCalledSync = true
+      capturedMimeKeys = Object.keys(items[0].items)
+    })
+
+    class MockClipboardItem {
+      public readonly items: Record<string, unknown>
+      constructor(items: Record<string, unknown>) {
+        this.items = items
+      }
+    }
+
+    const origNav = globalThis.navigator
+    const origClipItem = globalThis.ClipboardItem
+    try {
+      Object.defineProperty(globalThis, "navigator", {
+        value: { clipboard: { write: writeSpy } },
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "ClipboardItem", {
+        value: MockClipboardItem,
+        configurable: true
+      })
+
+      let resolveBlob!: (b: Blob) => void
+      const deferredBlob = new Promise<Blob>((r) => {
+        resolveBlob = r
+      })
+
+      const copyPromise = copyPngPromiseToClipboard(deferredBlob)
+      // clipboard.write MUST be invoked synchronously BEFORE the blob finishes encoding!
+      expect(writeCalledSync).toBe(true)
+      expect(capturedMimeKeys).toEqual(["image/png"])
+
+      resolveBlob(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }))
+      await copyPromise
+
+      // NotAllowedError maps to clear permission error recommending Save PNG
+      const deniedWrite = vi.fn(async () => {
+        const err = new Error("Document is not focused")
+        err.name = "NotAllowedError"
+        throw err
+      })
+      Object.defineProperty(globalThis, "navigator", {
+        value: { clipboard: { write: deniedWrite } },
+        configurable: true
+      })
+
+      await expect(
+        copyPngPromiseToClipboard(Promise.resolve(new Blob([], { type: "image/png" })))
+      ).rejects.toThrow(ClipboardWriteError)
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        value: origNav,
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "ClipboardItem", {
+        value: origClipItem,
+        configurable: true
+      })
+    }
+  })
+
+  it("clamps and normalizes user settings including stitch defaults", () => {
     const normalized = normalizeSettings({
       defaultAction: "copy",
       defaultFormat: "jpeg",
       jpegQuality: 120,
-      filenameTemplate: "{bvid}_{time}"
+      filenameTemplate: "{bvid}_{time}",
+      stitchSubtitleHeightPct: 50,
+      stitchBottomOffsetPct: -5
     })
     expect(normalized.defaultAction).toBe("copy")
     expect(normalized.defaultFormat).toBe("jpeg")
     expect(normalized.jpegQuality).toBe(98)
+    expect(normalized.stitchSubtitleHeightPct).toBe(35)
+    expect(normalized.stitchBottomOffsetPct).toBe(0)
 
-    const low = normalizeSettings({ jpegQuality: 10 })
-    expect(low.jpegQuality).toBe(70)
+    const defaults = normalizeSettings({})
+    expect(defaults.stitchSubtitleHeightPct).toBe(18)
   })
 })

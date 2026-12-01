@@ -1,13 +1,16 @@
+import {
+  BRIDGE_SOURCE,
+  CONTENT_SOURCE,
+  isAllowedCdnHttpsUrl,
+  isBilibiliOrigin,
+  isTrustedPublicPlayurlApi
+} from "../core/clipper/bridge-protocol"
 import type { CapturedPlayInfo, DashStreamInfo } from "../core/clipper/types"
-
-const BRIDGE_SOURCE = "bilishot-page-bridge"
 
 interface RawDashTrack {
   id?: number
   baseUrl?: string
   base_url?: string
-  backupUrl?: string[]
-  backup_url?: string[]
   codecs?: string
   mimeType?: string
   mime_type?: string
@@ -51,18 +54,73 @@ interface RawPlayinfoEnvelope {
   }
 }
 
+interface RouteContext {
+  routeGeneration: number
+  href: string
+  bvid: string
+  cid?: number
+}
+
+function extractBvidFromHref(href: string): string {
+  const m = href.match(/\/video\/(BV[0-9A-Za-z]+)/i)
+  if (m) return m[1]
+  try {
+    const params = new URL(href).searchParams
+    return params.get("bvid") || ""
+  } catch {
+    return ""
+  }
+}
+
+function extractQueryIdentity(urlStr: string): { bvid: string; cid?: number } {
+  try {
+    const parsed = new URL(urlStr, window.location.href)
+    const bvid = parsed.searchParams.get("bvid") || ""
+    const cidRaw = parsed.searchParams.get("cid")
+    const cidNum = cidRaw ? Number(cidRaw) : NaN
+    return {
+      bvid,
+      cid: Number.isSafeInteger(cidNum) && cidNum > 0 ? cidNum : undefined
+    }
+  } catch {
+    return { bvid: "" }
+  }
+}
+
+function getCurrentInitialStateIdentity(): { bvid: string; cid?: number } {
+  const win = window as unknown as {
+    __INITIAL_STATE__?: {
+      bvid?: string
+      videoData?: { bvid?: string; cid?: number; pages?: Array<{ page?: number; cid?: number }> }
+      p?: number
+    }
+  }
+  const st = win.__INITIAL_STATE__
+  if (!st || typeof st !== "object") return { bvid: extractBvidFromHref(window.location.href) }
+  const bvid = st.bvid || st.videoData?.bvid || extractBvidFromHref(window.location.href)
+  let cid = st.videoData?.cid
+  try {
+    const pParam = Number(new URL(window.location.href).searchParams.get("p") || "1")
+    const matchedPage = st.videoData?.pages?.find((pg) => pg.page === pParam)
+    if (matchedPage?.cid) cid = matchedPage.cid
+  } catch {
+    // ignore
+  }
+  return {
+    bvid: typeof bvid === "string" ? bvid : "",
+    cid: typeof cid === "number" && Number.isSafeInteger(cid) && cid > 0 ? cid : undefined
+  }
+}
+
 function normalizeTrack(raw: RawDashTrack): DashStreamInfo | null {
   const baseUrl = raw.baseUrl || raw.base_url || ""
-  if (!baseUrl) return null
-  const backupUrls = (raw.backupUrl || raw.backup_url || []).filter(
-    (u): u is string => typeof u === "string" && u.length > 0
-  )
+  // Only forward allowlisted CDN HTTPS URLs; never broadcast unnecessary signed backup URLs
+  if (!isAllowedCdnHttpsUrl(baseUrl)) return null
   const seg = raw.SegmentBase || raw.segment_base
   return {
     id: Number(raw.id ?? 0),
     baseUrl,
-    backupUrls,
-    codecs: raw.codecs || "",
+    codecs: typeof raw.codecs === "string" ? raw.codecs : "",
     mimeType: raw.mimeType || raw.mime_type || "",
     width: typeof raw.width === "number" ? raw.width : undefined,
     height: typeof raw.height === "number" ? raw.height : undefined,
@@ -83,19 +141,17 @@ function normalizeTrack(raw: RawDashTrack): DashStreamInfo | null {
   }
 }
 
-function extractBvid(): string {
-  const m = window.location.href.match(/\/video\/(BV[0-9A-Za-z]+)/i)
-  if (m) return m[1]
-  const params = new URLSearchParams(window.location.search)
-  return params.get("bvid") || ""
-}
-
-function parsePlayinfoPayload(raw: RawPlayinfoEnvelope | null | undefined): CapturedPlayInfo | null {
+function parsePlayinfoPayload(
+  raw: RawPlayinfoEnvelope | null | undefined,
+  ctx: RouteContext
+): CapturedPlayInfo | null {
   if (!raw || typeof raw !== "object") return null
   const body = raw.data || raw.result
   if (!body || typeof body !== "object") return null
 
-  const isDrm = Boolean(body.is_drm || (typeof body.drm_tech_type === "number" && body.drm_tech_type > 0))
+  const isDrm = Boolean(
+    body.is_drm || (typeof body.drm_tech_type === "number" && body.drm_tech_type > 0)
+  )
   const dashRaw = body.dash
   const durationSec =
     typeof dashRaw?.duration === "number" && dashRaw.duration > 0
@@ -106,16 +162,19 @@ function parsePlayinfoPayload(raw: RawPlayinfoEnvelope | null | undefined): Capt
 
   if (dashRaw && Array.isArray(dashRaw.video) && dashRaw.video.length > 0) {
     const video = dashRaw.video
+      .slice(0, 32)
       .map(normalizeTrack)
       .filter((t): t is DashStreamInfo => t !== null)
-    const audio = (Array.isArray(dashRaw.audio) ? dashRaw.audio : [])
+    const audio = (Array.isArray(dashRaw.audio) ? dashRaw.audio.slice(0, 32) : [])
       .map(normalizeTrack)
       .filter((t): t is DashStreamInfo => t !== null)
 
     if (video.length > 0) {
       return {
-        pageUrl: window.location.href,
-        bvid: extractBvid(),
+        pageUrl: ctx.href,
+        bvid: ctx.bvid,
+        cid: ctx.cid,
+        routeGeneration: ctx.routeGeneration,
         durationSec,
         isDrm,
         dash: {
@@ -130,8 +189,10 @@ function parsePlayinfoPayload(raw: RawPlayinfoEnvelope | null | undefined): Capt
 
   if (Array.isArray(body.durl) && body.durl.length > 0) {
     return {
-      pageUrl: window.location.href,
-      bvid: extractBvid(),
+      pageUrl: ctx.href,
+      bvid: ctx.bvid,
+      cid: ctx.cid,
+      routeGeneration: ctx.routeGeneration,
       durationSec,
       isDrm,
       hasDurlOnly: true,
@@ -142,10 +203,21 @@ function parsePlayinfoPayload(raw: RawPlayinfoEnvelope | null | undefined): Capt
   return null
 }
 
+let routeGeneration = 0
+let lastKnownHref = window.location.href
 let lastPlayInfo: CapturedPlayInfo | null = null
+let initialPlayinfoConsumedForGen0 = false
 
 function publishPlayInfo(info: CapturedPlayInfo | null): void {
   if (!info) return
+  if (!isBilibiliOrigin(window.location.origin)) return
+  // Drop stale responses whose route generation or BV no longer matches current page
+  if (info.routeGeneration !== routeGeneration) return
+  const currentBvid = extractBvidFromHref(window.location.href)
+  if (currentBvid && info.bvid && currentBvid.toLowerCase() !== info.bvid.toLowerCase()) {
+    return
+  }
+
   lastPlayInfo = info
   try {
     window.postMessage(
@@ -157,23 +229,53 @@ function publishPlayInfo(info: CapturedPlayInfo | null): void {
       window.location.origin
     )
   } catch {
-    // ignore cross-origin frame restrictions
+    // ignore
   }
 }
 
-function inspectWindowPlayinfo(): void {
+function inspectInitialWindowPlayinfo(): void {
+  // Only read SSR `window.__playinfo__` during the initial page load (routeGeneration === 0),
+  // because Bilibili does NOT overwrite `window.__playinfo__` on SPA navigations!
+  if (routeGeneration !== 0) return
   const win = window as unknown as { __playinfo__?: RawPlayinfoEnvelope }
-  if (win.__playinfo__) {
-    publishPlayInfo(parsePlayinfoPayload(win.__playinfo__))
+  if (!win.__playinfo__) return
+  const id = getCurrentInitialStateIdentity()
+  const parsed = parsePlayinfoPayload(win.__playinfo__, {
+    routeGeneration: 0,
+    href: window.location.href,
+    bvid: id.bvid || extractBvidFromHref(window.location.href),
+    cid: id.cid
+  })
+  if (parsed) {
+    initialPlayinfoConsumedForGen0 = true
+    publishPlayInfo(parsed)
   }
 }
 
-function isPublicPlayurlEndpoint(urlStr: string): boolean {
-  return /\/x\/player\/(?:wbi\/)?playurl\b/i.test(urlStr)
+function handleRouteTransition(): void {
+  const nextHref = window.location.href
+  if (nextHref === lastKnownHref) return
+  lastKnownHref = nextHref
+  routeGeneration++
+  lastPlayInfo = null
+
+  if (!isBilibiliOrigin(window.location.origin)) return
+  try {
+    window.postMessage(
+      {
+        source: BRIDGE_SOURCE,
+        type: "ROUTE_CHANGE",
+        url: nextHref,
+        routeGeneration
+      },
+      window.location.origin
+    )
+  } catch {
+    // ignore
+  }
 }
 
 function installNetworkObservers(): void {
-  // Non-invasively observe Bilibili player's own fetch responses for public UGC playurl
   const origFetch = window.fetch
   if (typeof origFetch === "function") {
     window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
@@ -183,8 +285,22 @@ function installNetworkObservers(): void {
           : input instanceof URL
             ? input.href
             : input?.url || ""
+      const isTarget = Boolean(url && isTrustedPublicPlayurlApi(url, window.location.href))
+      // Snapshot route context & query BV/CID at request INITIATION time
+      const snapshotCtx: RouteContext | null = isTarget
+        ? (() => {
+            const q = extractQueryIdentity(url)
+            return {
+              routeGeneration,
+              href: window.location.href,
+              bvid: q.bvid || extractBvidFromHref(window.location.href),
+              cid: q.cid
+            }
+          })()
+        : null
+
       const promise = origFetch.call(this, input, init)
-      if (url && isPublicPlayurlEndpoint(url)) {
+      if (snapshotCtx) {
         promise
           .then((res) => {
             if (!res || !res.ok) return
@@ -192,7 +308,7 @@ function installNetworkObservers(): void {
               .clone()
               .json()
               .then((json: RawPlayinfoEnvelope) => {
-                publishPlayInfo(parsePlayinfoPayload(json))
+                publishPlayInfo(parsePlayinfoPayload(json, snapshotCtx))
               })
               .catch(() => {})
           })
@@ -202,16 +318,27 @@ function installNetworkObservers(): void {
     }
   }
 
-  // Non-invasively observe XMLHttpRequest responses for public UGC playurl
   const origOpen = XMLHttpRequest.prototype.open
   const origSend = XMLHttpRequest.prototype.send
+
   XMLHttpRequest.prototype.open = function (
-    this: XMLHttpRequest & { __bsUrl?: string },
+    this: XMLHttpRequest & { __bsCtx?: RouteContext | null },
     method: string,
     url: string | URL,
     ...rest: unknown[]
   ) {
-    this.__bsUrl = typeof url === "string" ? url : url.toString()
+    const urlStr = typeof url === "string" ? url : url.toString()
+    if (isTrustedPublicPlayurlApi(urlStr, window.location.href)) {
+      const q = extractQueryIdentity(urlStr)
+      this.__bsCtx = {
+        routeGeneration,
+        href: window.location.href,
+        bvid: q.bvid || extractBvidFromHref(window.location.href),
+        cid: q.cid
+      }
+    } else {
+      this.__bsCtx = null
+    }
     return (origOpen as (...args: unknown[]) => unknown).call(
       this,
       method,
@@ -219,16 +346,18 @@ function installNetworkObservers(): void {
       ...rest
     )
   }
+
   XMLHttpRequest.prototype.send = function (
-    this: XMLHttpRequest & { __bsUrl?: string },
+    this: XMLHttpRequest & { __bsCtx?: RouteContext | null },
     body?: Document | XMLHttpRequestBodyInit | null
   ) {
-    if (this.__bsUrl && isPublicPlayurlEndpoint(this.__bsUrl)) {
+    const snapshotCtx = this.__bsCtx
+    if (snapshotCtx) {
       this.addEventListener("load", () => {
         try {
           if (this.status >= 200 && this.status < 300 && this.responseText) {
             const json = JSON.parse(this.responseText) as RawPlayinfoEnvelope
-            publishPlayInfo(parsePlayinfoPayload(json))
+            publishPlayInfo(parsePlayinfoPayload(json, snapshotCtx))
           }
         } catch {
           // ignore
@@ -240,33 +369,18 @@ function installNetworkObservers(): void {
 }
 
 function installRouteObservers(): void {
-  const notifyRoute = () => {
-    try {
-      window.postMessage(
-        {
-          source: BRIDGE_SOURCE,
-          type: "ROUTE_CHANGE",
-          url: window.location.href
-        },
-        window.location.origin
-      )
-    } catch {
-      // ignore
-    }
-  }
-
   const wrapHistory = (method: "pushState" | "replaceState") => {
     const orig = history[method]
     history[method] = function (...args) {
       const result = orig.apply(this, args)
-      notifyRoute()
+      handleRouteTransition()
       return result
     }
   }
   wrapHistory("pushState")
   wrapHistory("replaceState")
-  window.addEventListener("popstate", notifyRoute)
-  window.addEventListener("hashchange", notifyRoute)
+  window.addEventListener("popstate", handleRouteTransition)
+  window.addEventListener("hashchange", handleRouteTransition)
 }
 
 function bootstrapBridge(): void {
@@ -276,21 +390,23 @@ function bootstrapBridge(): void {
 
   installNetworkObservers()
   installRouteObservers()
-  inspectWindowPlayinfo()
+  inspectInitialWindowPlayinfo()
 
   document.addEventListener("DOMContentLoaded", () => {
-    inspectWindowPlayinfo()
+    inspectInitialWindowPlayinfo()
   })
   window.addEventListener("load", () => {
-    inspectWindowPlayinfo()
+    inspectInitialWindowPlayinfo()
   })
 
   window.addEventListener("message", (event) => {
-    if (event.source !== window) return
+    if (event.source !== window || event.origin !== window.location.origin) return
     const data = event.data as { source?: string; type?: string } | null
-    if (data?.source === "bilishot-content" && data.type === "REQUEST_PLAYINFO") {
-      inspectWindowPlayinfo()
-      if (lastPlayInfo) {
+    if (data?.source === CONTENT_SOURCE && data.type === "REQUEST_PLAYINFO") {
+      if (routeGeneration === 0 && !initialPlayinfoConsumedForGen0) {
+        inspectInitialWindowPlayinfo()
+      }
+      if (lastPlayInfo && lastPlayInfo.routeGeneration === routeGeneration) {
         publishPlayInfo(lastPlayInfo)
       }
     }

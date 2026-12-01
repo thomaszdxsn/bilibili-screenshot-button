@@ -1,5 +1,6 @@
 export const MAX_CLIP_DURATION_SEC = 300
 export const MIN_CLIP_DURATION_SEC = 0.5
+const DURATION_EPSILON_SEC = 0.05
 
 export type ComplianceCategory =
   | "public-ugc"
@@ -36,6 +37,14 @@ export function evaluateClipCompliance(
   try {
     parsed = new URL(input.url)
   } catch {
+    return {
+      allowed: false,
+      category: "unsupported",
+      reason: COMPLIANCE_BLOCK_MESSAGE
+    }
+  }
+
+  if (parsed.protocol !== "https:") {
     return {
       allowed: false,
       category: "unsupported",
@@ -139,11 +148,42 @@ export function validateClipRange(
   if (
     typeof videoDurationSec === "number" &&
     Number.isFinite(videoDurationSec) &&
-    videoDurationSec > 0 &&
-    startSec >= videoDurationSec
+    videoDurationSec > 0
   ) {
-    return { valid: false, durationSec, reason: "起点 A 超出视频总时长" }
+    if (startSec >= videoDurationSec) {
+      return { valid: false, durationSec, reason: "起点 A 超出视频总时长" }
+    }
+    if (endSec > videoDurationSec + DURATION_EPSILON_SEC) {
+      return { valid: false, durationSec, reason: "终点 B 超出视频总时长" }
+    }
   }
 
+  return { valid: true, durationSec }
+}
+
+/**
+ * Enforces the 300-second ceiling on the ACTUAL keyframe-aligned / segment-rounded
+ * output timeline before downloading media bytes or finalizing export.
+ */
+export function validateActualExportDuration(
+  actualStartSec: number,
+  actualEndSec: number
+): ClipRangeValidation {
+  if (!Number.isFinite(actualStartSec) || !Number.isFinite(actualEndSec)) {
+    return { valid: false, durationSec: 0, reason: "实际导出时间区间无效" }
+  }
+  const durationSec = actualEndSec - actualStartSec
+  if (durationSec <= 0) {
+    return { valid: false, durationSec: 0, reason: "实际导出时长无效" }
+  }
+  if (durationSec > MAX_CLIP_DURATION_SEC + 1e-6) {
+    return {
+      valid: false,
+      durationSec,
+      reason: `对齐关键帧分片后的实际导出时长为 ${Math.ceil(
+        durationSec
+      )} 秒，超过单次 5 分钟（300 秒）上限，请适当缩短区间`
+    }
+  }
   return { valid: true, durationSec }
 }

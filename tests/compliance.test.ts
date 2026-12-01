@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
   evaluateClipCompliance,
   MAX_CLIP_DURATION_SEC,
+  validateActualExportDuration,
   validateClipRange
 } from "../src/core/clipper/compliance"
 
@@ -22,7 +23,7 @@ describe("M3 clip compliance guardrails", () => {
     ).toMatchObject({ allowed: true, category: "public-ugc" })
   })
 
-  it("hard-blocks bangumi, cheese paid courses, DRM, and non-UGC routes", () => {
+  it("hard-blocks bangumi, cheese paid courses, DRM, HTTP, and non-UGC routes", () => {
     const bangumi = evaluateClipCompliance({
       url: "https://www.bilibili.com/bangumi/play/ep123456"
     })
@@ -43,6 +44,11 @@ describe("M3 clip compliance guardrails", () => {
     expect(drm.allowed).toBe(false)
     expect(drm.category).toBe("drm")
 
+    const httpUrl = evaluateClipCompliance({
+      url: "http://www.bilibili.com/video/BV1xx411c7mD"
+    })
+    expect(httpUrl.allowed).toBe(false)
+
     const otherHost = evaluateClipCompliance({
       url: "https://example.com/video/BV1xx411c7mD"
     })
@@ -50,7 +56,7 @@ describe("M3 clip compliance guardrails", () => {
     expect(otherHost.category).toBe("unsupported")
   })
 
-  it("enforces the 5-minute (300s) clip duration ceiling and range validity", () => {
+  it("enforces 300s ceiling and rejects endSec exceeding total video duration (P0-3)", () => {
     expect(validateClipRange(10, 310, 600)).toEqual({
       valid: true,
       durationSec: MAX_CLIP_DURATION_SEC
@@ -60,9 +66,22 @@ describe("M3 clip compliance guardrails", () => {
     expect(overLimit.valid).toBe(false)
     expect(overLimit.reason).toContain("5 分钟")
 
+    // P0-3 regression: 15-20s on an 18s video MUST be rejected
+    const overVideoDur = validateClipRange(15, 20, 18)
+    expect(overVideoDur.valid).toBe(false)
+    expect(overVideoDur.reason).toContain("总时长")
+
     expect(validateClipRange(50, 50, 600).valid).toBe(false)
     expect(validateClipRange(50, 40, 600).valid).toBe(false)
     expect(validateClipRange(10, 10.2, 600).valid).toBe(false)
     expect(validateClipRange(-1, 10, 600).valid).toBe(false)
+  })
+
+  it("enforces 300s ceiling on actual keyframe-aligned export range (P0-3)", () => {
+    expect(validateActualExportDuration(0, 300).valid).toBe(true)
+    // Example: 5s segments where input 0.5-300.5 snaps to 0-305s
+    const snappedOver = validateActualExportDuration(0, 305)
+    expect(snappedOver.valid).toBe(false)
+    expect(snappedOver.reason).toContain("300 秒")
   })
 })

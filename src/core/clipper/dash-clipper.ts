@@ -1,3 +1,4 @@
+import { validateActualExportDuration } from "./compliance"
 import { remuxDashToMp4 } from "./mp4-remuxer"
 import {
   parseBoxes,
@@ -14,7 +15,7 @@ import type {
   DashStreamInfo
 } from "./types"
 
-const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MB chunks for smooth progress & safe IPC
+const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per chunk (under 4 MiB server cap)
 const FALLBACK_HEADER_PROBE_END = 65535
 
 function base64ToUint8Array(base64: string): Uint8Array {
@@ -27,6 +28,7 @@ function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 function concatUint8Arrays(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 1) return chunks[0]
   let total = 0
   for (const c of chunks) total += c.byteLength
   const out = new Uint8Array(total)
@@ -67,135 +69,177 @@ export async function requestClipPermissions(): Promise<ClipPermissionStatus> {
   })
 }
 
-async function fetchSingleRangeViaBackground(
-  url: string,
-  start: number,
-  end: number,
-  signal?: AbortSignal
-): Promise<Uint8Array> {
-  if (signal?.aborted) {
-    throw new DOMException("已取消片段截取", "AbortError")
+export function cancelPendingClipPermissions(): void {
+  try {
+    chrome.runtime.sendMessage({ type: "BILISHOT_CANCEL_CLIP_PERMISSIONS" }, () => {
+      void chrome.runtime.lastError
+    })
+  } catch {
+    // ignore
   }
-
-  return new Promise((resolve, reject) => {
-    const port = chrome.runtime.connect({ name: "bilishot-clip-fetch" })
-    const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-    const chunks: Uint8Array[] = []
-    let settled = false
-
-    const cleanup = () => {
-      signal?.removeEventListener("abort", onAbort)
-      try {
-        port.disconnect()
-      } catch {
-        // ignore
-      }
-    }
-
-    const onAbort = () => {
-      if (settled) return
-      settled = true
-      try {
-        port.postMessage({ type: "CANCEL", requestId })
-      } catch {
-        // ignore
-      }
-      cleanup()
-      reject(new DOMException("已取消片段截取", "AbortError"))
-    }
-
-    signal?.addEventListener("abort", onAbort, { once: true })
-
-    port.onMessage.addListener((msg) => {
-      if (settled || msg?.requestId !== requestId) return
-      if (msg.type === "CHUNK" && typeof msg.data === "string") {
-        chunks.push(base64ToUint8Array(msg.data))
-      } else if (msg.type === "DONE") {
-        settled = true
-        cleanup()
-        resolve(concatUint8Arrays(chunks))
-      } else if (msg.type === "ERROR") {
-        settled = true
-        cleanup()
-        reject(new Error(msg.error || "CDN 分片拉取失败"))
-      }
-    })
-
-    port.onDisconnect.addListener(() => {
-      if (!settled) {
-        settled = true
-        cleanup()
-        reject(new Error(chrome.runtime.lastError?.message || "后台拉取通道断开"))
-      }
-    })
-
-    port.postMessage({
-      type: "FETCH_RANGE",
-      requestId,
-      url,
-      start,
-      end
-    })
-  })
 }
 
-async function fetchRangeWithFailover(
+class ClipFetchSession {
+  private readonly port: chrome.runtime.Port
+  private readonly jobId: string
+  private readonly pending = new Map<
+    string,
+    {
+      chunks: Uint8Array[]
+      resolve: (data: Uint8Array) => void
+      reject: (err: Error) => void
+    }
+  >()
+  private closed = false
+
+  constructor() {
+    this.jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    this.port = chrome.runtime.connect({ name: "bilishot-clip-fetch" })
+    this.port.postMessage({ type: "START_JOB", jobId: this.jobId })
+
+    this.port.onMessage.addListener((msg) => {
+      if (!msg || typeof msg !== "object") return
+      const req = this.pending.get(String(msg.requestId || ""))
+      if (!req) return
+      if (msg.type === "CHUNK" && typeof msg.data === "string") {
+        req.chunks.push(base64ToUint8Array(msg.data))
+      } else if (msg.type === "DONE") {
+        this.pending.delete(String(msg.requestId))
+        req.resolve(concatUint8Arrays(req.chunks))
+      } else if (msg.type === "ERROR") {
+        this.pending.delete(String(msg.requestId))
+        req.reject(new Error(typeof msg.error === "string" ? msg.error : "CDN 分片拉取失败"))
+      }
+    })
+
+    this.port.onDisconnect.addListener(() => {
+      this.closed = true
+      const err = new Error(chrome.runtime.lastError?.message || "后台拉取通道断开")
+      for (const req of this.pending.values()) {
+        req.reject(err)
+      }
+      this.pending.clear()
+    })
+  }
+
+  public fetchRange(
+    url: string,
+    start: number,
+    end: number,
+    signal: AbortSignal
+  ): Promise<Uint8Array> {
+    if (signal.aborted) {
+      return Promise.reject(new DOMException("已取消片段截取", "AbortError"))
+    }
+    if (this.closed) {
+      return Promise.reject(new Error("后台拉取会话已关闭"))
+    }
+
+    return new Promise((resolve, reject) => {
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+
+      const onAbort = () => {
+        const active = this.pending.get(requestId)
+        if (!active) return
+        this.pending.delete(requestId)
+        if (!this.closed) {
+          try {
+            this.port.postMessage({ type: "CANCEL", requestId })
+          } catch {
+            // ignore
+          }
+        }
+        reject(new DOMException("已取消片段截取", "AbortError"))
+      }
+
+      signal.addEventListener("abort", onAbort, { once: true })
+
+      this.pending.set(requestId, {
+        chunks: [],
+        resolve: (data) => {
+          signal.removeEventListener("abort", onAbort)
+          resolve(data)
+        },
+        reject: (err) => {
+          signal.removeEventListener("abort", onAbort)
+          reject(err)
+        }
+      })
+
+      this.port.postMessage({
+        type: "FETCH_RANGE",
+        jobId: this.jobId,
+        requestId,
+        url,
+        start,
+        end
+      })
+    })
+  }
+
+  public close(): void {
+    if (this.closed) return
+    this.closed = true
+    try {
+      this.port.disconnect()
+    } catch {
+      // ignore
+    }
+    this.pending.clear()
+  }
+}
+
+async function fetchStreamRangeChunked(
+  session: ClipFetchSession,
   stream: DashStreamInfo,
   start: number,
   end: number,
-  signal?: AbortSignal,
+  signal: AbortSignal,
   onBytes?: (fetchedBytes: number) => void
 ): Promise<Uint8Array> {
-  const candidates = [stream.baseUrl, ...stream.backupUrls].filter(Boolean)
-  if (candidates.length === 0) {
+  if (!stream.baseUrl) {
     throw new Error("未找到可用的视频流地址")
   }
 
-  let lastError: Error | null = null
-  for (const url of candidates) {
-    try {
-      const parts: Uint8Array[] = []
-      let cursor = start
-      while (cursor <= end) {
-        if (signal?.aborted) {
-          throw new DOMException("已取消片段截取", "AbortError")
-        }
-        const chunkEnd = Math.min(end, cursor + CHUNK_SIZE_BYTES - 1)
-        const buf = await fetchSingleRangeViaBackground(url, cursor, chunkEnd, signal)
-        parts.push(buf)
-        onBytes?.(buf.byteLength)
-        cursor = chunkEnd + 1
-      }
-      return concatUint8Arrays(parts)
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        throw err
-      }
-      lastError = err instanceof Error ? err : new Error(String(err))
+  const parts: Uint8Array[] = []
+  let cursor = start
+  while (cursor <= end) {
+    if (signal.aborted) {
+      throw new DOMException("已取消片段截取", "AbortError")
     }
+    const chunkEnd = Math.min(end, cursor + CHUNK_SIZE_BYTES - 1)
+    const buf = await session.fetchRange(stream.baseUrl, cursor, chunkEnd, signal)
+    parts.push(buf)
+    onBytes?.(buf.byteLength)
+    cursor = chunkEnd + 1
   }
-
-  throw lastError ?? new Error("CDN 分片请求被拒绝，请尝试本地录制模式")
+  return concatUint8Arrays(parts)
 }
 
 async function fetchInitAndSidx(
+  session: ClipFetchSession,
   stream: DashStreamInfo,
-  signal?: AbortSignal
+  signal: AbortSignal
 ): Promise<{ initBytes: Uint8Array; sidx: ParsedSidx }> {
   const initRange = parseByteRangeString(stream.initializationRange)
   const indexRange = parseByteRangeString(stream.indexRange)
 
   if (initRange && indexRange) {
     const [initBytes, sidxBytes] = await Promise.all([
-      fetchRangeWithFailover(stream, initRange.start, initRange.end, signal),
-      fetchRangeWithFailover(stream, indexRange.start, indexRange.end, signal)
+      fetchStreamRangeChunked(session, stream, initRange.start, initRange.end, signal),
+      fetchStreamRangeChunked(session, stream, indexRange.start, indexRange.end, signal)
     ])
     const sidx = parseSidxBox(sidxBytes, indexRange.start)
     return { initBytes, sidx }
   }
 
-  // Fallback: probe leading 64KB and slice ftyp+moov and sidx directly
-  const probe = await fetchRangeWithFailover(stream, 0, FALLBACK_HEADER_PROBE_END, signal)
+  const probe = await fetchStreamRangeChunked(
+    session,
+    stream,
+    0,
+    FALLBACK_HEADER_PROBE_END,
+    signal
+  )
   const boxes = parseBoxes(probe)
   const moov = boxes.find((b) => b.type === "moov")
   const sidxBox = boxes.find((b) => b.type === "sidx")
@@ -205,6 +249,35 @@ async function fetchInitAndSidx(
   const initBytes = probe.slice(0, moov.end)
   const sidx = parseSidxBox(probe, 0)
   return { initBytes, sidx }
+}
+
+/**
+ * Runs concurrent tasks with a shared abort controller so any single failure immediately
+ * aborts sibling in-flight network requests instead of letting them continue wasting bandwidth.
+ */
+async function raceFailFast<T extends readonly unknown[]>(
+  tasks: { [K in keyof T]: (sig: AbortSignal) => Promise<T[K]> },
+  parentSignal?: AbortSignal
+): Promise<T> {
+  const groupController = new AbortController()
+  const onParentAbort = () => groupController.abort()
+  if (parentSignal?.aborted) {
+    groupController.abort()
+  } else {
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true })
+  }
+
+  try {
+    const promises = tasks.map((fn) =>
+      fn(groupController.signal).catch((err) => {
+        groupController.abort()
+        throw err
+      })
+    )
+    return (await Promise.all(promises)) as unknown as T
+  } finally {
+    parentSignal?.removeEventListener("abort", onParentAbort)
+  }
 }
 
 export interface DashClipParams {
@@ -225,121 +298,157 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
     throw new Error("未检测到可切片的 DASH 播放流，可切换至本地录制模式")
   }
 
-  onProgress?.({
-    phase: "index",
-    percent: 8,
-    message: "正在解析音视频 sidx 关键帧索引..."
-  })
+  // Never silently drop audio when the video has declared audio tracks
+  if (streams.hasDeclaredAudio && !streams.audio) {
+    throw new Error("当前视频包含音轨但未匹配到有效音频流，请切换至本地录制模式")
+  }
 
-  const videoHeaderPromise = fetchInitAndSidx(streams.video, signal)
-  const audioHeaderPromise = streams.audio
-    ? fetchInitAndSidx(streams.audio, signal).catch(() => null)
-    : Promise.resolve(null)
+  const session = new ClipFetchSession()
 
-  const [videoHeader, audioHeader] = await Promise.all([
-    videoHeaderPromise,
-    audioHeaderPromise
-  ])
+  try {
+    onProgress?.({
+      phase: "index",
+      percent: 8,
+      message: "正在解析音视频 sidx 关键帧索引..."
+    })
 
-  const videoSelection = selectSegmentsForRange(
-    videoHeader.sidx.segments,
-    startSec,
-    endSec
-  )
+    const [videoHeader, audioHeader] = await raceFailFast(
+      [
+        (sig) => fetchInitAndSidx(session, streams.video, sig),
+        (sig) =>
+          streams.audio
+            ? fetchInitAndSidx(session, streams.audio, sig)
+            : Promise.resolve(null)
+      ],
+      signal
+    )
 
-  // Align audio segments to the keyframe-snapped video start/end boundaries for tight A/V sync.
-  // Allow up to 0.2s forward tolerance so AAC frame boundary jitter (~23ms) never pulls in an entire extra prior segment.
-  const audioSelection =
-    audioHeader && streams.audio
-      ? selectSegmentsForRange(
-          audioHeader.sidx.segments,
-          videoSelection.actualStartSec,
-          Math.max(endSec, videoSelection.actualEndSec),
-          { snapToleranceSec: 0.2 }
-        )
-      : null
+    const videoSelection = selectSegmentsForRange(
+      videoHeader.sidx.segments,
+      startSec,
+      endSec,
+      { requireSap: true }
+    )
 
-  const videoTotalBytes = videoSelection.byteEnd - videoSelection.byteStart + 1
-  const audioTotalBytes = audioSelection
-    ? audioSelection.byteEnd - audioSelection.byteStart + 1
-    : 0
-  const grandTotalBytes = Math.max(1, videoTotalBytes + audioTotalBytes)
+    // For audio, select segments covering videoSelection's exact keyframe-aligned span.
+    // The remuxer trims leading/trailing audio samples at sample granularity so straddling
+    // segments are aligned seamlessly without overlap or DTS regression.
+    const audioSelection =
+      audioHeader && streams.audio
+        ? selectSegmentsForRange(
+            audioHeader.sidx.segments,
+            videoSelection.actualStartSec,
+            Math.max(endSec, videoSelection.actualEndSec),
+            { snapToleranceSec: 0.04, requireSap: false }
+          )
+        : null
 
-  let downloadedBytes = 0
-  const reportDownload = (delta: number) => {
-    downloadedBytes += delta
-    const ratio = Math.min(1, downloadedBytes / grandTotalBytes)
-    const percent = Math.round(15 + ratio * 72)
+    // P0-3: Enforce the 300-second compliance ceiling on the ACTUAL keyframe-aligned output timeline
+    // BEFORE downloading any media bytes!
+    const actualVideoCheck = validateActualExportDuration(
+      videoSelection.actualStartSec,
+      videoSelection.actualEndSec
+    )
+    if (!actualVideoCheck.valid) {
+      throw new Error(actualVideoCheck.reason || "实际导出时长超过 5 分钟上限")
+    }
+
+    const videoTotalBytes = videoSelection.byteEnd - videoSelection.byteStart + 1
+    const audioTotalBytes = audioSelection
+      ? audioSelection.byteEnd - audioSelection.byteStart + 1
+      : 0
+    const grandTotalBytes = Math.max(1, videoTotalBytes + audioTotalBytes)
+
+    let downloadedBytes = 0
+    const reportDownload = (delta: number) => {
+      downloadedBytes += delta
+      const ratio = Math.min(1, downloadedBytes / grandTotalBytes)
+      const percent = Math.round(15 + ratio * 72)
+      onProgress?.({
+        phase: "fetch",
+        percent,
+        message: `正在按需拉取选中片段 (${(downloadedBytes / 1048576).toFixed(1)} / ${(
+          grandTotalBytes / 1048576
+        ).toFixed(1)} MB)...`
+      })
+    }
+
     onProgress?.({
       phase: "fetch",
-      percent,
-      message: `正在按需拉取选中片段 (${(downloadedBytes / 1048576).toFixed(1)} / ${(
-        grandTotalBytes / 1048576
-      ).toFixed(1)} MB)...`
+      percent: 15,
+      message: "正在按 Byte-Range 拉取关键帧区间分片..."
     })
-  }
 
-  onProgress?.({
-    phase: "fetch",
-    percent: 15,
-    message: "正在按 Byte-Range 拉取关键帧区间分片..."
-  })
+    const [videoMedia, audioMedia] = await raceFailFast(
+      [
+        (sig) =>
+          fetchStreamRangeChunked(
+            session,
+            streams.video,
+            videoSelection.byteStart,
+            videoSelection.byteEnd,
+            sig,
+            reportDownload
+          ),
+        (sig) =>
+          streams.audio && audioSelection
+            ? fetchStreamRangeChunked(
+                session,
+                streams.audio,
+                audioSelection.byteStart,
+                audioSelection.byteEnd,
+                sig,
+                reportDownload
+              )
+            : Promise.resolve(null)
+      ],
+      signal
+    )
 
-  const videoMediaPromise = fetchRangeWithFailover(
-    streams.video,
-    videoSelection.byteStart,
-    videoSelection.byteEnd,
-    signal,
-    reportDownload
-  )
+    if (signal?.aborted) {
+      throw new DOMException("已取消片段截取", "AbortError")
+    }
 
-  const audioMediaPromise =
-    streams.audio && audioSelection
-      ? fetchRangeWithFailover(
-          streams.audio,
-          audioSelection.byteStart,
-          audioSelection.byteEnd,
-          signal,
-          reportDownload
-        )
-      : Promise.resolve(null)
+    onProgress?.({
+      phase: "mux",
+      percent: 92,
+      message: "正在本地无损封装 MP4（PTS/DTS 对齐）..."
+    })
 
-  const [videoMedia, audioMedia] = await Promise.all([
-    videoMediaPromise,
-    audioMediaPromise
-  ])
+    const remuxed = remuxDashToMp4({
+      videoInit: videoHeader.initBytes,
+      videoMedia,
+      videoMediaOffset: videoSelection.byteStart,
+      audioInit: audioHeader?.initBytes ?? null,
+      audioMedia,
+      audioMediaOffset: audioSelection?.byteStart ?? 0
+    })
 
-  if (signal?.aborted) {
-    throw new DOMException("已取消片段截取", "AbortError")
-  }
+    // Final post-remux 300s duration assertion on actual muxed timeline
+    const muxedDurationCheck = validateActualExportDuration(0, remuxed.durationSec)
+    if (!muxedDurationCheck.valid) {
+      throw new Error(muxedDurationCheck.reason || "封装后的片段时长超过 5 分钟上限")
+    }
 
-  onProgress?.({
-    phase: "mux",
-    percent: 92,
-    message: "正在本地无损封装 MP4（PTS/DTS 归零对齐）..."
-  })
+    onProgress?.({
+      phase: "mux",
+      percent: 100,
+      message: "MP4 封装完成"
+    })
 
-  const remuxed = remuxDashToMp4({
-    videoInit: videoHeader.initBytes,
-    videoMedia,
-    audioInit: audioHeader?.initBytes ?? null,
-    audioMedia
-  })
+    const blobPart = remuxed.data.buffer.slice(
+      remuxed.data.byteOffset,
+      remuxed.data.byteOffset + remuxed.data.byteLength
+    ) as ArrayBuffer
 
-  onProgress?.({
-    phase: "mux",
-    percent: 100,
-    message: "MP4 封装完成"
-  })
-
-  const copyBuffer = new Uint8Array(remuxed.data.byteLength)
-  copyBuffer.set(remuxed.data)
-
-  return {
-    blob: new Blob([copyBuffer.buffer], { type: "video/mp4" }),
-    ext: "mp4",
-    actualStartSec: videoSelection.actualStartSec,
-    actualEndSec: videoSelection.actualEndSec,
-    engine: "dash-remux"
+    return {
+      blob: new Blob([blobPart], { type: "video/mp4" }),
+      ext: "mp4",
+      actualStartSec: videoSelection.actualStartSec,
+      actualEndSec: videoSelection.actualStartSec + remuxed.durationSec,
+      engine: "dash-remux"
+    }
+  } finally {
+    session.close()
   }
 }

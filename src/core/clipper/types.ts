@@ -1,7 +1,6 @@
 export interface DashStreamInfo {
   id: number
   baseUrl: string
-  backupUrls: string[]
   codecs: string
   mimeType: string
   width?: number
@@ -16,6 +15,7 @@ export interface CapturedPlayInfo {
   pageUrl: string
   bvid: string
   cid?: number
+  routeGeneration: number
   durationSec: number
   isDrm: boolean
   dash?: {

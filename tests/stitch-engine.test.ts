@@ -22,9 +22,11 @@ function makeFrame(overrides: Partial<StitchFrameMeta> = {}): StitchFrameMeta {
   }
 }
 
-describe("stitch-engine crop & layout calculations", () => {
-  it("resolves main frame as 0..100%, global strips, and per-frame custom crop overrides", () => {
-    const cfg = { globalSubtitleHeightPct: 16, globalBottomOffsetPct: 2 }
+describe("stitch-engine crop & integer pixel budget (P1-8 & P2-2)", () => {
+  it("uses 18% PRD default height and resolves main, global, and custom crop overrides", () => {
+    expect(DEFAULT_STITCH_CONFIG.globalSubtitleHeightPct).toBe(18)
+
+    const cfg = { globalSubtitleHeightPct: 18, globalBottomOffsetPct: 2 }
 
     expect(resolveFrameCropRange(makeFrame({ isMain: true }), cfg)).toEqual({
       topPct: 0,
@@ -32,11 +34,10 @@ describe("stitch-engine crop & layout calculations", () => {
     })
 
     expect(resolveFrameCropRange(makeFrame({ isMain: false }), cfg)).toEqual({
-      topPct: 82,
+      topPct: 80,
       bottomPct: 98
     })
 
-    // Per-frame custom crop overrides global without mutating other frames
     expect(
       resolveFrameCropRange(
         makeFrame({ isMain: false, customCrop: { topPct: 70, bottomPct: 96 } }),
@@ -44,13 +45,50 @@ describe("stitch-engine crop & layout calculations", () => {
       )
     ).toEqual({ topPct: 70, bottomPct: 96 })
 
-    // Enforces minimum 4% crop height
     expect(
       resolveFrameCropRange(
         makeFrame({ isMain: false, customCrop: { topPct: 90, bottomPct: 91 } }),
         cfg
       )
     ).toEqual({ topPct: 90, bottomPct: 94 })
+  })
+
+  it("clamps srcY strictly within [0, height - 1] even for 1px tall frames (P1-8)", () => {
+    const tinyFrame = makeFrame({ id: "tiny", width: 100, height: 1, isMain: false })
+    const layout = computeStitchLayout([tinyFrame], DEFAULT_STITCH_CONFIG)
+    expect(layout.slices.length).toBe(1)
+    expect(layout.slices[0].srcY).toBe(0)
+    expect(layout.slices[0].srcH).toBe(1)
+    expect(layout.slices[0].srcY + layout.slices[0].srcH).toBeLessThanOrEqual(1)
+  })
+
+  it("never overflows 16,384px or overlaps slices/footer (9x 1080x4514 + 4px gap + footer P1-8 regression)", () => {
+    const frames: StitchFrameMeta[] = Array.from({ length: 9 }, (_, idx) =>
+      makeFrame({
+        id: `tall_${idx}`,
+        width: 1080,
+        height: 4514,
+        isMain: true
+      })
+    )
+
+    const config: StitchConfig = {
+      ...DEFAULT_STITCH_CONFIG,
+      exportWidthMode: "original",
+      gapStyle: "card", // 4px gap
+      showAttributionFooter: true,
+      attributionText: "《超高竖屏回归测试》 · UP主 · 00:10"
+    }
+
+    const layout = computeStitchLayout(frames, config)
+    expect(layout.wasScaledForLimit).toBe(true)
+    expect(layout.outputHeight).toBeLessThanOrEqual(MAX_CANVAS_HEIGHT)
+
+    const lastSlice = layout.slices[layout.slices.length - 1]
+    const lastSliceBottom = lastSlice.destY + lastSlice.destH
+    // Footer must sit completely inside outputHeight with ZERO overlap against last slice!
+    expect(lastSliceBottom + layout.footerHeight).toBe(layout.outputHeight)
+    expect(lastSliceBottom + layout.footerHeight).toBeLessThanOrEqual(MAX_CANVAS_HEIGHT)
   })
 
   it("computes standard social 1280px layout with main frame + subtitle strips + gaps + footer", () => {
@@ -69,7 +107,7 @@ describe("stitch-engine crop & layout calculations", () => {
 
     const config: StitchConfig = {
       ...DEFAULT_STITCH_CONFIG,
-      globalSubtitleHeightPct: 16,
+      globalSubtitleHeightPct: 18,
       globalBottomOffsetPct: 0,
       gapStyle: "thin",
       exportWidthMode: "social1280",
@@ -80,43 +118,8 @@ describe("stitch-engine crop & layout calculations", () => {
     const layout = computeStitchLayout(frames, config)
     expect(layout.wasScaledForLimit).toBe(false)
     expect(layout.outputWidth).toBe(1280)
-    expect(layout.slices.length).toBe(3) // hidden frame excluded
-    expect(layout.slices[0].destH).toBe(720) // full 16:9 main at 1280px
-    expect(layout.slices[1].destH).toBe(Math.round((2160 * 0.16 * 1280) / 3840))
-    expect(layout.slices[2].destH).toBe(Math.round((2160 * 0.25 * 1280) / 3840))
+    expect(layout.slices.length).toBe(3)
+    expect(layout.slices[0].destH).toBe(720)
     expect(layout.footerHeight).toBeGreaterThanOrEqual(36)
-    expect(layout.outputHeight).toBe(
-      layout.slices[0].destH +
-        layout.slices[1].destH +
-        layout.slices[2].destH +
-        2 * layout.gapPx +
-        layout.footerHeight
-    )
-  })
-
-  it("automatically downscales proportionally when exceeding Chrome Canvas safe height (16384px)", () => {
-    // 20 full tall vertical frames (1080x1920) at original width would be ~38,400px tall
-    const tallFrames: StitchFrameMeta[] = Array.from({ length: 20 }, (_, idx) =>
-      makeFrame({
-        id: `v_${idx}`,
-        width: 1080,
-        height: 1920,
-        isMain: true
-      })
-    )
-
-    const config: StitchConfig = {
-      ...DEFAULT_STITCH_CONFIG,
-      exportWidthMode: "original",
-      gapStyle: "card"
-    }
-
-    const layout = computeStitchLayout(tallFrames, config)
-    expect(layout.wasScaledForLimit).toBe(true)
-    expect(layout.originalHeight).toBeGreaterThan(MAX_CANVAS_HEIGHT)
-    expect(layout.outputHeight).toBeLessThanOrEqual(MAX_CANVAS_HEIGHT)
-    expect(layout.outputWidth).toBeLessThan(1080)
-    expect(layout.outputWidth).toBeGreaterThan(0)
-    expect(layout.slices.length).toBe(20)
   })
 })

@@ -12,6 +12,7 @@ import {
   type ComplianceCheckResult
 } from "../../core/clipper/compliance"
 import {
+  cancelPendingClipPermissions,
   checkClipPermissions,
   clipDashStreamToMp4,
   requestClipPermissions
@@ -24,6 +25,7 @@ export interface ClipControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getOverlayRoot: () => ShadowRoot
   getPlayInfo: () => CapturedPlayInfo | null
+  isDrmDetected: () => boolean
   showToast: (message: string, variant?: "success" | "info" | "error") => void
 }
 
@@ -32,7 +34,9 @@ export class ClipBarController {
   private startSec = 0
   private endSec = 15
   private busy = false
-  private abortController: AbortController | null = null
+  private jobGeneration = 0
+  private activeJobController: AbortController | null = null
+  private awaitingPermission = false
   private barEl: HTMLDivElement | null = null
   private progress: ClipProgress | null = null
   private fallbackHint: string | null = null
@@ -44,13 +48,19 @@ export class ClipBarController {
     return this.open
   }
 
+  public isBusy(): boolean {
+    return this.busy
+  }
+
   public getComplianceStatus(): ComplianceCheckResult {
     const video = this.deps.getVideo()
     const playInfo = this.deps.getPlayInfo()
     return evaluateClipCompliance({
       url: window.location.href,
-      hasMediaKeys: Boolean(video && (video as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys),
-      isDrmFlag: Boolean(playInfo?.isDrm),
+      hasMediaKeys: Boolean(
+        video && (video as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
+      ),
+      isDrmFlag: Boolean(this.deps.isDrmDetected() || playInfo?.isDrm),
       hasPlayableVideo: Boolean(video && video.readyState >= 1)
     })
   }
@@ -66,26 +76,26 @@ export class ClipBarController {
   public show(): void {
     const compliance = this.getComplianceStatus()
     if (!compliance.allowed) {
-      this.deps.showToast(
-        compliance.reason ?? "当前页面不支持片段截取",
-        "info"
-      )
+      this.deps.showToast(compliance.reason ?? "当前页面不支持片段截取", "info")
       return
     }
 
     const video = this.deps.getVideo()
     const duration =
-      video && Number.isFinite(video.duration) && video.duration > 0
-        ? video.duration
-        : 600
+      video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
     const now =
       video && Number.isFinite(video.currentTime) ? Math.floor(video.currentTime) : 0
 
-    this.startSec = Math.max(0, Math.min(now, Math.max(0, duration - 1)))
-    this.endSec = Math.min(duration, this.startSec + Math.min(20, MAX_CLIP_DURATION_SEC))
-    if (this.endSec <= this.startSec) {
-      this.startSec = Math.max(0, duration - 10)
-      this.endSec = duration
+    if (duration > 0) {
+      this.startSec = Math.max(0, Math.min(now, Math.max(0, duration - 1)))
+      this.endSec = Math.min(duration, this.startSec + Math.min(20, MAX_CLIP_DURATION_SEC))
+      if (this.endSec <= this.startSec) {
+        this.startSec = Math.max(0, duration - Math.min(10, duration))
+        this.endSec = duration
+      }
+    } else {
+      this.startSec = Math.max(0, now)
+      this.endSec = this.startSec + 20
     }
 
     this.fallbackHint = null
@@ -107,26 +117,42 @@ export class ClipBarController {
   }
 
   public onVideoRouteChanged(): void {
-    if (this.open) {
+    if (this.busy || this.open) {
       this.close()
     }
   }
 
+  public onDrmOrMediaInvalidated(reason?: string): void {
+    if (this.busy || this.open) {
+      this.close()
+      if (reason) {
+        this.deps.showToast(reason, "info")
+      }
+    }
+  }
+
   public setStartToCurrent(): void {
+    if (this.busy) return
     const video = this.deps.getVideo()
     if (!video) return
     this.startSec = Math.max(0, Math.floor(video.currentTime))
     if (this.endSec <= this.startSec) {
-      const dur = Number.isFinite(video.duration) ? video.duration : this.startSec + 15
+      const dur = Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : this.startSec + 15
       this.endSec = Math.min(dur, this.startSec + 15)
     }
     this.render()
   }
 
   public setEndToCurrent(): void {
+    if (this.busy) return
     const video = this.deps.getVideo()
     if (!video) return
-    const cur = Math.max(0, Math.ceil(video.currentTime))
+    const dur = Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : Number.POSITIVE_INFINITY
+    const cur = Math.min(dur, Math.max(0, Math.ceil(video.currentTime)))
     this.endSec = cur
     if (this.endSec <= this.startSec) {
       this.startSec = Math.max(0, this.endSec - 15)
@@ -142,7 +168,10 @@ export class ClipBarController {
     const playInfo = this.deps.getPlayInfo()
     const video = this.deps.getVideo()
     if (!playInfo || !video) return false
-    return Boolean(selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight))
+    const selected = selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight)
+    if (!selected) return false
+    if (selected.hasDeclaredAudio && !selected.audio) return false
+    return true
   }
 
   private getStreamQualityLabel(): string {
@@ -155,21 +184,40 @@ export class ClipBarController {
       const selected = selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight)
       if (selected?.video) {
         const h = selected.video.height ?? video.videoHeight
-        return `当前播放流 (${h ? `${h}P ` : ""}DASH MP4)`
+        const safeH =
+          typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384
+            ? `${h}P `
+            : ""
+        return `当前播放流 (${safeH}DASH MP4)`
       }
     }
     return "本地播放录制 (WebM)"
   }
 
+  private isJobOwner(gen: number, controller: AbortController): boolean {
+    return (
+      gen === this.jobGeneration &&
+      this.activeJobController === controller &&
+      !controller.signal.aborted
+    )
+  }
+
   private cancelActiveJob(): void {
-    if (this.abortController) {
-      this.abortController.abort()
-      this.abortController = null
+    this.jobGeneration++
+    if (this.awaitingPermission) {
+      this.awaitingPermission = false
+      cancelPendingClipPermissions()
+    }
+    if (this.activeJobController) {
+      this.activeJobController.abort()
+      this.activeJobController = null
     }
     this.busy = false
+    this.progress = null
   }
 
   private adjustPoint(which: "start" | "end", delta: number): void {
+    if (this.busy) return
     const video = this.deps.getVideo()
     const maxDur =
       video && Number.isFinite(video.duration) && video.duration > 0
@@ -205,16 +253,22 @@ export class ClipBarController {
       return
     }
 
+    const myGen = ++this.jobGeneration
+    const controller = new AbortController()
+    this.activeJobController = controller
     this.busy = true
     this.fallbackHint = null
-    this.abortController = new AbortController()
-    const signal = this.abortController.signal
 
-    const useRecorder = forceRecorder || this.preferredEngine === "recorder" || !this.hasUsableDash()
+    const useRecorder =
+      forceRecorder || this.preferredEngine === "recorder" || !this.hasUsableDash()
 
     try {
       if (!useRecorder) {
-        const playInfo = this.deps.getPlayInfo()!
+        const playInfo = this.deps.getPlayInfo()
+        if (!playInfo) {
+          throw new Error("未获取到当前视频的 DASH 播放流，请切换本地录制模式")
+        }
+
         this.progress = {
           phase: "permission",
           percent: 3,
@@ -222,7 +276,11 @@ export class ClipBarController {
         }
         this.render()
 
+        this.awaitingPermission = true
         let perm = await checkClipPermissions()
+        this.awaitingPermission = false
+        if (!this.isJobOwner(myGen, controller)) return
+
         if (!perm.granted) {
           this.progress = {
             phase: "permission",
@@ -230,16 +288,24 @@ export class ClipBarController {
             message: "请在弹出窗口中确认按需授权（仅用于拉取选中片段）..."
           }
           this.render()
+          this.awaitingPermission = true
           perm = await requestClipPermissions()
+          this.awaitingPermission = false
+          if (!this.isJobOwner(myGen, controller)) return
+        }
+
+        // Re-check compliance after async permission dialog in case page navigated or DRM triggered
+        const postPermCompliance = this.getComplianceStatus()
+        if (!postPermCompliance.allowed) {
+          this.deps.showToast(postPermCompliance.reason ?? "当前页面已不再允许切片", "info")
+          this.close()
+          return
         }
 
         if (!perm.granted) {
-          this.busy = false
-          this.progress = null
           this.preferredEngine = "recorder"
           this.fallbackHint =
             "未授予 CDN 切片权限。您仍可正常使用截屏与字幕叠图，或点击下方切换至「本地播放录制模式 (WebM)」。"
-          this.render()
           return
         }
 
@@ -249,12 +315,15 @@ export class ClipBarController {
           videoHeight: video.videoHeight,
           startSec: this.startSec,
           endSec: this.endSec,
-          signal,
+          signal: controller.signal,
           onProgress: (p) => {
+            if (!this.isJobOwner(myGen, controller)) return
             this.progress = p
             this.render()
           }
         })
+
+        if (!this.isJobOwner(myGen, controller)) return
 
         const meta = getVideoMetadata()
         const filename = buildClipFilename(
@@ -275,12 +344,15 @@ export class ClipBarController {
           video,
           startSec: this.startSec,
           endSec: this.endSec,
-          signal,
+          signal: controller.signal,
           onProgress: (p) => {
+            if (!this.isJobOwner(myGen, controller)) return
             this.progress = p
             this.render()
           }
         })
+
+        if (!this.isJobOwner(myGen, controller)) return
 
         const meta = getVideoMetadata()
         const filename = buildClipFilename(
@@ -298,6 +370,7 @@ export class ClipBarController {
         )
       }
     } catch (err) {
+      if (!this.isJobOwner(myGen, controller)) return
       if (err instanceof DOMException && err.name === "AbortError") {
         this.deps.showToast("已取消片段截取", "info")
       } else {
@@ -310,13 +383,21 @@ export class ClipBarController {
         }
       }
     } finally {
-      this.busy = false
-      this.abortController = null
-      this.progress = null
-      this.render()
+      // Only the owning job generation may clear shared busy/controller state!
+      if (myGen === this.jobGeneration && this.activeJobController === controller) {
+        this.awaitingPermission = false
+        this.busy = false
+        this.activeJobController = null
+        this.progress = null
+        this.render()
+      }
     }
   }
 
+  /**
+   * 100% DOM-safe rendering (zero `innerHTML` with dynamic data — prevents any HTML/XSS injection
+   * from untrusted MAIN-world stream metadata or server error strings).
+   */
   private render(): void {
     const root = this.deps.getOverlayRoot()
     if (!this.open) {
@@ -330,145 +411,237 @@ export class ClipBarController {
     if (!this.barEl || !this.barEl.isConnected) {
       this.barEl = document.createElement("div")
       this.barEl.className = "bs-clip-bar"
+      this.barEl.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation()
+          this.close()
+          return
+        }
+        e.stopPropagation()
+      })
       root.appendChild(this.barEl)
     }
 
     const video = this.deps.getVideo()
     const validation = validateClipRange(this.startSec, this.endSec, video?.duration)
-    const isRecorder = this.preferredEngine === "recorder" || !this.hasUsableDash()
+    const hasDash = this.hasUsableDash()
+    const isRecorder = this.preferredEngine === "recorder" || !hasDash
 
-    this.barEl.innerHTML = `
-      <div class="bs-clip-head">
-        <span class="bs-clip-title">✂️ 片段截取 <small>公开投稿 · 上限 05:00</small></span>
-        <div class="bs-clip-head-right">
-          <span class="bs-clip-stream">${this.getStreamQualityLabel()}</span>
-          <button type="button" class="bs-clip-close" data-clip-action="close" title="关闭切片条">✕</button>
-        </div>
-      </div>
-      <div class="bs-clip-points">
-        <div class="bs-point-group">
-          <span class="bs-point-label">起点 A</span>
-          <input type="text" class="bs-time-input" data-point="start" value="${formatDisplayTime(
-            this.startSec
-          )}" ${this.busy ? "disabled" : ""} />
-          <button type="button" class="bs-step-btn" data-clip-action="start-minus" ${
-            this.busy ? "disabled" : ""
-          }>-1s</button>
-          <button type="button" class="bs-step-btn" data-clip-action="start-plus" ${
-            this.busy ? "disabled" : ""
-          }>+1s</button>
-          <button type="button" class="bs-step-btn accent" data-clip-action="start-now" title="设为当前播放时间 (快捷键 [)" ${
-            this.busy ? "disabled" : ""
-          }>设为当前 [</button>
-        </div>
-        <span class="bs-point-arrow">──▶</span>
-        <div class="bs-point-group">
-          <span class="bs-point-label">终点 B</span>
-          <input type="text" class="bs-time-input" data-point="end" value="${formatDisplayTime(
-            this.endSec
-          )}" ${this.busy ? "disabled" : ""} />
-          <button type="button" class="bs-step-btn" data-clip-action="end-minus" ${
-            this.busy ? "disabled" : ""
-          }>-1s</button>
-          <button type="button" class="bs-step-btn" data-clip-action="end-plus" ${
-            this.busy ? "disabled" : ""
-          }>+1s</button>
-          <button type="button" class="bs-step-btn accent" data-clip-action="end-now" title="设为当前播放时间 (快捷键 ])" ${
-            this.busy ? "disabled" : ""
-          }>设为当前 ]</button>
-        </div>
-      </div>
-      <div class="bs-clip-foot">
-        <div class="bs-clip-status">
-          ${
-            validation.valid
-              ? `<span>已选时长：<strong>${formatDisplayTime(validation.durationSec)}</strong></span>`
-              : `<span class="bs-clip-err">${validation.reason}</span>`
-          }
-          ${
-            this.hasUsableDash() && !this.busy
-              ? `<button type="button" class="bs-link-btn" data-clip-action="toggle-engine">${
-                  isRecorder ? "切回 DASH MP4" : "切换本地录制 (WebM)"
-                }</button>`
-              : ""
-          }
-        </div>
-        <div class="bs-clip-actions">
-          ${
-            this.busy
-              ? `<button type="button" class="bs-btn danger-ghost" data-clip-action="cancel">取消</button>`
-              : `<button type="button" class="bs-btn primary" data-clip-action="export" ${
-                  validation.valid ? "" : "disabled"
-                }>💾 ${isRecorder ? "本地录制保存 (WebM)" : "保存片段 (MP4)"}</button>`
-          }
-        </div>
-      </div>
-      ${
-        this.progress
-          ? `<div class="bs-clip-progress">
-              <div class="bs-progress-track"><div class="bs-progress-fill" style="width:${this.progress.percent}%"></div></div>
-              <span class="bs-progress-text">${this.progress.percent}% · ${this.progress.message}</span>
-            </div>`
-          : ""
-      }
-      ${
-        this.fallbackHint
-          ? `<div class="bs-clip-fallback">
-              <span>${this.fallbackHint}</span>
-              <button type="button" class="bs-step-btn accent" data-clip-action="export-recorder">使用本地录制 (WebM)</button>
-            </div>`
-          : ""
-      }
-    `
+    this.barEl.replaceChildren()
 
-    this.barEl.onclick = (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-clip-action]")
-      if (!btn) return
+    // Header
+    const head = document.createElement("div")
+    head.className = "bs-clip-head"
+
+    const titleSpan = document.createElement("span")
+    titleSpan.className = "bs-clip-title"
+    titleSpan.append(document.createTextNode("✂️ 片段截取 "))
+    const titleSmall = document.createElement("small")
+    titleSmall.textContent = "公开投稿 · 上限 05:00"
+    titleSpan.appendChild(titleSmall)
+
+    const headRight = document.createElement("div")
+    headRight.className = "bs-clip-head-right"
+
+    const streamBadge = document.createElement("span")
+    streamBadge.className = "bs-clip-stream"
+    streamBadge.textContent = this.getStreamQualityLabel()
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-clip-close"
+    closeBtn.title = "关闭切片条"
+    closeBtn.textContent = "✕"
+    closeBtn.addEventListener("click", (e) => {
       e.stopPropagation()
-      const action = btn.dataset.clipAction
-      if (action === "close") this.close()
-      else if (action === "start-minus") this.adjustPoint("start", -1)
-      else if (action === "start-plus") this.adjustPoint("start", 1)
-      else if (action === "start-now") this.setStartToCurrent()
-      else if (action === "end-minus") this.adjustPoint("end", -1)
-      else if (action === "end-plus") this.adjustPoint("end", 1)
-      else if (action === "end-now") this.setEndToCurrent()
-      else if (action === "toggle-engine") {
+      this.close()
+    })
+
+    headRight.append(streamBadge, closeBtn)
+    head.append(titleSpan, headRight)
+
+    // Points row
+    const points = document.createElement("div")
+    points.className = "bs-clip-points"
+
+    const buildPointGroup = (
+      label: string,
+      valueSec: number,
+      which: "start" | "end",
+      setNowLabel: string,
+      setNowTitle: string
+    ) => {
+      const grp = document.createElement("div")
+      grp.className = "bs-point-group"
+
+      const lbl = document.createElement("span")
+      lbl.className = "bs-point-label"
+      lbl.textContent = label
+
+      const input = document.createElement("input")
+      input.type = "text"
+      input.className = "bs-time-input"
+      input.value = formatDisplayTime(valueSec)
+      input.disabled = this.busy
+      input.addEventListener("change", () => {
+        const parsed = parseDisplayTime(input.value)
+        if (parsed === null) {
+          this.deps.showToast("时间格式无效，请输入如 01:25 或 85", "error")
+          this.render()
+          return
+        }
+        if (which === "start") this.startSec = parsed
+        else this.endSec = parsed
+        this.render()
+      })
+
+      const minusBtn = document.createElement("button")
+      minusBtn.type = "button"
+      minusBtn.className = "bs-step-btn"
+      minusBtn.textContent = "-1s"
+      minusBtn.disabled = this.busy
+      minusBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.adjustPoint(which, -1)
+      })
+
+      const plusBtn = document.createElement("button")
+      plusBtn.type = "button"
+      plusBtn.className = "bs-step-btn"
+      plusBtn.textContent = "+1s"
+      plusBtn.disabled = this.busy
+      plusBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.adjustPoint(which, 1)
+      })
+
+      const nowBtn = document.createElement("button")
+      nowBtn.type = "button"
+      nowBtn.className = "bs-step-btn accent"
+      nowBtn.textContent = setNowLabel
+      nowBtn.title = setNowTitle
+      nowBtn.disabled = this.busy
+      nowBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        if (which === "start") this.setStartToCurrent()
+        else this.setEndToCurrent()
+      })
+
+      grp.append(lbl, input, minusBtn, plusBtn, nowBtn)
+      return grp
+    }
+
+    const arrow = document.createElement("span")
+    arrow.className = "bs-point-arrow"
+    arrow.textContent = "──▶"
+
+    points.append(
+      buildPointGroup("起点 A", this.startSec, "start", "设为当前 [", "设为当前播放时间 (快捷键 [)"),
+      arrow,
+      buildPointGroup("终点 B", this.endSec, "end", "设为当前 ]", "设为当前播放时间 (快捷键 ])")
+    )
+
+    // Footer row
+    const foot = document.createElement("div")
+    foot.className = "bs-clip-foot"
+
+    const statusDiv = document.createElement("div")
+    statusDiv.className = "bs-clip-status"
+    if (validation.valid) {
+      const durWrap = document.createElement("span")
+      durWrap.append(document.createTextNode("已选时长："))
+      const strong = document.createElement("strong")
+      strong.textContent = formatDisplayTime(validation.durationSec)
+      durWrap.appendChild(strong)
+      statusDiv.appendChild(durWrap)
+    } else {
+      const errSpan = document.createElement("span")
+      errSpan.className = "bs-clip-err"
+      errSpan.textContent = validation.reason ?? "区间无效"
+      statusDiv.appendChild(errSpan)
+    }
+
+    if (hasDash && !this.busy) {
+      const toggleEngineBtn = document.createElement("button")
+      toggleEngineBtn.type = "button"
+      toggleEngineBtn.className = "bs-link-btn"
+      toggleEngineBtn.textContent = isRecorder ? "切回 DASH MP4" : "切换本地录制 (WebM)"
+      toggleEngineBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
         this.preferredEngine = isRecorder ? "dash" : "recorder"
         this.fallbackHint = null
         this.render()
-      } else if (action === "export") {
-        void this.startExport(false)
-      } else if (action === "export-recorder") {
-        void this.startExport(true)
-      } else if (action === "cancel") {
-        this.cancelActiveJob()
-        this.render()
-      }
+      })
+      statusDiv.appendChild(toggleEngineBtn)
     }
 
-    this.barEl.onchange = (e) => {
-      const input = e.target as HTMLInputElement
-      const point = input.dataset.point
-      if (!point) return
-      const parsed = parseDisplayTime(input.value)
-      if (parsed === null) {
-        this.deps.showToast("时间格式无效，请输入如 01:25 或 85", "error")
-        this.render()
-        return
-      }
-      if (point === "start") this.startSec = parsed
-      else if (point === "end") this.endSec = parsed
-      this.render()
-    }
-
-    this.barEl.onkeydown = (e) => {
-      if (e.key === "Escape") {
+    const actionsDiv = document.createElement("div")
+    actionsDiv.className = "bs-clip-actions"
+    if (this.busy) {
+      const cancelBtn = document.createElement("button")
+      cancelBtn.type = "button"
+      cancelBtn.className = "bs-btn danger-ghost"
+      cancelBtn.textContent = "取消"
+      cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation()
-        this.close()
-        return
-      }
-      e.stopPropagation()
+        this.cancelActiveJob()
+        this.deps.showToast("已取消片段截取", "info")
+        this.render()
+      })
+      actionsDiv.appendChild(cancelBtn)
+    } else {
+      const exportBtn = document.createElement("button")
+      exportBtn.type = "button"
+      exportBtn.className = "bs-btn primary"
+      exportBtn.textContent = isRecorder
+        ? "💾 本地录制保存 (WebM)"
+        : "💾 保存片段 (MP4)"
+      exportBtn.disabled = !validation.valid
+      exportBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        void this.startExport(false)
+      })
+      actionsDiv.appendChild(exportBtn)
+    }
+
+    foot.append(statusDiv, actionsDiv)
+    this.barEl.append(head, points, foot)
+
+    // Progress bar (strictly DOM-safe textContent + clamped numeric width)
+    if (this.progress) {
+      const progDiv = document.createElement("div")
+      progDiv.className = "bs-clip-progress"
+      const track = document.createElement("div")
+      track.className = "bs-progress-track"
+      const fill = document.createElement("div")
+      fill.className = "bs-progress-fill"
+      const safePct = Math.max(0, Math.min(100, Math.round(this.progress.percent)))
+      fill.style.width = `${safePct}%`
+      track.appendChild(fill)
+
+      const progText = document.createElement("span")
+      progText.className = "bs-progress-text"
+      progText.textContent = `${safePct}% · ${this.progress.message}`
+      progDiv.append(track, progText)
+      this.barEl.appendChild(progDiv)
+    }
+
+    // Fallback hint (strictly DOM-safe textContent!)
+    if (this.fallbackHint) {
+      const fbDiv = document.createElement("div")
+      fbDiv.className = "bs-clip-fallback"
+      const fbText = document.createElement("span")
+      fbText.textContent = this.fallbackHint
+      const fbBtn = document.createElement("button")
+      fbBtn.type = "button"
+      fbBtn.className = "bs-step-btn accent"
+      fbBtn.textContent = "使用本地录制 (WebM)"
+      fbBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        void this.startExport(true)
+      })
+      fbDiv.append(fbText, fbBtn)
+      this.barEl.appendChild(fbDiv)
     }
   }
 }

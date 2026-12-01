@@ -1,12 +1,13 @@
 import {
   buildStitchFilename,
   canvasToBlob,
-  copyCanvasToClipboard,
+  copyPngPromiseToClipboard,
   downloadBlob,
   formatDisplayTime
 } from "../../core/exporter"
 import { captureVideoFrame, getVideoMetadata } from "../../core/frame-capturer"
 import {
+  computeStitchLayout,
   DEFAULT_STITCH_CONFIG,
   MAX_STITCH_FRAMES,
   MIN_SUBTITLE_SLICE_PCT,
@@ -17,24 +18,26 @@ import {
   type StitchConfig,
   type StitchFrame
 } from "../../core/stitch-engine"
-import { clampNumber, type SubtitleRenderStyle } from "../../shared/settings"
+import {
+  sampleVideoSubtitleRegion,
+  SubtitleChangeDetector
+} from "../../core/subtitle-change-detector"
+import {
+  clampNumber,
+  saveSettings,
+  type BiliShotSettings,
+  type SubtitleRenderStyle
+} from "../../shared/settings"
 
 export interface StitchControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getOverlayRoot: () => ShadowRoot
+  getSettings: () => BiliShotSettings
   showToast: (message: string, variant?: "success" | "info" | "error") => void
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-}
-
 function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<void> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const safeTarget = Math.max(
       0,
       Math.min(Number.isFinite(video.duration) ? video.duration : targetTime, targetTime)
@@ -44,22 +47,42 @@ function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<
       return
     }
     let settled = false
-    const finish = () => {
+    let timer: number | null = null
+    const cleanup = () => {
+      if (timer !== null) window.clearTimeout(timer)
+      video.removeEventListener("seeked", onSeeked)
+      video.removeEventListener("error", onError)
+    }
+    const onSeeked = () => {
       if (settled) return
       settled = true
-      video.removeEventListener("seeked", onSeeked)
+      cleanup()
       window.requestAnimationFrame(() => resolve())
     }
-    const onSeeked = () => finish()
+    const onError = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error("视频定位失败"))
+    }
     video.addEventListener("seeked", onSeeked, { once: true })
+    video.addEventListener("error", onError, { once: true })
+    timer = window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }, 2000)
     video.currentTime = safeTarget
-    window.setTimeout(finish, 1800)
   })
 }
 
 export class StitchWorkbenchController {
   private frames: StitchFrame[] = []
   private config: StitchConfig = { ...DEFAULT_STITCH_CONFIG }
+  private queueGeneration = 0
+  private reservedSlots = 0
+
   private sourceVideoKey = ""
   private sourceTitle = ""
   private sourceUpName = ""
@@ -67,13 +90,26 @@ export class StitchWorkbenchController {
   private capsuleVisible = false
   private modalOpen = false
 
+  // Auto hard-subtitle capture state (M2 Feature #2)
+  private autoCaptureActive = false
+  private autoCaptureTimer: number | null = null
+  private autoCaptureInFlight = false
+  private readonly changeDetector = new SubtitleChangeDetector()
+  private sampleCanvas: HTMLCanvasElement | null = null
+
   private capsuleEl: HTMLDivElement | null = null
   private modalEl: HTMLDivElement | null = null
-  private previewRenderToken = 0
-  private previewTimer: number | null = null
-  private dragFrameId: string | null = null
+  private capsulePreviewAbort: AbortController | null = null
+  private capsulePreviewTimer: number | null = null
+  private activePointerCleanup: (() => void) | null = null
+  private persistTimer: number | null = null
 
   constructor(private readonly deps: StitchControllerDeps) {}
+
+  public applyPersistedDefaults(settings: BiliShotSettings): void {
+    this.config.globalSubtitleHeightPct = settings.stitchSubtitleHeightPct
+    this.config.globalBottomOffsetPct = settings.stitchBottomOffsetPct
+  }
 
   public getFrameCount(): number {
     return this.frames.length
@@ -83,26 +119,81 @@ export class StitchWorkbenchController {
     return this.modalOpen
   }
 
-  public async addCurrentFrame(): Promise<void> {
+  public hasFrames(): boolean {
+    return this.frames.length > 0
+  }
+
+  public async addCurrentFrame(options: { silent?: boolean } = {}): Promise<boolean> {
     const video = this.deps.getVideo()
     if (!video) {
-      this.deps.showToast("未找到视频播放器", "error")
-      return
+      if (!options.silent) this.deps.showToast("未找到视频播放器", "error")
+      return false
     }
-    if (this.frames.length >= MAX_STITCH_FRAMES) {
-      this.deps.showToast(`台词队列已满（上限 ${MAX_STITCH_FRAMES} 帧），请先编辑或删减`, "info")
+
+    // Cross-video isolation: do not mix frames from a new video into an unexported previous queue
+    const meta = getVideoMetadata()
+    if (
+      this.frames.length > 0 &&
+      this.sourceVideoKey &&
+      meta.videoKey !== this.sourceVideoKey
+    ) {
+      this.videoChangedNotice = true
+      this.stopAutoCapture()
       this.capsuleVisible = true
       this.renderCapsule()
-      return
+      if (!options.silent) {
+        this.deps.showToast(
+          "当前队列来自上一个视频，请先导出或清空后再抓取新视频画面",
+          "info"
+        )
+      }
+      return false
     }
+
+    // Reserve a slot synchronously BEFORE async `canvasToBlob` so concurrent calls can never exceed 20
+    if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
+      this.stopAutoCapture()
+      this.capsuleVisible = true
+      this.renderCapsule()
+      if (!options.silent) {
+        this.deps.showToast(
+          `台词队列已满（上限 ${MAX_STITCH_FRAMES} 帧），可直接复制或点击微调`,
+          "info"
+        )
+      }
+      return false
+    }
+
+    const gen = this.queueGeneration
+    this.reservedSlots++
+    let createdUrl: string | null = null
 
     try {
       const captured = captureVideoFrame(video, { overlaySubtitle: false })
       const blob = await canvasToBlob(captured.canvas, "png")
-      const objectUrl = URL.createObjectURL(blob)
-      const meta = getVideoMetadata()
+
+      // Re-validate queue generation and video identity after async blob encoding
+      if (gen !== this.queueGeneration) {
+        return false
+      }
+      const postMeta = getVideoMetadata()
+      if (
+        this.frames.length > 0 &&
+        this.sourceVideoKey &&
+        postMeta.videoKey !== this.sourceVideoKey
+      ) {
+        return false
+      }
+      if (this.frames.length >= MAX_STITCH_FRAMES) {
+        return false
+      }
+
+      createdUrl = URL.createObjectURL(blob)
 
       if (this.frames.length === 0) {
+        const s = this.deps.getSettings()
+        this.config.globalSubtitleHeightPct = s.stitchSubtitleHeightPct
+        this.config.globalBottomOffsetPct = s.stitchBottomOffsetPct
         this.sourceVideoKey = meta.videoKey
         this.sourceTitle = meta.title
         this.sourceUpName = meta.upName
@@ -113,7 +204,7 @@ export class StitchWorkbenchController {
       const frame: StitchFrame = {
         id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         blob,
-        objectUrl,
+        objectUrl: createdUrl,
         width: captured.width,
         height: captured.height,
         timestampSec: captured.currentTimeSec,
@@ -123,25 +214,39 @@ export class StitchWorkbenchController {
         hidden: false,
         customCrop: null
       }
+      createdUrl = null // ownership transferred to `this.frames`
 
       this.frames.push(frame)
       this.capsuleVisible = true
       this.renderCapsule()
+      this.scheduleCapsulePreview()
+
       if (this.modalOpen) {
-        this.renderModalContent()
-        this.schedulePreviewRender()
+        this.renderWysiwygCanvas()
       }
 
-      const subHint = captured.detectedSubtitle ? "（已检测到外挂字幕）" : ""
-      this.deps.showToast(
-        `已加入台词队列 (${this.frames.length}/${MAX_STITCH_FRAMES})${subHint}`,
-        "success"
-      )
+      if (this.frames.length >= MAX_STITCH_FRAMES && this.autoCaptureActive) {
+        this.stopAutoCapture()
+        this.deps.showToast(`自动捕台词已达上限 (${MAX_STITCH_FRAMES} 帧) 并自动停止`, "info")
+      } else if (!options.silent) {
+        const subHint = captured.detectedSubtitle ? "（已识别外挂字幕）" : ""
+        this.deps.showToast(
+          `已加入台词拼图 (${this.frames.length}/${MAX_STITCH_FRAMES})${subHint}`,
+          "success"
+        )
+      }
+      return true
     } catch (err) {
-      this.deps.showToast(
-        err instanceof Error ? err.message : "抓取当前帧失败",
-        "error"
-      )
+      if (createdUrl) URL.revokeObjectURL(createdUrl)
+      if (!options.silent) {
+        this.deps.showToast(
+          err instanceof Error ? err.message : "抓取当前帧失败",
+          "error"
+        )
+      }
+      return false
+    } finally {
+      this.reservedSlots = Math.max(0, this.reservedSlots - 1)
     }
   }
 
@@ -150,22 +255,25 @@ export class StitchWorkbenchController {
       void this.addCurrentFrame()
       return
     }
-    this.openWorkbench()
+    this.capsuleVisible = true
+    this.renderCapsule()
+    this.scheduleCapsulePreview(true)
   }
 
   public openWorkbench(): void {
     if (this.frames.length === 0) {
       this.capsuleVisible = true
       this.renderCapsule()
-      this.deps.showToast("请先按 Shift+S 或点击「+ 抓当前帧」收集画面", "info")
+      this.deps.showToast("请先按 Shift+S 抓帧或开启「自动捕台词」", "info")
       return
     }
+    this.stopAutoCapture()
     this.modalOpen = true
     this.renderModal()
-    this.schedulePreviewRender(true)
   }
 
   public closeWorkbench(): void {
+    this.cleanupActivePointer()
     this.modalOpen = false
     if (this.modalEl) {
       this.modalEl.remove()
@@ -174,10 +282,15 @@ export class StitchWorkbenchController {
     if (this.frames.length > 0) {
       this.capsuleVisible = true
       this.renderCapsule()
+      this.scheduleCapsulePreview(true)
     }
   }
 
   public clearQueue(): void {
+    this.queueGeneration++
+    this.stopAutoCapture()
+    this.cancelCapsulePreview()
+    this.cleanupActivePointer()
     for (const frame of this.frames) {
       URL.revokeObjectURL(frame.objectUrl)
     }
@@ -185,21 +298,197 @@ export class StitchWorkbenchController {
     this.sourceVideoKey = ""
     this.videoChangedNotice = false
     this.capsuleVisible = false
-    this.closeWorkbench()
+    this.modalOpen = false
+    if (this.modalEl) {
+      this.modalEl.remove()
+      this.modalEl = null
+    }
     this.removeCapsule()
   }
 
+  /**
+   * One-key `Shift+Enter` or direct capsule copy: initiates ClipboardItem synchronously inside
+   * user activation stack, optionally clearing & collapsing the queue on success.
+   */
+  public copyCurrentStitch(options: { clearAfter?: boolean } = {}): void {
+    if (this.frames.length === 0) return
+    const framesSnapshot = [...this.frames]
+    const configSnapshot = { ...this.config }
+
+    const pngBlobPromise = (async () => {
+      const { canvas, layout } = await renderStitchedCanvas(framesSnapshot, configSnapshot)
+      if (layout.slices.length === 0) {
+        throw new Error("至少需要 1 张可见帧才能导出")
+      }
+      return canvasToBlob(canvas, "png")
+    })()
+
+    // Initiate clipboard.write synchronously inside the user-gesture call stack!
+    void copyPngPromiseToClipboard(pngBlobPromise)
+      .then(() => {
+        const layout = computeStitchLayout(framesSnapshot, configSnapshot)
+        const limitNote = layout.wasScaledForLimit ? "（已自动限宽防超限）" : ""
+        this.deps.showToast(
+          `✓ 已复制台词长图到剪贴板 (${layout.outputWidth}×${layout.outputHeight})${limitNote}`,
+          "success"
+        )
+        if (options.clearAfter) {
+          this.clearQueue()
+        }
+      })
+      .catch((err) => {
+        this.deps.showToast(
+          err instanceof Error ? err.message : "复制失败，请点击保存 PNG",
+          "error"
+        )
+      })
+  }
+
+  public async saveCurrentStitch(format: "jpeg" | "png"): Promise<void> {
+    if (this.frames.length === 0) return
+    try {
+      const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config)
+      if (layout.slices.length === 0) {
+        this.deps.showToast("至少需要 1 张可见帧才能导出", "error")
+        return
+      }
+      const blob = await canvasToBlob(canvas, format, 92)
+      const filename = buildStitchFilename(
+        this.sourceTitle || getVideoMetadata().title,
+        format
+      )
+      downloadBlob(blob, filename)
+      this.deps.showToast(
+        `✓ 已保存台词长图 ${format === "jpeg" ? "JPG" : "PNG"} (${layout.outputWidth}×${layout.outputHeight})`,
+        "success"
+      )
+    } catch (err) {
+      this.deps.showToast(err instanceof Error ? err.message : "导出失败", "error")
+    }
+  }
+
   public onVideoRouteChanged(newVideoKey: string): void {
+    this.stopAutoCapture()
     if (this.frames.length === 0 || !this.sourceVideoKey) return
     if (newVideoKey && newVideoKey !== this.sourceVideoKey) {
       this.videoChangedNotice = true
       this.capsuleVisible = true
       this.renderCapsule()
+      if (this.modalOpen) {
+        this.renderWysiwygCanvas()
+      }
     }
   }
 
   public destroy(): void {
+    if (this.persistTimer !== null) {
+      window.clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
     this.clearQueue()
+  }
+
+  // ---- M2 Feature #2: Auto-capture on hard subtitle change ----
+
+  public toggleAutoCapture(): void {
+    if (this.autoCaptureActive) {
+      this.stopAutoCapture()
+      this.deps.showToast(`已停止自动捕台词（当前 ${this.frames.length} 帧）`, "info")
+      return
+    }
+    this.startAutoCapture()
+  }
+
+  private startAutoCapture(): void {
+    const video = this.deps.getVideo()
+    if (!video) {
+      this.deps.showToast("未找到视频播放器", "error")
+      return
+    }
+    if (this.videoChangedNotice) {
+      this.deps.showToast("当前队列来自上一个视频，请先导出或清空后再开启自动捕台词", "info")
+      return
+    }
+    if (this.frames.length >= MAX_STITCH_FRAMES) {
+      this.deps.showToast(`台词队列已满（${MAX_STITCH_FRAMES} 帧）`, "info")
+      return
+    }
+
+    this.autoCaptureActive = true
+    this.changeDetector.reset()
+    if (!this.sampleCanvas) {
+      this.sampleCanvas = document.createElement("canvas")
+    }
+
+    // Seed with current frame if queue already has frames so we wait for the NEXT change
+    if (this.frames.length > 0) {
+      const luma = sampleVideoSubtitleRegion(video, this.sampleCanvas)
+      if (luma) {
+        this.changeDetector.seedCapturedFrame(luma, Date.now())
+      }
+    }
+
+    this.capsuleVisible = true
+    this.renderCapsule()
+    this.deps.showToast("🔴 自动捕台词已开启：正常观看即可自动捕捉字幕变化", "info")
+
+    this.autoCaptureTimer = window.setInterval(() => {
+      this.pollAutoCaptureTick()
+    }, 250)
+  }
+
+  public stopAutoCapture(): void {
+    if (this.autoCaptureTimer !== null) {
+      window.clearInterval(this.autoCaptureTimer)
+      this.autoCaptureTimer = null
+    }
+    if (this.autoCaptureActive) {
+      this.autoCaptureActive = false
+      if (this.capsuleVisible) {
+        this.renderCapsule()
+      }
+    }
+  }
+
+  private pollAutoCaptureTick(): void {
+    if (!this.autoCaptureActive || this.autoCaptureInFlight || this.modalOpen) return
+    const video = this.deps.getVideo()
+    if (!video || video.paused || video.ended) {
+      if (video?.ended) {
+        this.stopAutoCapture()
+      }
+      return
+    }
+    if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
+      this.stopAutoCapture()
+      return
+    }
+    if (!this.sampleCanvas) {
+      this.sampleCanvas = document.createElement("canvas")
+    }
+
+    const luma = sampleVideoSubtitleRegion(video, this.sampleCanvas)
+    if (!luma) return
+    const decision = this.changeDetector.evaluate(luma, Date.now())
+    if (decision === "capture") {
+      this.autoCaptureInFlight = true
+      void this.addCurrentFrame({ silent: true }).finally(() => {
+        this.autoCaptureInFlight = false
+      })
+    }
+  }
+
+  private persistCropDefaultsDebounced(): void {
+    if (this.persistTimer !== null) {
+      window.clearTimeout(this.persistTimer)
+    }
+    this.persistTimer = window.setTimeout(() => {
+      this.persistTimer = null
+      void saveSettings({
+        stitchSubtitleHeightPct: this.config.globalSubtitleHeightPct,
+        stitchBottomOffsetPct: this.config.globalBottomOffsetPct
+      })
+    }, 260)
   }
 
   private updateAttributionDefault(firstTimeSec: number): void {
@@ -211,15 +500,77 @@ export class StitchWorkbenchController {
   }
 
   private removeCapsule(): void {
+    this.cancelCapsulePreview()
     if (this.capsuleEl) {
       this.capsuleEl.remove()
       this.capsuleEl = null
     }
   }
 
+  private cancelCapsulePreview(): void {
+    if (this.capsulePreviewTimer !== null) {
+      window.clearTimeout(this.capsulePreviewTimer)
+      this.capsulePreviewTimer = null
+    }
+    if (this.capsulePreviewAbort) {
+      this.capsulePreviewAbort.abort()
+      this.capsulePreviewAbort = null
+    }
+  }
+
+  private scheduleCapsulePreview(immediate = false): void {
+    this.cancelCapsulePreview()
+    if (!this.capsuleVisible || this.frames.length === 0) return
+
+    const run = () => {
+      const controller = new AbortController()
+      this.capsulePreviewAbort = controller
+      void this.renderCapsulePreviewCanvas(controller.signal)
+    }
+    if (immediate) {
+      run()
+      return
+    }
+    this.capsulePreviewTimer = window.setTimeout(() => {
+      this.capsulePreviewTimer = null
+      run()
+    }, 90)
+  }
+
+  private async renderCapsulePreviewCanvas(signal: AbortSignal): Promise<void> {
+    if (!this.capsuleEl || this.frames.length === 0) return
+    const previewCanvas =
+      this.capsuleEl.querySelector<HTMLCanvasElement>('[data-role="mini-preview"]')
+    const dimLabel = this.capsuleEl.querySelector<HTMLElement>('[data-role="mini-dim"]')
+    if (!previewCanvas) return
+
+    try {
+      const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config, {
+        maxWidthOverride: 196,
+        signal
+      })
+      if (signal.aborted || !previewCanvas.isConnected) return
+      previewCanvas.width = canvas.width
+      previewCanvas.height = canvas.height
+      const ctx = previewCanvas.getContext("2d")
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        ctx.drawImage(canvas, 0, 0)
+      }
+      if (dimLabel) {
+        const fullLayout = computeStitchLayout(this.frames, this.config)
+        dimLabel.textContent = `${fullLayout.outputWidth}×${fullLayout.outputHeight}`
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+    }
+  }
+
+  // ---- UX #1: Live Mini-Preview Capsule (DOM-safe, zero untrusted innerHTML) ----
+
   private renderCapsule(): void {
     const root = this.deps.getOverlayRoot()
-    if (!this.capsuleVisible || this.frames.length === 0) {
+    if (!this.capsuleVisible || (this.frames.length === 0 && !this.autoCaptureActive)) {
       this.removeCapsule()
       return
     }
@@ -230,38 +581,148 @@ export class StitchWorkbenchController {
       root.appendChild(this.capsuleEl)
     }
 
-    const noticeHtml = this.videoChangedNotice
-      ? `<div class="bs-capsule-notice">
-          <span>队列来自上一个视频</span>
-          <button type="button" data-action="edit">继续编辑</button>
-          <button type="button" data-action="clear" class="danger">清空</button>
-        </div>`
-      : ""
+    this.capsuleEl.replaceChildren()
 
-    this.capsuleEl.innerHTML = `
-      ${noticeHtml}
-      <div class="bs-stitch-capsule">
-        <span class="bs-capsule-label">🎞 台词队列 <strong>${this.frames.length}/${MAX_STITCH_FRAMES}</strong></span>
-        <button type="button" class="bs-cap-btn" data-action="add" title="抓取当前画面 (Shift+S)">+ 抓当前帧</button>
-        <button type="button" class="bs-cap-btn primary" data-action="edit">编辑拼图 →</button>
-        <button type="button" class="bs-cap-icon" data-action="clear" title="清空并关闭">✕</button>
-      </div>
-    `
-
-    this.capsuleEl.onclick = (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-action]")
-      if (!btn) return
-      e.stopPropagation()
-      const action = btn.dataset.action
-      if (action === "add") {
-        void this.addCurrentFrame()
-      } else if (action === "edit") {
-        this.videoChangedNotice = false
+    if (this.videoChangedNotice) {
+      const notice = document.createElement("div")
+      notice.className = "bs-capsule-notice"
+      const span = document.createElement("span")
+      span.textContent = "队列来自上一个视频（不可混入新帧）"
+      const editBtn = document.createElement("button")
+      editBtn.type = "button"
+      editBtn.textContent = "继续微调"
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
         this.openWorkbench()
-      } else if (action === "clear") {
+      })
+      const clearBtn = document.createElement("button")
+      clearBtn.type = "button"
+      clearBtn.className = "danger"
+      clearBtn.textContent = "清空"
+      clearBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
         this.clearQueue()
-        this.deps.showToast("已清空台词队列并释放内存", "info")
-      }
+        this.deps.showToast("已清空旧视频队列并释放内存", "info")
+      })
+      notice.append(span, editBtn, clearBtn)
+      this.capsuleEl.appendChild(notice)
+    }
+
+    // Live downsampled stitched mini-preview card right above the pill
+    if (this.frames.length > 0) {
+      const previewCard = document.createElement("div")
+      previewCard.className = "bs-mini-preview-card"
+      previewCard.title = "点击进入单画布所见即所得微调"
+
+      const previewHeader = document.createElement("div")
+      previewHeader.className = "bs-mini-preview-head"
+      const titleSpan = document.createElement("span")
+      titleSpan.textContent = `实时长图预览 · ${this.frames.length}/${MAX_STITCH_FRAMES} 帧`
+      const dimSpan = document.createElement("span")
+      dimSpan.dataset.role = "mini-dim"
+      dimSpan.className = "bs-mini-dim"
+      previewHeader.append(titleSpan, dimSpan)
+
+      const canvasWrap = document.createElement("div")
+      canvasWrap.className = "bs-mini-preview-scroll"
+      const miniCanvas = document.createElement("canvas")
+      miniCanvas.className = "bs-mini-preview-canvas"
+      miniCanvas.dataset.role = "mini-preview"
+      canvasWrap.appendChild(miniCanvas)
+
+      previewCard.append(previewHeader, canvasWrap)
+      previewCard.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.openWorkbench()
+      })
+      this.capsuleEl.appendChild(previewCard)
+    }
+
+    const pill = document.createElement("div")
+    pill.className = "bs-stitch-capsule"
+
+    const addBtn = document.createElement("button")
+    addBtn.type = "button"
+    addBtn.className = "bs-cap-btn"
+    addBtn.textContent = "+ 抓帧"
+    addBtn.title = "抓取当前画面 (Shift+S)"
+    addBtn.disabled = this.videoChangedNotice || this.frames.length >= MAX_STITCH_FRAMES
+    addBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      void this.addCurrentFrame()
+    })
+
+    const autoBtn = document.createElement("button")
+    autoBtn.type = "button"
+    autoBtn.className = this.autoCaptureActive ? "bs-cap-btn recording" : "bs-cap-btn"
+    autoBtn.textContent = this.autoCaptureActive ? "■ 完成" : "🔴 自动捕台词"
+    autoBtn.title = this.autoCaptureActive
+      ? "停止自动捕捉硬字幕变化"
+      : "播放时自动检测字幕变化并静默抓帧去重"
+    autoBtn.disabled = this.videoChangedNotice
+    autoBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.toggleAutoCapture()
+    })
+
+    const copyBtn = document.createElement("button")
+    copyBtn.type = "button"
+    copyBtn.className = "bs-cap-btn primary"
+    copyBtn.textContent = "📋 复制长图"
+    copyBtn.title = "一键复制拼接长图到剪贴板 (Shift+Enter 复制并清空)"
+    copyBtn.disabled = this.frames.length === 0
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.copyCurrentStitch({ clearAfter: false })
+    })
+
+    const saveBtn = document.createElement("button")
+    saveBtn.type = "button"
+    saveBtn.className = "bs-cap-btn"
+    saveBtn.textContent = "💾 保存"
+    saveBtn.title = "直接保存拼接长图 (JPG 92%)"
+    saveBtn.disabled = this.frames.length === 0
+    saveBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      void this.saveCurrentStitch("jpeg")
+    })
+
+    const editBtn = document.createElement("button")
+    editBtn.type = "button"
+    editBtn.className = "bs-cap-btn"
+    editBtn.textContent = "✎ 微调"
+    editBtn.title = "进入单画布所见即所得微调"
+    editBtn.disabled = this.frames.length === 0
+    editBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.openWorkbench()
+    })
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-cap-icon"
+    closeBtn.textContent = "✕"
+    closeBtn.title = "清空队列并释放内存"
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.clearQueue()
+      this.deps.showToast("已清空台词队列并释放内存", "info")
+    })
+
+    pill.append(addBtn, autoBtn, copyBtn, saveBtn, editBtn, closeBtn)
+    this.capsuleEl.appendChild(pill)
+
+    if (this.frames.length > 0) {
+      this.scheduleCapsulePreview(true)
+    }
+  }
+
+  // ---- UX #3: Single-Canvas WYSIWYG Workbench (No Split Two-Column Layout) ----
+
+  private cleanupActivePointer(): void {
+    if (this.activePointerCleanup) {
+      this.activePointerCleanup()
+      this.activePointerCleanup = null
     }
   }
 
@@ -271,74 +732,14 @@ export class StitchWorkbenchController {
       this.modalEl.remove()
     }
 
-    const modal = document.createElement("div")
-    modal.className = "bs-modal-backdrop"
-    modal.innerHTML = `
-      <div class="bs-stitch-modal" role="dialog" aria-label="BiliShot 字幕叠图工作台">
-        <header class="bs-modal-header">
-          <div class="bs-modal-title">
-            <span>🎞 BiliShot 字幕叠图工作台</span>
-            <span class="bs-badge" data-role="count-badge">${this.frames.length}/${MAX_STITCH_FRAMES} 帧</span>
-          </div>
-          <div class="bs-modal-header-actions">
-            <button type="button" class="bs-btn" data-action="capture-more">+ 追加当前帧</button>
-            <button type="button" class="bs-btn danger-ghost" data-action="clear-all">清空队列</button>
-            <button type="button" class="bs-btn-icon" data-action="close" title="关闭工作台">✕</button>
-          </div>
-        </header>
-        <div class="bs-modal-body">
-          <aside class="bs-stitch-left">
-            <section class="bs-control-box" data-role="global-controls"></section>
-            <div class="bs-frames-header">
-              <span>帧列表（可拖拽排序，非主图可单独拖动红线微调裁切）</span>
-            </div>
-            <div class="bs-frames-list" data-role="frames-list"></div>
-          </aside>
-          <main class="bs-stitch-right">
-            <div class="bs-preview-bar">
-              <span class="bs-preview-meta" data-role="preview-meta">正在渲染预览...</span>
-              <span class="bs-preview-warn" data-role="preview-warn" hidden></span>
-            </div>
-            <div class="bs-preview-stage" data-role="preview-stage">
-              <canvas class="bs-preview-canvas" data-role="preview-canvas"></canvas>
-            </div>
-            <footer class="bs-export-bar">
-              <button type="button" class="bs-btn primary" data-action="copy-png">📋 复制到剪贴板 (PNG)</button>
-              <button type="button" class="bs-btn" data-action="save-jpg">🖼 保存 JPG (92%)</button>
-              <button type="button" class="bs-btn" data-action="save-png">📷 保存 PNG</button>
-            </footer>
-          </main>
-        </div>
-      </div>
-    `
-
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) {
+    const backdrop = document.createElement("div")
+    backdrop.className = "bs-modal-backdrop"
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) {
         this.closeWorkbench()
-        return
-      }
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-action]")
-      if (!btn) return
-      e.stopPropagation()
-      const action = btn.dataset.action
-      if (action === "close") {
-        this.closeWorkbench()
-      } else if (action === "capture-more") {
-        void this.addCurrentFrame()
-      } else if (action === "clear-all") {
-        this.clearQueue()
-        this.deps.showToast("已清空队列并释放所有帧缓存", "info")
-      } else if (action === "copy-png") {
-        void this.exportStitched("copy")
-      } else if (action === "save-jpg") {
-        void this.exportStitched("jpeg")
-      } else if (action === "save-png") {
-        void this.exportStitched("png")
       }
     })
-
-    // Stop keystrokes inside modal from leaking to Bilibili player hotkeys
-    modal.addEventListener("keydown", (e) => {
+    backdrop.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         e.stopPropagation()
         this.closeWorkbench()
@@ -347,360 +748,582 @@ export class StitchWorkbenchController {
       e.stopPropagation()
     })
 
-    root.appendChild(modal)
-    this.modalEl = modal
-    this.renderModalContent()
+    const modal = document.createElement("div")
+    modal.className = "bs-stitch-modal bs-wysiwyg-modal"
+    modal.setAttribute("role", "dialog")
+    modal.setAttribute("aria-label", "BiliShot 单画布所见即所得微调")
+
+    // Top bar
+    const header = document.createElement("header")
+    header.className = "bs-modal-header"
+
+    const titleWrap = document.createElement("div")
+    titleWrap.className = "bs-modal-title"
+    const titleText = document.createElement("span")
+    titleText.textContent = "🎞 单画布微调（悬停任意条拖红线 / 双击改软字幕）"
+    const countBadge = document.createElement("span")
+    countBadge.className = "bs-badge"
+    countBadge.dataset.role = "count-badge"
+    const dimBadge = document.createElement("span")
+    dimBadge.className = "bs-preview-meta"
+    dimBadge.dataset.role = "dim-badge"
+    const warnBadge = document.createElement("span")
+    warnBadge.className = "bs-preview-warn"
+    warnBadge.dataset.role = "warn-badge"
+    warnBadge.hidden = true
+    titleWrap.append(titleText, countBadge, dimBadge, warnBadge)
+
+    const headerActions = document.createElement("div")
+    headerActions.className = "bs-modal-header-actions"
+
+    const captureMoreBtn = document.createElement("button")
+    captureMoreBtn.type = "button"
+    captureMoreBtn.className = "bs-btn"
+    captureMoreBtn.textContent = "+ 追加当前帧"
+    captureMoreBtn.disabled = this.videoChangedNotice
+    captureMoreBtn.addEventListener("click", () => void this.addCurrentFrame())
+
+    const clearAllBtn = document.createElement("button")
+    clearAllBtn.type = "button"
+    clearAllBtn.className = "bs-btn danger-ghost"
+    clearAllBtn.textContent = "清空释放"
+    clearAllBtn.addEventListener("click", () => {
+      this.clearQueue()
+      this.deps.showToast("已清空队列并释放所有帧缓存", "info")
+    })
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-btn-icon"
+    closeBtn.textContent = "✕"
+    closeBtn.title = "收起微调（保留胶囊队列）"
+    closeBtn.addEventListener("click", () => this.closeWorkbench())
+
+    headerActions.append(captureMoreBtn, clearAllBtn, closeBtn)
+    header.append(titleWrap, headerActions)
+
+    // Centered single-canvas WYSIWYG stage
+    const stage = document.createElement("main")
+    stage.className = "bs-wysiwyg-stage"
+    stage.dataset.role = "wysiwyg-stage"
+
+    // Fixed compact single-row bottom toolbar
+    const toolbar = document.createElement("footer")
+    toolbar.className = "bs-wysiwyg-toolbar"
+    toolbar.dataset.role = "wysiwyg-toolbar"
+
+    modal.append(header, stage, toolbar)
+    backdrop.appendChild(modal)
+    root.appendChild(backdrop)
+    this.modalEl = backdrop
+
+    this.renderWysiwygToolbar()
+    this.renderWysiwygCanvas()
   }
 
-  private renderModalContent(): void {
+  private renderWysiwygToolbar(): void {
     if (!this.modalEl) return
+    const toolbar = this.modalEl.querySelector<HTMLElement>('[data-role="wysiwyg-toolbar"]')
+    if (!toolbar) return
+    toolbar.replaceChildren()
 
+    // Group 1: Global height & bottom offset sliders (persisted to local storage!)
+    const hWrap = document.createElement("label")
+    hWrap.className = "bs-tb-slider"
+    const hLabel = document.createElement("span")
+    hLabel.textContent = `字幕高 ${this.config.globalSubtitleHeightPct}%`
+    const hInput = document.createElement("input")
+    hInput.type = "range"
+    hInput.min = "8"
+    hInput.max = "35"
+    hInput.step = "1"
+    hInput.value = String(this.config.globalSubtitleHeightPct)
+    hInput.addEventListener("input", () => {
+      this.config.globalSubtitleHeightPct = Number(hInput.value)
+      hLabel.textContent = `字幕高 ${this.config.globalSubtitleHeightPct}%`
+      this.persistCropDefaultsDebounced()
+      this.renderWysiwygCanvas()
+    })
+    hWrap.append(hLabel, hInput)
+
+    const oWrap = document.createElement("label")
+    oWrap.className = "bs-tb-slider"
+    const oLabel = document.createElement("span")
+    oLabel.textContent = `底偏移 ${this.config.globalBottomOffsetPct}%`
+    const oInput = document.createElement("input")
+    oInput.type = "range"
+    oInput.min = "0"
+    oInput.max = "15"
+    oInput.step = "1"
+    oInput.value = String(this.config.globalBottomOffsetPct)
+    oInput.addEventListener("input", () => {
+      this.config.globalBottomOffsetPct = Number(oInput.value)
+      oLabel.textContent = `底偏移 ${this.config.globalBottomOffsetPct}%`
+      this.persistCropDefaultsDebounced()
+      this.renderWysiwygCanvas()
+    })
+    oWrap.append(oLabel, oInput)
+
+    // Group 2: Gap, Width, CC, Attribution
+    const gapSel = document.createElement("select")
+    gapSel.className = "bs-mini-select"
+    gapSel.title = "拼接缝隙"
+    for (const [val, text] of [
+      ["none", "无缝 0px"],
+      ["thin", "细线 1px"],
+      ["card", "卡片 4px"]
+    ] as const) {
+      const opt = document.createElement("option")
+      opt.value = val
+      opt.textContent = text
+      opt.selected = this.config.gapStyle === val
+      gapSel.appendChild(opt)
+    }
+    gapSel.addEventListener("change", () => {
+      this.config.gapStyle = gapSel.value as GapStyle
+      this.renderWysiwygCanvas()
+    })
+
+    const widthSel = document.createElement("select")
+    widthSel.className = "bs-mini-select"
+    widthSel.title = "导出宽度"
+    for (const [val, text] of [
+      ["social1280", "1280px 推荐"],
+      ["original", "原画 ≤1920px"]
+    ] as const) {
+      const opt = document.createElement("option")
+      opt.value = val
+      opt.textContent = text
+      opt.selected = this.config.exportWidthMode === val
+      widthSel.appendChild(opt)
+    }
+    widthSel.addEventListener("change", () => {
+      this.config.exportWidthMode = widthSel.value as ExportWidthMode
+      this.renderWysiwygCanvas()
+    })
+
+    const subToggle = document.createElement("label")
+    subToggle.className = "bs-check"
+    const subCheck = document.createElement("input")
+    subCheck.type = "checkbox"
+    subCheck.checked = this.config.burnExternalSubtitles
+    subCheck.addEventListener("change", () => {
+      this.config.burnExternalSubtitles = subCheck.checked
+      this.renderWysiwygCanvas()
+    })
+    const subSpan = document.createElement("span")
+    subSpan.textContent = "CC字幕"
+    subToggle.append(subCheck, subSpan)
+
+    const subStyleSel = document.createElement("select")
+    subStyleSel.className = "bs-mini-select"
+    subStyleSel.title = "外挂字幕样式"
+    for (const [val, text] of [
+      ["outline", "白字描边"],
+      ["capsule", "黑底胶囊"]
+    ] as const) {
+      const opt = document.createElement("option")
+      opt.value = val
+      opt.textContent = text
+      opt.selected = this.config.subtitleStyle === val
+      subStyleSel.appendChild(opt)
+    }
+    subStyleSel.addEventListener("change", () => {
+      this.config.subtitleStyle = subStyleSel.value as SubtitleRenderStyle
+      this.renderWysiwygCanvas()
+    })
+
+    const footerToggle = document.createElement("label")
+    footerToggle.className = "bs-check"
+    const footerCheck = document.createElement("input")
+    footerCheck.type = "checkbox"
+    footerCheck.checked = this.config.showAttributionFooter
+    footerCheck.addEventListener("change", () => {
+      this.config.showAttributionFooter = footerCheck.checked
+      this.renderWysiwygToolbar()
+      this.renderWysiwygCanvas()
+    })
+    const footerSpan = document.createElement("span")
+    footerSpan.textContent = "出处落款"
+    footerToggle.append(footerCheck, footerSpan)
+
+    const controlsGroup = document.createElement("div")
+    controlsGroup.className = "bs-tb-left"
+    controlsGroup.append(hWrap, oWrap, gapSel, widthSel, subToggle, subStyleSel, footerToggle)
+
+    if (this.config.showAttributionFooter) {
+      const footerInput = document.createElement("input")
+      footerInput.type = "text"
+      footerInput.className = "bs-tb-footer-input"
+      footerInput.value = this.config.attributionText
+      footerInput.placeholder = "《视频标题》 · UP主 · 02:15"
+      footerInput.addEventListener("input", () => {
+        this.config.attributionText = footerInput.value
+        const footerPreview = this.modalEl?.querySelector<HTMLElement>(
+          '[data-role="wysiwyg-footer-text"]'
+        )
+        if (footerPreview) footerPreview.textContent = this.config.attributionText
+      })
+      controlsGroup.appendChild(footerInput)
+    }
+
+    // Group 3: Export buttons
+    const exportGroup = document.createElement("div")
+    exportGroup.className = "bs-tb-right"
+
+    const copyBtn = document.createElement("button")
+    copyBtn.type = "button"
+    copyBtn.className = "bs-btn primary"
+    copyBtn.textContent = "📋 复制长图"
+    copyBtn.addEventListener("click", () => this.copyCurrentStitch({ clearAfter: false }))
+
+    const jpgBtn = document.createElement("button")
+    jpgBtn.type = "button"
+    jpgBtn.className = "bs-btn"
+    jpgBtn.textContent = "💾 JPG"
+    jpgBtn.addEventListener("click", () => void this.saveCurrentStitch("jpeg"))
+
+    const pngBtn = document.createElement("button")
+    pngBtn.type = "button"
+    pngBtn.className = "bs-btn"
+    pngBtn.textContent = "📷 PNG"
+    pngBtn.addEventListener("click", () => void this.saveCurrentStitch("png"))
+
+    exportGroup.append(copyBtn, jpgBtn, pngBtn)
+    toolbar.append(controlsGroup, exportGroup)
+  }
+
+  private renderWysiwygCanvas(): void {
+    if (!this.modalEl) return
+    const stage = this.modalEl.querySelector<HTMLElement>('[data-role="wysiwyg-stage"]')
     const countBadge = this.modalEl.querySelector<HTMLElement>('[data-role="count-badge"]')
+    const dimBadge = this.modalEl.querySelector<HTMLElement>('[data-role="dim-badge"]')
+    const warnBadge = this.modalEl.querySelector<HTMLElement>('[data-role="warn-badge"]')
+    if (!stage) return
+
+    const layout = computeStitchLayout(this.frames, this.config)
     if (countBadge) {
       countBadge.textContent = `${this.frames.length}/${MAX_STITCH_FRAMES} 帧`
     }
-
-    this.renderGlobalControls()
-    this.renderFramesList()
-  }
-
-  private renderGlobalControls(): void {
-    if (!this.modalEl) return
-    const box = this.modalEl.querySelector<HTMLElement>('[data-role="global-controls"]')
-    if (!box) return
-
-    box.innerHTML = `
-      <div class="bs-ctrl-row">
-        <label>字幕条默认高度 <strong data-role="h-val">${this.config.globalSubtitleHeightPct}%</strong></label>
-        <input type="range" min="8" max="35" step="1" value="${this.config.globalSubtitleHeightPct}" data-ctrl="height" />
-      </div>
-      <div class="bs-ctrl-row">
-        <label>底部起始偏移 <strong data-role="o-val">${this.config.globalBottomOffsetPct}%</strong></label>
-        <input type="range" min="0" max="15" step="1" value="${this.config.globalBottomOffsetPct}" data-ctrl="offset" />
-      </div>
-      <div class="bs-ctrl-grid">
-        <label class="bs-select-label">
-          <span>拼接缝隙</span>
-          <select data-ctrl="gap">
-            <option value="none" ${this.config.gapStyle === "none" ? "selected" : ""}>无缝 (0px)</option>
-            <option value="thin" ${this.config.gapStyle === "thin" ? "selected" : ""}>1px 细线 (推荐)</option>
-            <option value="card" ${this.config.gapStyle === "card" ? "selected" : ""}>4px 卡片间隔</option>
-          </select>
-        </label>
-        <label class="bs-select-label">
-          <span>导出宽度</span>
-          <select data-ctrl="width">
-            <option value="social1280" ${this.config.exportWidthMode === "social1280" ? "selected" : ""}>1280px 社交推荐</option>
-            <option value="original" ${this.config.exportWidthMode === "original" ? "selected" : ""}>原画宽 (≤1920px)</option>
-          </select>
-        </label>
-      </div>
-      <div class="bs-ctrl-checks">
-        <label class="bs-check">
-          <input type="checkbox" data-ctrl="burnSub" ${this.config.burnExternalSubtitles ? "checked" : ""} />
-          <span>烧录外挂 CC/AI 字幕</span>
-        </label>
-        <select data-ctrl="subStyle" class="bs-mini-select" ${this.config.burnExternalSubtitles ? "" : "disabled"}>
-          <option value="outline" ${this.config.subtitleStyle === "outline" ? "selected" : ""}>白字黑描边</option>
-          <option value="capsule" ${this.config.subtitleStyle === "capsule" ? "selected" : ""}>半透明黑底胶囊</option>
-        </select>
-      </div>
-      <div class="bs-ctrl-checks">
-        <label class="bs-check">
-          <input type="checkbox" data-ctrl="footer" ${this.config.showAttributionFooter ? "checked" : ""} />
-          <span>底部出处落款</span>
-        </label>
-      </div>
-      ${
-        this.config.showAttributionFooter
-          ? `<input type="text" class="bs-text-input" data-ctrl="footerText" value="${escapeHtml(
-              this.config.attributionText
-            )}" placeholder="《视频标题》 · UP主 · 02:15" />`
-          : ""
-      }
-    `
-
-    box.oninput = (e) => {
-      const target = e.target as HTMLInputElement | HTMLSelectElement
-      const ctrl = target.dataset.ctrl
-      if (!ctrl) return
-
-      if (ctrl === "height") {
-        this.config.globalSubtitleHeightPct = Number(target.value)
-        const label = box.querySelector('[data-role="h-val"]')
-        if (label) label.textContent = `${this.config.globalSubtitleHeightPct}%`
-        this.syncNonCustomCropLines()
-        this.schedulePreviewRender()
-      } else if (ctrl === "offset") {
-        this.config.globalBottomOffsetPct = Number(target.value)
-        const label = box.querySelector('[data-role="o-val"]')
-        if (label) label.textContent = `${this.config.globalBottomOffsetPct}%`
-        this.syncNonCustomCropLines()
-        this.schedulePreviewRender()
-      } else if (ctrl === "footerText") {
-        this.config.attributionText = target.value
-        this.schedulePreviewRender()
+    if (dimBadge) {
+      dimBadge.textContent =
+        layout.slices.length > 0
+          ? `${layout.outputWidth} × ${layout.outputHeight} px`
+          : "无可见帧"
+    }
+    if (warnBadge) {
+      if (layout.wasScaledForLimit) {
+        warnBadge.hidden = false
+        warnBadge.textContent = `超安全高度，已等比限宽至 ${layout.outputWidth}px`
+      } else {
+        warnBadge.hidden = true
+        warnBadge.textContent = ""
       }
     }
 
-    box.onchange = (e) => {
-      const target = e.target as HTMLInputElement | HTMLSelectElement
-      const ctrl = target.dataset.ctrl
-      if (!ctrl) return
+    stage.replaceChildren()
 
-      if (ctrl === "gap") {
-        this.config.gapStyle = target.value as GapStyle
-      } else if (ctrl === "width") {
-        this.config.exportWidthMode = target.value as ExportWidthMode
-      } else if (ctrl === "burnSub") {
-        this.config.burnExternalSubtitles = (target as HTMLInputElement).checked
-        this.renderGlobalControls()
-      } else if (ctrl === "subStyle") {
-        this.config.subtitleStyle = target.value as SubtitleRenderStyle
-      } else if (ctrl === "footer") {
-        this.config.showAttributionFooter = (target as HTMLInputElement).checked
-        this.renderGlobalControls()
-      }
-      this.schedulePreviewRender()
-    }
-  }
-
-  private syncNonCustomCropLines(): void {
-    if (!this.modalEl) return
-    for (const frame of this.frames) {
-      if (frame.isMain || frame.customCrop) continue
-      const card = this.modalEl.querySelector<HTMLElement>(
-        `.bs-frame-card[data-frame-id="${frame.id}"]`
-      )
-      if (!card) continue
-      const range = resolveFrameCropRange(frame, this.config)
-      this.applyCropOverlayStyles(card, range.topPct, range.bottomPct)
-    }
-  }
-
-  private applyCropOverlayStyles(card: HTMLElement, topPct: number, bottomPct: number): void {
-    const shadeTop = card.querySelector<HTMLElement>('[data-crop="shade-top"]')
-    const shadeBottom = card.querySelector<HTMLElement>('[data-crop="shade-bottom"]')
-    const lineTop = card.querySelector<HTMLElement>('[data-crop="line-top"]')
-    const lineBottom = card.querySelector<HTMLElement>('[data-crop="line-bottom"]')
-    const readout = card.querySelector<HTMLElement>('[data-crop="readout"]')
-    if (shadeTop) shadeTop.style.height = `${topPct}%`
-    if (shadeBottom) shadeBottom.style.height = `${100 - bottomPct}%`
-    if (lineTop) lineTop.style.top = `${topPct}%`
-    if (lineBottom) lineBottom.style.top = `${bottomPct}%`
-    if (readout) {
-      readout.textContent = `${Math.round(topPct)}% ~ ${Math.round(bottomPct)}%`
-    }
-  }
-
-  private renderFramesList(): void {
-    if (!this.modalEl) return
-    const list = this.modalEl.querySelector<HTMLElement>('[data-role="frames-list"]')
-    if (!list) return
-    list.innerHTML = ""
+    const sheet = document.createElement("div")
+    sheet.className = "bs-wysiwyg-sheet"
+    sheet.style.gap = `${layout.gapPx}px`
+    sheet.style.background = this.config.gapStyle === "card" ? "#0d0f14" : "#16181f"
 
     this.frames.forEach((frame, index) => {
       const range = resolveFrameCropRange(frame, this.config)
-      const card = document.createElement("div")
-      card.className = `bs-frame-card${frame.hidden ? " is-hidden" : ""}${
-        frame.isMain ? " is-main" : ""
+      const sliceEl = document.createElement("div")
+      sliceEl.className = `bs-wysiwyg-slice${frame.isMain ? " is-main" : ""}${
+        frame.hidden ? " is-hidden" : ""
       }`
-      card.dataset.frameId = frame.id
-      card.draggable = true
 
-      card.innerHTML = `
-        <div class="bs-frame-top">
-          <span class="bs-frame-idx" title="拖拽排序">⋮⋮ #${index + 1} · ${formatDisplayTime(
-        frame.timestampSec
-      )}</span>
-          <div class="bs-frame-actions">
-            <button type="button" class="bs-mini-btn${
-              frame.isMain ? " active" : ""
-            }" data-f-action="main" title="设为完整主图">${
-        frame.isMain ? "★ 主图" : "设为主图"
-      }</button>
-            <button type="button" class="bs-mini-btn" data-f-action="recapture" title="回跳至 ${formatDisplayTime(
-              frame.timestampSec
-            )} 重新抓取替换">↻ 重抓</button>
-            <button type="button" class="bs-mini-btn" data-f-action="toggle-hide" title="隐藏或显示该帧">${
-              frame.hidden ? "显示" : "隐藏"
-            }</button>
-            <button type="button" class="bs-mini-btn danger" data-f-action="delete" title="删除此帧">✕</button>
-          </div>
-        </div>
-        <div class="bs-thumb-wrap" data-role="thumb-wrap">
-          <img src="${frame.objectUrl}" alt="Frame ${index + 1}" draggable="false" />
-          ${
-            frame.isMain
-              ? `<div class="bs-main-pill">主图（100% 完整保留）</div>`
-              : `
-                <div class="bs-crop-shade top" data-crop="shade-top" style="height:${range.topPct}%"></div>
-                <div class="bs-crop-shade bottom" data-crop="shade-bottom" style="height:${100 - range.bottomPct}%"></div>
-                <div class="bs-crop-line top" data-crop="line-top" style="top:${range.topPct}%" title="拖动上裁切红线">
-                  <span class="bs-crop-handle">▲ 上线</span>
-                </div>
-                <div class="bs-crop-line bottom" data-crop="line-bottom" style="top:${range.bottomPct}%" title="拖动下裁切红线">
-                  <span class="bs-crop-handle">▼ 下线</span>
-                </div>
-              `
-          }
-        </div>
-        ${
-          !frame.isMain
-            ? `<div class="bs-crop-meta">
-                <span>裁切区：<strong data-crop="readout">${Math.round(
-                  range.topPct
-                )}% ~ ${Math.round(range.bottomPct)}%</strong>${
-                frame.customCrop ? "（已单帧微调）" : "（跟随全局）"
-              }</span>
-                ${
-                  frame.customCrop
-                    ? `<button type="button" class="bs-link-btn" data-f-action="reset-crop">恢复全局</button>`
-                    : ""
+      // Viewport aspect ratio matches exact cropped slice (WYSIWYG!)
+      const visibleFrac = Math.max(0.04, (range.bottomPct - range.topPct) / 100)
+      const sliceAspect = frame.width / Math.max(1, frame.height * visibleFrac)
+
+      const viewport = document.createElement("div")
+      viewport.className = "bs-slice-viewport"
+      viewport.style.aspectRatio = String(sliceAspect)
+
+      const img = document.createElement("img")
+      img.src = frame.objectUrl
+      img.alt = `Frame ${index + 1}`
+      img.draggable = false
+      img.className = "bs-slice-img"
+      // Position full image inside cropped viewport so ONLY [topPct..bottomPct] is shown
+      img.style.height = `${100 / visibleFrac}%`
+      img.style.top = `${-(range.topPct / (range.bottomPct - range.topPct)) * 100}%`
+      viewport.appendChild(img)
+
+      // Live CC/AI subtitle preview overlay (double-click to edit typos inline!)
+      if (this.config.burnExternalSubtitles && frame.subtitleEnabled && frame.subtitleText.trim()) {
+        const subOverlay = document.createElement("div")
+        subOverlay.className = `bs-slice-sub-preview ${this.config.subtitleStyle}`
+        subOverlay.textContent = frame.subtitleText
+        subOverlay.title = "双击直接修正 CC/AI 字幕错别字"
+        subOverlay.addEventListener("dblclick", (e) => {
+          e.stopPropagation()
+          this.openInlineSubtitleEditor(sliceEl, frame)
+        })
+        viewport.appendChild(subOverlay)
+      }
+
+      // Hover contextual action pill
+      const hoverBar = document.createElement("div")
+      hoverBar.className = "bs-slice-hover-bar"
+
+      const tag = document.createElement("span")
+      tag.className = "bs-slice-tag"
+      tag.textContent = frame.isMain
+        ? `★ 主图 · ${formatDisplayTime(frame.timestampSec)}`
+        : `#${index + 1} · ${formatDisplayTime(frame.timestampSec)} (${Math.round(
+            range.topPct
+          )}%-${Math.round(range.bottomPct)}%)`
+
+      const btnGroup = document.createElement("div")
+      btnGroup.className = "bs-slice-btns"
+
+      const makeBtn = (
+        label: string,
+        title: string,
+        onClick: () => void,
+        extraClass = "",
+        disabled = false
+      ) => {
+        const b = document.createElement("button")
+        b.type = "button"
+        b.className = `bs-mini-btn${extraClass ? ` ${extraClass}` : ""}`
+        b.textContent = label
+        b.title = title
+        b.disabled = disabled
+        b.addEventListener("click", (e) => {
+          e.stopPropagation()
+          onClick()
+        })
+        return b
+      }
+
+      if (!frame.isMain) {
+        btnGroup.appendChild(
+          makeBtn("★ 设为主图", "将该帧设为 100% 完整主图", () => {
+            for (const f of this.frames) f.isMain = f.id === frame.id
+            this.renderWysiwygCanvas()
+          })
+        )
+      }
+      if (index > 0) {
+        btnGroup.appendChild(
+          makeBtn("↑", "上移一格", () => this.moveFrame(index, index - 1))
+        )
+      }
+      if (index < this.frames.length - 1) {
+        btnGroup.appendChild(
+          makeBtn("↓", "下移一格", () => this.moveFrame(index, index + 1))
+        )
+      }
+      btnGroup.appendChild(
+        makeBtn(
+          "✎ 字幕",
+          "编辑/修正外挂 CC/AI 字幕文本",
+          () => this.openInlineSubtitleEditor(sliceEl, frame)
+        )
+      )
+      btnGroup.appendChild(
+        makeBtn(
+          "↻",
+          this.videoChangedNotice
+            ? "队列来自上一个视频，已禁用跨源重抓"
+            : `回跳至 ${formatDisplayTime(frame.timestampSec)} 重新抓取`,
+          () => void this.recaptureFrame(frame.id),
+          "",
+          this.videoChangedNotice
+        )
+      )
+      if (!frame.isMain && frame.customCrop) {
+        btnGroup.appendChild(
+          makeBtn("重置裁切", "恢复跟随全局高度与偏移", () => {
+            frame.customCrop = null
+            this.renderWysiwygCanvas()
+          })
+        )
+      }
+      btnGroup.appendChild(
+        makeBtn(frame.hidden ? "显示" : "隐藏", "切换该帧显示状态", () => {
+          frame.hidden = !frame.hidden
+          this.renderWysiwygCanvas()
+        })
+      )
+      btnGroup.appendChild(
+        makeBtn("✕", "删除此帧并释放内存", () => this.deleteFrame(frame.id), "danger")
+      )
+
+      hoverBar.append(tag, btnGroup)
+      viewport.appendChild(hoverBar)
+
+      // Draggable top & bottom red seam handles on non-main strips (with pointer capture & pointercancel!)
+      if (!frame.isMain && !frame.hidden) {
+        const topSeam = document.createElement("div")
+        topSeam.className = "bs-seam-handle top"
+        topSeam.title = "上下拖拽调整该条上裁切红线"
+        const topGrip = document.createElement("span")
+        topGrip.textContent = "▲ 拖调上边界"
+        topSeam.appendChild(topGrip)
+
+        const bottomSeam = document.createElement("div")
+        bottomSeam.className = "bs-seam-handle bottom"
+        bottomSeam.title = "上下拖拽调整该条下裁切红线"
+        const bottomGrip = document.createElement("span")
+        bottomGrip.textContent = "▼ 拖调下边界"
+        bottomSeam.appendChild(bottomGrip)
+
+        const bindSeamDrag = (handle: HTMLElement, edge: "top" | "bottom") => {
+          handle.addEventListener("pointerdown", (startEvent: PointerEvent) => {
+            startEvent.preventDefault()
+            startEvent.stopPropagation()
+            this.cleanupActivePointer()
+
+            const startY = startEvent.clientY
+            const imgRect = img.getBoundingClientRect()
+            const fullImageHeightPx = Math.max(20, imgRect.height)
+            const initialRange = resolveFrameCropRange(frame, this.config)
+
+            try {
+              handle.setPointerCapture(startEvent.pointerId)
+            } catch {
+              // ignore
+            }
+
+            const onMove = (moveEvent: PointerEvent) => {
+              const deltaPct = ((moveEvent.clientY - startY) / fullImageHeightPx) * 100
+              let nextTop = initialRange.topPct
+              let nextBottom = initialRange.bottomPct
+              if (edge === "top") {
+                // Dragging seam upward (negative deltaY) expands crop upward (smaller topPct)
+                nextTop = clampNumber(
+                  initialRange.topPct + deltaPct,
+                  0,
+                  nextBottom - MIN_SUBTITLE_SLICE_PCT
+                )
+              } else {
+                nextBottom = clampNumber(
+                  initialRange.bottomPct + deltaPct,
+                  nextTop + MIN_SUBTITLE_SLICE_PCT,
+                  100
+                )
+              }
+              frame.customCrop = {
+                topPct: Math.round(nextTop * 10) / 10,
+                bottomPct: Math.round(nextBottom * 10) / 10
+              }
+
+              const newFrac = Math.max(
+                0.04,
+                (frame.customCrop.bottomPct - frame.customCrop.topPct) / 100
+              )
+              viewport.style.aspectRatio = String(frame.width / Math.max(1, frame.height * newFrac))
+              img.style.height = `${100 / newFrac}%`
+              img.style.top = `${-(frame.customCrop.topPct / (frame.customCrop.bottomPct - frame.customCrop.topPct)) * 100}%`
+              tag.textContent = `#${index + 1} · ${formatDisplayTime(
+                frame.timestampSec
+              )} (${Math.round(frame.customCrop.topPct)}%-${Math.round(
+                frame.customCrop.bottomPct
+              )}%)`
+            }
+
+            const finishDrag = (endEvent: PointerEvent) => {
+              try {
+                if (handle.hasPointerCapture(endEvent.pointerId)) {
+                  handle.releasePointerCapture(endEvent.pointerId)
                 }
-              </div>`
-            : ""
-        }
-        <div class="bs-sub-editor">
-          <input
-            type="text"
-            class="bs-sub-input"
-            data-f-input="subtitle"
-            value="${escapeHtml(frame.subtitleText)}"
-            placeholder="外挂 CC/AI 字幕（可留空或直接点击修正错别字）"
-          />
-        </div>
-      `
+              } catch {
+                // ignore
+              }
+              this.cleanupActivePointer()
+              this.renderWysiwygCanvas()
+            }
 
-      this.bindCardEvents(card, frame)
-      list.appendChild(card)
+            handle.addEventListener("pointermove", onMove)
+            handle.addEventListener("pointerup", finishDrag)
+            handle.addEventListener("pointercancel", finishDrag)
+
+            this.activePointerCleanup = () => {
+              handle.removeEventListener("pointermove", onMove)
+              handle.removeEventListener("pointerup", finishDrag)
+              handle.removeEventListener("pointercancel", finishDrag)
+            }
+          })
+        }
+
+        bindSeamDrag(topSeam, "top")
+        bindSeamDrag(bottomSeam, "bottom")
+        viewport.append(topSeam, bottomSeam)
+      }
+
+      // Double-clicking anywhere on a slice also allows adding/editing subtitle text
+      viewport.addEventListener("dblclick", (e) => {
+        e.stopPropagation()
+        this.openInlineSubtitleEditor(sliceEl, frame)
+      })
+
+      sliceEl.appendChild(viewport)
+      sheet.appendChild(sliceEl)
     })
+
+    if (this.config.showAttributionFooter && this.config.attributionText.trim()) {
+      const footerEl = document.createElement("div")
+      footerEl.className = "bs-wysiwyg-footer"
+      footerEl.dataset.role = "wysiwyg-footer-text"
+      footerEl.textContent = this.config.attributionText.trim()
+      sheet.appendChild(footerEl)
+    }
+
+    stage.appendChild(sheet)
   }
 
-  private bindCardEvents(card: HTMLElement, frame: StitchFrame): void {
-    // Drag-and-drop sorting
-    card.addEventListener("dragstart", (e) => {
-      if ((e.target as HTMLElement).closest(".bs-crop-line, input")) {
-        e.preventDefault()
-        return
-      }
-      this.dragFrameId = frame.id
-      card.classList.add("is-dragging")
-      e.dataTransfer?.setData("text/plain", frame.id)
-    })
-    card.addEventListener("dragend", () => {
-      this.dragFrameId = null
-      card.classList.remove("is-dragging")
-    })
-    card.addEventListener("dragover", (e) => {
-      if (!this.dragFrameId || this.dragFrameId === frame.id) return
-      e.preventDefault()
-      card.classList.add("is-drag-over")
-    })
-    card.addEventListener("dragleave", () => {
-      card.classList.remove("is-drag-over")
-    })
-    card.addEventListener("drop", (e) => {
-      e.preventDefault()
-      card.classList.remove("is-drag-over")
-      if (!this.dragFrameId || this.dragFrameId === frame.id) return
-      const fromIdx = this.frames.findIndex((f) => f.id === this.dragFrameId)
-      const toIdx = this.frames.findIndex((f) => f.id === frame.id)
-      if (fromIdx < 0 || toIdx < 0) return
-      const [moved] = this.frames.splice(fromIdx, 1)
-      this.frames.splice(toIdx, 0, moved)
-      this.renderFramesList()
-      this.schedulePreviewRender()
-    })
+  private openInlineSubtitleEditor(sliceEl: HTMLElement, frame: StitchFrame): void {
+    const existing = sliceEl.querySelector<HTMLInputElement>(".bs-inline-sub-edit")
+    if (existing) {
+      existing.focus()
+      return
+    }
 
-    // Frame actions
-    card.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-f-action]")
-      if (!btn) return
+    const editorBar = document.createElement("div")
+    editorBar.className = "bs-inline-sub-bar"
+
+    const input = document.createElement("input")
+    input.type = "text"
+    input.className = "bs-inline-sub-edit"
+    input.value = frame.subtitleText
+    input.placeholder = "输入或修正外挂 CC/AI 字幕（回车确认，留空清除）"
+
+    const commit = () => {
+      frame.subtitleText = input.value.trim()
+      frame.subtitleEnabled = frame.subtitleText.length > 0
+      editorBar.remove()
+      this.renderWysiwygCanvas()
+    }
+
+    input.addEventListener("keydown", (e) => {
       e.stopPropagation()
-      const action = btn.dataset.fAction
-      if (action === "main") {
-        for (const item of this.frames) {
-          item.isMain = item.id === frame.id
-        }
-        this.renderFramesList()
-        this.schedulePreviewRender()
-      } else if (action === "toggle-hide") {
-        frame.hidden = !frame.hidden
-        this.renderFramesList()
-        this.schedulePreviewRender()
-      } else if (action === "delete") {
-        this.deleteFrame(frame.id)
-      } else if (action === "reset-crop") {
-        frame.customCrop = null
-        this.renderFramesList()
-        this.schedulePreviewRender()
-      } else if (action === "recapture") {
-        void this.recaptureFrame(frame.id)
+      if (e.key === "Enter") {
+        commit()
+      } else if (e.key === "Escape") {
+        editorBar.remove()
       }
     })
+    input.addEventListener("blur", commit)
 
-    // Inline subtitle typo editing
-    const subInput = card.querySelector<HTMLInputElement>('input[data-f-input="subtitle"]')
-    if (subInput) {
-      subInput.addEventListener("input", () => {
-        frame.subtitleText = subInput.value
-        frame.subtitleEnabled = subInput.value.trim().length > 0
-        this.schedulePreviewRender()
-      })
+    editorBar.appendChild(input)
+    sliceEl.appendChild(editorBar)
+    input.focus()
+    input.select()
+  }
+
+  private moveFrame(fromIdx: number, toIdx: number): void {
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= this.frames.length || toIdx >= this.frames.length) {
+      return
     }
-
-    // Per-frame draggable top & bottom horizontal red crop lines
-    if (!frame.isMain) {
-      const thumbWrap = card.querySelector<HTMLElement>('[data-role="thumb-wrap"]')
-      const lineTop = card.querySelector<HTMLElement>('[data-crop="line-top"]')
-      const lineBottom = card.querySelector<HTMLElement>('[data-crop="line-bottom"]')
-
-      const startCropDrag = (edge: "top" | "bottom", startEvent: PointerEvent) => {
-        if (!thumbWrap) return
-        startEvent.preventDefault()
-        startEvent.stopPropagation()
-        card.draggable = false
-
-        const rect = thumbWrap.getBoundingClientRect()
-        const initial = resolveFrameCropRange(frame, this.config)
-        let topPct = initial.topPct
-        let bottomPct = initial.bottomPct
-
-        const onMove = (moveEvent: PointerEvent) => {
-          const pct = clampNumber(
-            ((moveEvent.clientY - rect.top) / Math.max(1, rect.height)) * 100,
-            0,
-            100
-          )
-          if (edge === "top") {
-            topPct = clampNumber(pct, 0, bottomPct - MIN_SUBTITLE_SLICE_PCT)
-          } else {
-            bottomPct = clampNumber(pct, topPct + MIN_SUBTITLE_SLICE_PCT, 100)
-          }
-          frame.customCrop = {
-            topPct: Math.round(topPct * 10) / 10,
-            bottomPct: Math.round(bottomPct * 10) / 10
-          }
-          this.applyCropOverlayStyles(card, frame.customCrop.topPct, frame.customCrop.bottomPct)
-          this.schedulePreviewRender()
-        }
-
-        const onUp = () => {
-          window.removeEventListener("pointermove", onMove)
-          window.removeEventListener("pointerup", onUp)
-          card.draggable = true
-          this.renderFramesList()
-          this.schedulePreviewRender()
-        }
-
-        window.addEventListener("pointermove", onMove)
-        window.addEventListener("pointerup", onUp)
-      }
-
-      lineTop?.addEventListener("pointerdown", (e) => startCropDrag("top", e))
-      lineBottom?.addEventListener("pointerdown", (e) => startCropDrag("bottom", e))
-    }
+    const [moved] = this.frames.splice(fromIdx, 1)
+    this.frames.splice(toIdx, 0, moved)
+    this.renderWysiwygCanvas()
   }
 
   private deleteFrame(frameId: string): void {
@@ -711,31 +1334,53 @@ export class StitchWorkbenchController {
 
     if (this.frames.length === 0) {
       this.clearQueue()
-      this.deps.showToast("队列已空", "info")
+      this.deps.showToast("队列已空并已释放内存", "info")
       return
     }
     if (removed.isMain && !this.frames.some((f) => f.isMain)) {
       this.frames[0].isMain = true
     }
     this.renderCapsule()
-    this.renderModalContent()
-    this.schedulePreviewRender()
+    if (this.modalOpen) {
+      this.renderWysiwygCanvas()
+    }
   }
 
   private async recaptureFrame(frameId: string): Promise<void> {
+    if (this.videoChangedNotice) {
+      this.deps.showToast("队列来自上一个视频，无法使用当前视频回跳重抓", "info")
+      return
+    }
     const frame = this.frames.find((f) => f.id === frameId)
     const video = this.deps.getVideo()
     if (!frame || !video) return
 
+    const gen = this.queueGeneration
+    const expectedVideoKey = this.sourceVideoKey
+    let newUrl: string | null = null
+
     try {
       await seekVideoAndWait(video, frame.timestampSec)
+      if (gen !== this.queueGeneration || getVideoMetadata().videoKey !== expectedVideoKey) {
+        return
+      }
       const captured = captureVideoFrame(video, { overlaySubtitle: false })
       const blob = await canvasToBlob(captured.canvas, "png")
-      const newUrl = URL.createObjectURL(blob)
 
+      // Re-verify ownership & that frame still exists in queue after async await
+      if (
+        gen !== this.queueGeneration ||
+        getVideoMetadata().videoKey !== expectedVideoKey ||
+        !this.frames.includes(frame)
+      ) {
+        return
+      }
+
+      newUrl = URL.createObjectURL(blob)
       URL.revokeObjectURL(frame.objectUrl)
       frame.blob = blob
       frame.objectUrl = newUrl
+      newUrl = null
       frame.width = captured.width
       frame.height = captured.height
       frame.timestampSec = captured.currentTimeSec
@@ -744,100 +1389,14 @@ export class StitchWorkbenchController {
         frame.subtitleEnabled = true
       }
 
-      this.renderFramesList()
-      this.schedulePreviewRender(true)
+      if (this.modalOpen) {
+        this.renderWysiwygCanvas()
+      }
+      this.scheduleCapsulePreview(true)
       this.deps.showToast(`已回跳至 ${formatDisplayTime(frame.timestampSec)} 并重抓替换`, "success")
     } catch (err) {
+      if (newUrl) URL.revokeObjectURL(newUrl)
       this.deps.showToast(err instanceof Error ? err.message : "回跳重抓失败", "error")
-    }
-  }
-
-  private schedulePreviewRender(immediate = false): void {
-    if (this.previewTimer !== null) {
-      window.clearTimeout(this.previewTimer)
-      this.previewTimer = null
-    }
-    if (immediate) {
-      void this.renderPreviewNow()
-      return
-    }
-    this.previewTimer = window.setTimeout(() => {
-      this.previewTimer = null
-      void this.renderPreviewNow()
-    }, 80)
-  }
-
-  private async renderPreviewNow(): Promise<void> {
-    if (!this.modalEl || !this.modalOpen) return
-    const token = ++this.previewRenderToken
-
-    const metaEl = this.modalEl.querySelector<HTMLElement>('[data-role="preview-meta"]')
-    const warnEl = this.modalEl.querySelector<HTMLElement>('[data-role="preview-warn"]')
-    const previewCanvas =
-      this.modalEl.querySelector<HTMLCanvasElement>('[data-role="preview-canvas"]')
-    if (!previewCanvas) return
-
-    try {
-      const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config)
-      if (token !== this.previewRenderToken || !this.modalEl) return
-
-      previewCanvas.width = canvas.width
-      previewCanvas.height = canvas.height
-      const ctx = previewCanvas.getContext("2d")
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height)
-        ctx.drawImage(canvas, 0, 0)
-      }
-
-      if (metaEl) {
-        metaEl.textContent =
-          layout.slices.length > 0
-            ? `预览尺寸：${layout.outputWidth} × ${layout.outputHeight} px · ${layout.slices.length} 帧`
-            : "当前没有可显示的帧"
-      }
-
-      if (warnEl) {
-        if (layout.wasScaledForLimit) {
-          warnEl.hidden = false
-          warnEl.textContent = `长图已超过浏览器画布安全高度，已自动等比限宽至 ${layout.outputWidth}px 以防空白导出`
-        } else {
-          warnEl.hidden = true
-          warnEl.textContent = ""
-        }
-      }
-    } catch (err) {
-      if (metaEl) {
-        metaEl.textContent = err instanceof Error ? err.message : "渲染预览失败"
-      }
-    }
-  }
-
-  private async exportStitched(mode: "copy" | "png" | "jpeg"): Promise<void> {
-    try {
-      const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config)
-      if (layout.slices.length === 0) {
-        this.deps.showToast("至少需要 1 张可见帧才能导出", "error")
-        return
-      }
-
-      if (mode === "copy") {
-        await copyCanvasToClipboard(canvas)
-        this.deps.showToast(
-          `✓ 已复制台词长图到剪贴板 (${layout.outputWidth}×${layout.outputHeight})`,
-          "success"
-        )
-        return
-      }
-
-      const blob = await canvasToBlob(canvas, mode, 92)
-      const filename = buildStitchFilename(this.sourceTitle || getVideoMetadata().title, mode)
-      downloadBlob(blob, filename)
-      this.deps.showToast(
-        `✓ 已保存台词长图 ${mode === "jpeg" ? "JPG" : "PNG"} (${layout.outputWidth}×${layout.outputHeight})`,
-        "success"
-      )
-    } catch (err) {
-      this.deps.showToast(err instanceof Error ? err.message : "导出失败", "error")
     }
   }
 }

@@ -1,5 +1,7 @@
 import type { CapturedPlayInfo, DashStreamInfo } from "./types"
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER)
+
 export interface Mp4BoxHeader {
   type: string
   offset: number
@@ -27,6 +29,7 @@ export interface SidxSegment {
   startsWithSap: boolean
   sapType: number
   sapDeltaTime: number
+  sapDeltaSec: number
 }
 
 export interface ParsedSidx {
@@ -60,10 +63,27 @@ export function readUint32BE(buf: Uint8Array, offset: number): number {
   )
 }
 
+export function readInt32BE(buf: Uint8Array, offset: number): number {
+  return (
+    (buf[offset] << 24) |
+    (buf[offset + 1] << 16) |
+    (buf[offset + 2] << 8) |
+    buf[offset + 3]
+  )
+}
+
+export function readUint64BigIntBE(buf: Uint8Array, offset: number): bigint {
+  const high = BigInt(readUint32BE(buf, offset))
+  const low = BigInt(readUint32BE(buf, offset + 4))
+  return (high << 32n) | low
+}
+
 export function readUint64BE(buf: Uint8Array, offset: number): number {
-  const high = readUint32BE(buf, offset)
-  const low = readUint32BE(buf, offset + 4)
-  return high * 4294967296 + low
+  const v = readUint64BigIntBE(buf, offset)
+  if (v > MAX_SAFE_BIGINT) {
+    throw new Error("64 位媒体偏移超出安全整数范围")
+  }
+  return Number(v)
 }
 
 export function readFourCC(buf: Uint8Array, offset: number): string {
@@ -73,6 +93,13 @@ export function readFourCC(buf: Uint8Array, offset: number): string {
     buf[offset + 2],
     buf[offset + 3]
   )
+}
+
+function toSafeNumber(value: bigint, label: string): number {
+  if (value < 0n || value > MAX_SAFE_BIGINT) {
+    throw new Error(`${label} 超出安全整数范围`)
+  }
+  return Number(value)
 }
 
 export function parseBoxes(
@@ -89,7 +116,9 @@ export function parseBoxes(
 
     if (size === 1) {
       if (pos + 16 > endOffset) break
-      size = readUint64BE(buf, pos + 8)
+      const bigSize = readUint64BigIntBE(buf, pos + 8)
+      if (bigSize > MAX_SAFE_BIGINT) break
+      size = Number(bigSize)
       headerSize = 16
     } else if (size === 0) {
       size = endOffset - pos
@@ -117,29 +146,48 @@ export function parseByteRangeString(rangeStr?: string): ByteRange | null {
   if (!match) return null
   const start = Number(match[1])
   const end = Number(match[2])
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end < start
+  ) {
     return null
   }
   return { start, end }
 }
 
 /**
- * Parses an ISO-BMFF `sidx` (Segment Index) box.
- * `bufferFileOffset` is the absolute byte offset in the media resource where `buf[0]` starts.
+ * Strictly parses an ISO-BMFF `sidx` (Segment Index) box:
+ * - Only accepts version 0 and version 1
+ * - Uses BigInt for all 64-bit offsets and cumulative byte/time arithmetic
+ * - Rejects truncated entries, zero-sized/zero-duration references, multi-level (referenceType=1)
+ *   or multiple top-level `sidx` boxes so callers fall back cleanly rather than emitting partial clips.
  */
 export function parseSidxBox(buf: Uint8Array, bufferFileOffset = 0): ParsedSidx {
-  const boxes = parseBoxes(buf, 0, buf.length)
-  const sidx = boxes.find((b) => b.type === "sidx")
-  if (!sidx) {
-    throw new Error("未在视频流中找到有效的 sidx 索引头")
+  if (!Number.isSafeInteger(bufferFileOffset) || bufferFileOffset < 0) {
+    throw new Error("sidx 文件偏移无效")
   }
 
+  const boxes = parseBoxes(buf, 0, buf.length)
+  const sidxBoxes = boxes.filter((b) => b.type === "sidx")
+  if (sidxBoxes.length === 0) {
+    throw new Error("未在视频流中找到有效的 sidx 索引头")
+  }
+  if (sidxBoxes.length > 1) {
+    throw new Error("当前流为多段分散 sidx 结构，建议使用本地录制模式")
+  }
+
+  const sidx = sidxBoxes[0]
   let pos = sidx.offset + sidx.headerSize
   if (pos + 12 > sidx.end) {
     throw new Error("sidx 索引头长度异常")
   }
 
   const version = buf[pos]
+  if (version !== 0 && version !== 1) {
+    throw new Error(`不支持的 sidx 版本 (${version})`)
+  }
   pos += 4 // version (1) + flags (3)
 
   const referenceId = readUint32BE(buf, pos)
@@ -151,20 +199,20 @@ export function parseSidxBox(buf: Uint8Array, bufferFileOffset = 0): ParsedSidx 
     throw new Error("sidx timescale 无效")
   }
 
-  let earliestPresentationTime: number
-  let firstOffset: number
+  let earliestPresentationTimeBig: bigint
+  let firstOffsetBig: bigint
 
   if (version === 0) {
     if (pos + 12 > sidx.end) throw new Error("sidx v0 数据截断")
-    earliestPresentationTime = readUint32BE(buf, pos)
+    earliestPresentationTimeBig = BigInt(readUint32BE(buf, pos))
     pos += 4
-    firstOffset = readUint32BE(buf, pos)
+    firstOffsetBig = BigInt(readUint32BE(buf, pos))
     pos += 4
   } else {
     if (pos + 20 > sidx.end) throw new Error("sidx v1 数据截断")
-    earliestPresentationTime = readUint64BE(buf, pos)
+    earliestPresentationTimeBig = readUint64BigIntBE(buf, pos)
     pos += 8
-    firstOffset = readUint64BE(buf, pos)
+    firstOffsetBig = readUint64BigIntBE(buf, pos)
     pos += 8
   }
 
@@ -172,30 +220,49 @@ export function parseSidxBox(buf: Uint8Array, bufferFileOffset = 0): ParsedSidx 
   const referenceCount = (buf[pos] << 8) | buf[pos + 1]
   pos += 2
 
-  const sidxBoxStart = bufferFileOffset + sidx.offset
-  const sidxBoxEnd = bufferFileOffset + sidx.end
+  if (referenceCount === 0) {
+    throw new Error("sidx 不包含任何媒体分片条目")
+  }
+  if (pos + referenceCount * 12 > sidx.end) {
+    throw new Error("sidx 分片引用表截断不完整")
+  }
+
+  const sidxBoxStartBig = BigInt(bufferFileOffset) + BigInt(sidx.offset)
+  const sidxBoxEndBig = BigInt(bufferFileOffset) + BigInt(sidx.end)
 
   const segments: SidxSegment[] = []
-  let byteCursor = sidxBoxEnd + firstOffset
-  let timeCursor = earliestPresentationTime
+  let byteCursor = sidxBoxEndBig + firstOffsetBig
+  let timeCursor = earliestPresentationTimeBig
 
   for (let i = 0; i < referenceCount; i++) {
-    if (pos + 12 > sidx.end) break
     const word0 = readUint32BE(buf, pos)
     const subsegmentDuration = readUint32BE(buf, pos + 4)
     const word2 = readUint32BE(buf, pos + 8)
     pos += 12
 
     const referenceType = (word0 >>> 31) & 1
+    if (referenceType !== 0) {
+      throw new Error("不支持多级嵌套 sidx 索引，请切换至本地录制模式")
+    }
+
     const referencedSize = word0 & 0x7fffffff
+    if (referencedSize === 0 || subsegmentDuration === 0) {
+      throw new Error("sidx 包含零长度或零时长的无效分片条目")
+    }
+
     const startsWithSap = ((word2 >>> 31) & 1) === 1
     const sapType = (word2 >>> 28) & 0x7
     const sapDeltaTime = word2 & 0x0fffffff
 
-    const byteStart = byteCursor
-    const byteEnd = byteCursor + referencedSize - 1
-    const startTimeTicks = timeCursor
-    const endTimeTicks = timeCursor + subsegmentDuration
+    const segByteStartBig = byteCursor
+    const segByteEndBig = byteCursor + BigInt(referencedSize) - 1n
+    const startTicksBig = timeCursor
+    const endTicksBig = timeCursor + BigInt(subsegmentDuration)
+
+    const byteStart = toSafeNumber(segByteStartBig, "分片起始字节")
+    const byteEnd = toSafeNumber(segByteEndBig, "分片结束字节")
+    const startTimeTicks = toSafeNumber(startTicksBig, "分片起始时间戳")
+    const endTimeTicks = toSafeNumber(endTicksBig, "分片结束时间戳")
 
     segments.push({
       index: i,
@@ -210,39 +277,45 @@ export function parseSidxBox(buf: Uint8Array, bufferFileOffset = 0): ParsedSidx 
       endTimeSec: endTimeTicks / timescale,
       startsWithSap,
       sapType,
-      sapDeltaTime
+      sapDeltaTime,
+      sapDeltaSec: sapDeltaTime / timescale
     })
 
-    byteCursor += referencedSize
-    timeCursor = endTimeTicks
-  }
-
-  if (segments.length === 0) {
-    throw new Error("sidx 不包含任何媒体分片条目")
+    byteCursor = segByteEndBig + 1n
+    timeCursor = endTicksBig
   }
 
   return {
     version,
     referenceId,
     timescale,
-    earliestPresentationTime,
-    firstOffset,
-    sidxBoxStart,
-    sidxBoxEnd,
+    earliestPresentationTime: toSafeNumber(
+      earliestPresentationTimeBig,
+      "earliest_presentation_time"
+    ),
+    firstOffset: toSafeNumber(firstOffsetBig, "first_offset"),
+    sidxBoxStart: toSafeNumber(sidxBoxStartBig, "sidxBoxStart"),
+    sidxBoxEnd: toSafeNumber(sidxBoxEndBig, "sidxBoxEnd"),
     segments
   }
 }
 
+function isUsableRandomAccessSegment(seg: SidxSegment): boolean {
+  // ISO/IEC 14496-12: starts_with_SAP === 1 with SAP_type 0 (unspecified/FFmpeg default) or 1..3
+  // denotes a valid random-access start; reject starts_with_SAP === 0 or open/non-RAP types (> 3).
+  return seg.startsWithSap && seg.sapType <= 3
+}
+
 /**
  * Selects the contiguous slice of `sidx` subsegments covering `[startSec, endSec]`,
- * snapping the start boundary backward to the nearest RAP/I-Frame (`startsWithSap === true`)
- * so the exported clip never opens on a black/corrupted P-frame.
+ * snapping the start boundary backward to the nearest usable RAP/I-Frame (`startsWithSap` + valid `sapType`).
+ * Rejects explicitly if no usable RAP exists at or before `startSec`.
  */
 export function selectSegmentsForRange(
   segments: readonly SidxSegment[],
   startSec: number,
   endSec: number,
-  options: { snapToleranceSec?: number } = {}
+  options: { snapToleranceSec?: number; requireSap?: boolean } = {}
 ): SelectedSegmentRange {
   if (segments.length === 0) {
     throw new Error("分段列表为空")
@@ -252,8 +325,9 @@ export function selectSegmentsForRange(
   }
 
   const tolerance = options.snapToleranceSec ?? 0
+  const requireSap = options.requireSap ?? true
 
-  // Locate the segment covering `startSec` (with optional forward tolerance for audio/video boundary jitter)
+  // Locate the segment covering `startSec`
   let candidateStart = 0
   for (let i = 0; i < segments.length; i++) {
     if (segments[i].startTimeSec <= startSec + tolerance + 1e-6) {
@@ -263,12 +337,15 @@ export function selectSegmentsForRange(
     }
   }
 
-  // Snap backward to the nearest keyframe / SAP boundary
   let startIdx = candidateStart
-  while (startIdx > 0 && !segments[startIdx].startsWithSap) {
-    startIdx--
+  if (requireSap) {
+    while (startIdx >= 0 && !isUsableRandomAccessSegment(segments[startIdx])) {
+      startIdx--
+    }
+    if (startIdx < 0) {
+      throw new Error("所选起点之前未找到可用关键帧 (SAP/RAP)，请切换本地录制模式")
+    }
   }
-  const snappedToKeyframe = segments[startIdx].startsWithSap
 
   // Locate the first segment whose end covers `endSec`
   let endIdx = segments.length - 1
@@ -291,13 +368,13 @@ export function selectSegmentsForRange(
     byteEnd: selected[selected.length - 1].byteEnd,
     actualStartSec: selected[0].startTimeSec,
     actualEndSec: selected[selected.length - 1].endTimeSec,
-    snappedToKeyframe
+    snappedToKeyframe: isUsableRandomAccessSegment(selected[0])
   }
 }
 
 function getCodecPriority(codecs: string): number {
   const c = codecs.toLowerCase()
-  if (c.startsWith("avc1")) return 3 // Highest universal compatibility across players
+  if (c.startsWith("avc1")) return 3
   if (c.startsWith("hev1") || c.startsWith("hvc1")) return 2
   if (c.startsWith("av01")) return 1
   return 0
@@ -307,7 +384,7 @@ export function selectBestDashStreams(
   playInfo: CapturedPlayInfo,
   currentVideoWidth: number,
   currentVideoHeight: number
-): { video: DashStreamInfo; audio: DashStreamInfo | null } | null {
+): { video: DashStreamInfo; audio: DashStreamInfo | null; hasDeclaredAudio: boolean } | null {
   const dash = playInfo.dash
   if (!dash || dash.video.length === 0) return null
 
@@ -348,6 +425,7 @@ export function selectBestDashStreams(
     return (b.bandwidth ?? 0) - (a.bandwidth ?? 0)
   })
 
+  const hasDeclaredAudio = dash.audio.length > 0
   const validAudios = dash.audio.filter((a) => Boolean(a.baseUrl))
   const sortedAudios = [...validAudios].sort((a, b) => {
     const aAac = a.codecs.toLowerCase().startsWith("mp4a") ? 1 : 0
@@ -358,6 +436,7 @@ export function selectBestDashStreams(
 
   return {
     video: sortedVideos[0],
-    audio: sortedAudios[0] ?? null
+    audio: sortedAudios[0] ?? null,
+    hasDeclaredAudio
   }
 }
