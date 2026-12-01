@@ -20,6 +20,8 @@ export interface CapturedPlayInfo {
   isDrm: boolean
   dash?: {
     durationSec: number
+    /** True if the raw Bilibili playurl payload declared any audio track BEFORE bridge filtering. */
+    rawHadAudio: boolean
     video: DashStreamInfo[]
     audio: DashStreamInfo[]
   }

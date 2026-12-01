@@ -315,7 +315,7 @@ export function selectSegmentsForRange(
   segments: readonly SidxSegment[],
   startSec: number,
   endSec: number,
-  options: { snapToleranceSec?: number; requireSap?: boolean } = {}
+  options: { snapToleranceSec?: number; requireSap?: boolean; endToleranceSec?: number } = {}
 ): SelectedSegmentRange {
   if (segments.length === 0) {
     throw new Error("分段列表为空")
@@ -325,7 +325,16 @@ export function selectSegmentsForRange(
   }
 
   const tolerance = options.snapToleranceSec ?? 0
+  const endTolerance = options.endToleranceSec ?? 0.5
   const requireSap = options.requireSap ?? true
+
+  // P1-5: Reject incomplete sidx coverage instead of silently jumping forward or truncating the end
+  if (segments[0].startTimeSec > startSec + tolerance + 1e-6) {
+    throw new Error("sidx 索引未覆盖所选起点区间，请切换本地录制模式")
+  }
+  if (segments[segments.length - 1].endTimeSec < endSec - endTolerance) {
+    throw new Error("sidx 索引未覆盖所选终点区间，请切换本地录制模式")
+  }
 
   // Locate the segment covering `startSec`
   let candidateStart = 0
@@ -425,7 +434,7 @@ export function selectBestDashStreams(
     return (b.bandwidth ?? 0) - (a.bandwidth ?? 0)
   })
 
-  const hasDeclaredAudio = dash.audio.length > 0
+  const hasDeclaredAudio = dash.rawHadAudio === true || dash.audio.length > 0
   const validAudios = dash.audio.filter((a) => Boolean(a.baseUrl))
   const sortedAudios = [...validAudios].sort((a, b) => {
     const aAac = a.codecs.toLowerCase().startsWith("mp4a") ? 1 : 0

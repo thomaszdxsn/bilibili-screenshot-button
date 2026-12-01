@@ -197,8 +197,66 @@ export class SubtitleChangeDetector {
 }
 
 /**
- * Samples the bottom ~20% subtitle region of a playing `<video>` into a 64x16 grayscale buffer.
+ * Reusable 64x16 offscreen canvas sampler (P1-7): allocates the canvas and 2D context ONCE
+ * instead of resetting width/height on every 250ms tick, and supports explicit `dispose()`.
  */
+export class VideoSubtitleSampler {
+  private canvas: HTMLCanvasElement | null = null
+  private ctx: CanvasRenderingContext2D | null = null
+
+  public sample(video: HTMLVideoElement): Uint8Array | null {
+    if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return null
+    }
+    if (!this.canvas || !this.ctx) {
+      const c = document.createElement("canvas")
+      c.width = SUBTITLE_SAMPLE_WIDTH
+      c.height = SUBTITLE_SAMPLE_HEIGHT
+      const ctx = c.getContext("2d", { willReadFrequently: true })
+      if (!ctx) return null
+      this.canvas = c
+      this.ctx = ctx
+    }
+
+    const sx = Math.round(video.videoWidth * 0.1)
+    const sw = Math.max(1, Math.round(video.videoWidth * 0.8))
+    const sy = Math.round(video.videoHeight * 0.78)
+    const sh = Math.max(1, Math.round(video.videoHeight * 0.2))
+
+    this.ctx.drawImage(
+      video,
+      sx,
+      sy,
+      sw,
+      sh,
+      0,
+      0,
+      SUBTITLE_SAMPLE_WIDTH,
+      SUBTITLE_SAMPLE_HEIGHT
+    )
+    const imgData = this.ctx.getImageData(
+      0,
+      0,
+      SUBTITLE_SAMPLE_WIDTH,
+      SUBTITLE_SAMPLE_HEIGHT
+    )
+    return rgbaToGrayscaleLuma(
+      imgData.data,
+      SUBTITLE_SAMPLE_WIDTH,
+      SUBTITLE_SAMPLE_HEIGHT
+    )
+  }
+
+  public dispose(): void {
+    if (this.canvas) {
+      this.canvas.width = 0
+      this.canvas.height = 0
+      this.canvas = null
+    }
+    this.ctx = null
+  }
+}
+
 export function sampleVideoSubtitleRegion(
   video: HTMLVideoElement,
   scratchCanvas: HTMLCanvasElement
@@ -206,8 +264,13 @@ export function sampleVideoSubtitleRegion(
   if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return null
   }
-  scratchCanvas.width = SUBTITLE_SAMPLE_WIDTH
-  scratchCanvas.height = SUBTITLE_SAMPLE_HEIGHT
+  if (
+    scratchCanvas.width !== SUBTITLE_SAMPLE_WIDTH ||
+    scratchCanvas.height !== SUBTITLE_SAMPLE_HEIGHT
+  ) {
+    scratchCanvas.width = SUBTITLE_SAMPLE_WIDTH
+    scratchCanvas.height = SUBTITLE_SAMPLE_HEIGHT
+  }
   const ctx = scratchCanvas.getContext("2d", { willReadFrequently: true })
   if (!ctx) return null
 

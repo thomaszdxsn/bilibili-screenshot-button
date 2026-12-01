@@ -6,6 +6,11 @@ import {
   readUint64BE
 } from "./sidx-parser"
 
+// P0-4: Strict pre-allocation sample ceilings (generously covers 300s @ 60fps + 48kHz AAC
+// while preventing tiny malformed trun boxes from exhausting CPU/RAM).
+export const MAX_SAMPLES_PER_TRUN = 200_000
+export const MAX_TOTAL_SAMPLES_PER_TRACK = 500_000
+
 const BENIGN_INTER_FRAGMENT_BOXES = new Set([
   "free",
   "skip",
@@ -94,23 +99,17 @@ function buildFtypBox(): Uint8Array {
 
 function buildMehdBox(fragmentDurationTicks: number): Uint8Array {
   const body = new Uint8Array(12)
-  body[0] = 1 // version 1 (64-bit fragment_duration)
+  body[0] = 1
   writeUint64BE(body, 4, Math.max(0, Math.round(fragmentDurationTicks)))
   return makeBox("mehd", [body])
 }
 
-/**
- * Builds an ISO-BMFF `edts` -> `elst` box (version 1) that shifts presentation start
- * by `mediaTimeTicks` (e.g. B-frame initial composition offset) so playback starts cleanly at t = 0.
- */
 function buildEditListBox(mediaTimeTicks: number): Uint8Array {
-  // version=1, flags=0, entry_count=1, segment_duration=0 (entire fragmented movie), media_time, rate=1.0
   const body = new Uint8Array(28)
   body[0] = 1
   writeUint32BE(body, 4, 1) // entry_count = 1
-  writeUint64BE(body, 8, 0) // segment_duration = 0 -> covers entire fragmented track
+  writeUint64BE(body, 8, 0) // segment_duration = 0 -> entire fragmented track
   writeInt64BE(body, 16, mediaTimeTicks)
-  // media_rate_integer = 1 (0x0001), media_rate_fraction = 0 (0x0000)
   body[24] = 0
   body[25] = 1
   body[26] = 0
@@ -122,7 +121,7 @@ function buildEditListBox(mediaTimeTicks: number): Uint8Array {
 function buildDefaultTrexBox(trackId: number): Uint8Array {
   const body = new Uint8Array(24)
   writeUint32BE(body, 4, trackId)
-  writeUint32BE(body, 8, 1) // default_sample_description_index
+  writeUint32BE(body, 8, 1)
   return makeBox("trex", [body])
 }
 
@@ -296,7 +295,6 @@ function rewriteTrakBox(
   const rebuilt: Uint8Array[] = []
 
   for (const child of children) {
-    // Strip stale edit lists; re-emit a clean presentation edit list if needed
     if (child.type === "edts") continue
 
     const slice = origTrak.slice(child.offset, child.end)
@@ -334,6 +332,9 @@ interface ParsedSample {
 
 interface ParsedTrun {
   rawBox: Uint8Array
+  trunVersion: number
+  hasPerSampleFlags: boolean
+  hasPerSampleCts: boolean
   offsetInMdatPayload: number
   totalByteLen: number
   samples: ParsedSample[]
@@ -345,15 +346,13 @@ interface ParsedFragment {
   mdatHeaderSize: number
   baseDecodeTime: number
   durationTicks: number
-  firstSampleCts: number
   truns: ParsedTrun[]
 }
 
 /**
  * Extracts and validates `(moof, mdat)` fragment pairs from a source fMP4 media buffer.
- * Handles intervening benign boxes (e.g. `free`, `skip`, `emsg`, `styp`, `sidx`),
- * `tfhd.base_data_offset`, signed `trun.data_offset`, and omitted `trun.data_offset`.
- * Throws explicitly on unsupported or out-of-bounds layouts rather than emitting corrupt MP4s.
+ * P0-4: Enforces strict pre-allocation `trun` version, sample count ceilings, entry table bounds,
+ * valid non-zero default size/duration, and `mdat` payload budget BEFORE allocating any sample array!
  */
 function extractParsedFragments(
   mediaBuf: Uint8Array,
@@ -362,6 +361,7 @@ function extractParsedFragments(
 ): ParsedFragment[] {
   const boxes = parseBoxes(mediaBuf)
   const fragments: ParsedFragment[] = []
+  let totalTrackSamples = 0
 
   let pendingMoofBox: { offset: number; end: number; size: number; headerSize: number } | null =
     null
@@ -419,7 +419,7 @@ function extractParsedFragments(
             rawBaseDataOffset = readUint64BE(mediaBuf, cursor)
             cursor += 8
           }
-          if (flags & 0x000002) cursor += 4 // sample_description_index
+          if (flags & 0x000002) cursor += 4
           if (flags & 0x000008) {
             if (cursor + 4 > child.end) throw new Error("tfhd default_sample_duration 截断")
             defaultSampleDuration = readUint32BE(mediaBuf, cursor)
@@ -452,7 +452,6 @@ function extractParsedFragments(
         throw new Error("moof/traf 缺少 tfhd")
       }
 
-      // Resolve exact source base offset in local mediaBuf coordinates
       let sourceBase: number
       if (hasBaseDataOffset) {
         if (
@@ -470,7 +469,6 @@ function extractParsedFragments(
           throw new Error("无法将 tfhd.base_data_offset 映射到当前分片缓冲区")
         }
       } else {
-        // Both `default-base-is-moof` and ISO-BMFF implicit first-traf base resolve to moof start
         sourceBase = pendingMoofBox.offset
       }
 
@@ -482,12 +480,15 @@ function extractParsedFragments(
       const parsedTruns: ParsedTrun[] = []
       let prevRunEndInBuf: number | null = null
       let fragmentDurationTicks = 0
-      let firstSampleCts: number | null = null
 
       for (const tc of trunBoxes) {
         const p = tc.offset + tc.headerSize
         if (p + 8 > tc.end) throw new Error("trun 头截断")
         const trunVersion = mediaBuf[p]
+        if (trunVersion !== 0 && trunVersion !== 1) {
+          throw new Error(`不支持的 trun 版本 (${trunVersion})`)
+        }
+
         const flags =
           (mediaBuf[p + 1] << 16) | (mediaBuf[p + 2] << 8) | mediaBuf[p + 3]
         const sampleCount = readUint32BE(mediaBuf, p + 4)
@@ -499,6 +500,14 @@ function extractParsedFragments(
         const hasSize = (flags & 0x000200) !== 0
         const hasFlags = (flags & 0x000400) !== 0
         const hasCts = (flags & 0x000800) !== 0
+
+        // P0-4: Validate sample count ceilings & entry bounds BEFORE allocating any array or looping!
+        if (sampleCount > MAX_SAMPLES_PER_TRUN) {
+          throw new Error(`trun 样本数 (${sampleCount}) 超出安全上限 (${MAX_SAMPLES_PER_TRUN})`)
+        }
+        if (totalTrackSamples + sampleCount > MAX_TOTAL_SAMPLES_PER_TRACK) {
+          throw new Error(`单轨累计样本数超出安全上限 (${MAX_TOTAL_SAMPLES_PER_TRACK})`)
+        }
 
         let sourceRunStart: number
         if (hasDataOffset) {
@@ -523,8 +532,34 @@ function extractParsedFragments(
           throw new Error("trun 样本偏移指向配对 mdat 负载之外，无法安全封装")
         }
 
-        const samples: ParsedSample[] = []
+        const entryBytes =
+          (hasDuration ? 4 : 0) +
+          (hasSize ? 4 : 0) +
+          (hasFlags ? 4 : 0) +
+          (hasCts ? 4 : 0)
+
+        if (cursor + sampleCount * entryBytes > tc.end) {
+          throw new Error("trun 样本表字节数超出 box 边界（疑似截断或畸形分片）")
+        }
+
+        if (sampleCount > 0) {
+          if (!hasDuration && defaultSampleDuration <= 0) {
+            throw new Error("trun 缺少样本时长且默认样本时长为 0")
+          }
+          if (!hasSize) {
+            if (defaultSampleSize <= 0) {
+              throw new Error("trun 缺少样本尺寸且默认样本尺寸为 0")
+            }
+            if (sourceRunStart + sampleCount * defaultSampleSize > mdatEnd) {
+              throw new Error("trun 缺省样本总字节超出 mdat 负载边界")
+            }
+          }
+        }
+
+        totalTrackSamples += sampleCount
+        const samples: ParsedSample[] = new Array(sampleCount)
         let sampleByteCursor = sourceRunStart - mdatPayloadStart
+        const maxMdatPayloadBytes = mdatEnd - mdatPayloadStart
 
         for (let i = 0; i < sampleCount; i++) {
           let duration = defaultSampleDuration
@@ -533,48 +568,46 @@ function extractParsedFragments(
           let cts = 0
 
           if (hasDuration) {
-            if (cursor + 4 > tc.end) throw new Error("trun sample_duration 截断")
             duration = readUint32BE(mediaBuf, cursor)
             cursor += 4
           }
           if (hasSize) {
-            if (cursor + 4 > tc.end) throw new Error("trun sample_size 截断")
             size = readUint32BE(mediaBuf, cursor)
             cursor += 4
           }
           if (hasFlags) {
-            if (cursor + 4 > tc.end) throw new Error("trun sample_flags 截断")
             sFlags = readUint32BE(mediaBuf, cursor)
             cursor += 4
           }
           if (hasCts) {
-            if (cursor + 4 > tc.end) throw new Error("trun sample_cts 截断")
-            cts = trunVersion === 0 ? readUint32BE(mediaBuf, cursor) : readInt32BE(mediaBuf, cursor)
+            cts =
+              trunVersion === 0
+                ? readUint32BE(mediaBuf, cursor)
+                : readInt32BE(mediaBuf, cursor)
             cursor += 4
           }
 
-          if (firstSampleCts === null) {
-            firstSampleCts = cts
+          if (sampleByteCursor + size > maxMdatPayloadBytes) {
+            throw new Error("trun 样本字节长度超出 mdat 边界，无法安全封装")
           }
-          fragmentDurationTicks += duration
 
-          samples.push({
+          fragmentDurationTicks += duration
+          samples[i] = {
             duration,
             size,
             flags: sFlags,
             cts,
             offsetInMdatPayload: sampleByteCursor
-          })
+          }
           sampleByteCursor += size
         }
 
         const totalByteLen = sampleByteCursor - (sourceRunStart - mdatPayloadStart)
-        if (sourceRunStart + totalByteLen > mdatEnd) {
-          throw new Error("trun 样本字节长度超出 mdat 边界，无法安全封装")
-        }
-
         parsedTruns.push({
           rawBox: mediaBuf.slice(tc.offset, tc.end),
+          trunVersion,
+          hasPerSampleFlags: hasFlags || hasFirstSampleFlags,
+          hasPerSampleCts: hasCts,
           offsetInMdatPayload: sourceRunStart - mdatPayloadStart,
           totalByteLen,
           samples
@@ -588,7 +621,6 @@ function extractParsedFragments(
         mdatHeaderSize,
         baseDecodeTime,
         durationTicks: fragmentDurationTicks,
-        firstSampleCts: firstSampleCts ?? 0,
         truns: parsedTruns
       })
 
@@ -604,31 +636,45 @@ function extractParsedFragments(
   return fragments
 }
 
-function buildCompactAudioTrun(samples: readonly ParsedSample[]): Uint8Array {
-  // flags: data-offset-present (0x000001) | sample-duration-present (0x000100) | sample-size-present (0x000200)
-  const flags = 0x000301
-  const payload = new Uint8Array(12 + samples.length * 8)
-  payload[0] = 0 // version 0
+/**
+ * Rebuilds a compact `trun` box for trimmed audio samples, faithfully preserving per-sample
+ * duration, size, and (when present in the source) per-sample flags & signed CTS.
+ */
+function buildTrimmedAudioTrun(
+  samples: readonly ParsedSample[],
+  preserveFlags: boolean,
+  preserveCts: boolean
+): Uint8Array {
+  let flags = 0x000301 // data-offset-present | sample-duration | sample-size
+  if (preserveFlags) flags |= 0x000400
+  if (preserveCts) flags |= 0x000800
+
+  const stride = 8 + (preserveFlags ? 4 : 0) + (preserveCts ? 4 : 0)
+  const payload = new Uint8Array(12 + samples.length * stride)
+  payload[0] = preserveCts ? 1 : 0 // version 1 for signed CTS when CTS present
   payload[1] = (flags >>> 16) & 0xff
   payload[2] = (flags >>> 8) & 0xff
   payload[3] = flags & 0xff
   writeUint32BE(payload, 4, samples.length)
-  writeInt32BE(payload, 8, 0) // data_offset patched once final moof size is known
+  writeInt32BE(payload, 8, 0) // patched once final moof size is known
 
   let cursor = 12
   for (const s of samples) {
     writeUint32BE(payload, cursor, s.duration)
     writeUint32BE(payload, cursor + 4, s.size)
     cursor += 8
+    if (preserveFlags) {
+      writeUint32BE(payload, cursor, s.flags)
+      cursor += 4
+    }
+    if (preserveCts) {
+      writeInt32BE(payload, cursor, s.cts)
+      cursor += 4
+    }
   }
   return makeBox("trun", [payload])
 }
 
-/**
- * Trims leading (and optionally trailing) individual audio samples from audio fragments
- * so audio starts cleanly at or immediately after `targetStartTicks` with ZERO overlap
- * and strictly monotonic DTS across fragments.
- */
 function trimAudioFragmentsAtSampleLevel(
   fragments: readonly ParsedFragment[],
   targetStartTicks: number,
@@ -638,7 +684,11 @@ function trimAudioFragmentsAtSampleLevel(
 
   for (const frag of fragments) {
     const allSamples: ParsedSample[] = []
+    let anyFlags = false
+    let anyCts = false
     for (const t of frag.truns) {
+      if (t.hasPerSampleFlags) anyFlags = true
+      if (t.hasPerSampleCts) anyCts = true
       for (const s of t.samples) allSamples.push(s)
     }
     if (allSamples.length === 0) continue
@@ -646,16 +696,13 @@ function trimAudioFragmentsAtSampleLevel(
     const fragStart = frag.baseDecodeTime
     const fragEnd = frag.baseDecodeTime + frag.durationTicks
 
-    // Entire fragment lies before target start -> drop cleanly
     if (fragEnd <= targetStartTicks) {
       continue
     }
-    // Entire fragment lies beyond target max end -> drop cleanly
     if (targetMaxEndTicks !== null && fragStart >= targetMaxEndTicks) {
       continue
     }
 
-    // Fragment lies completely inside [targetStartTicks, targetMaxEndTicks] -> keep untouched!
     const needsLeadingTrim = fragStart < targetStartTicks
     const needsTrailingTrim =
       targetMaxEndTicks !== null && fragEnd > targetMaxEndTicks
@@ -664,7 +711,6 @@ function trimAudioFragmentsAtSampleLevel(
       continue
     }
 
-    // Sample-level trim inside this fragment
     const keptSamples: ParsedSample[] = []
     let dtsCursor = fragStart
     let firstKeptDts: number | null = null
@@ -715,7 +761,7 @@ function trimAudioFragmentsAtSampleLevel(
     }
 
     const trimmedMdat = makeBox("mdat", [trimmedPayload])
-    const rebuiltTrunBox = buildCompactAudioTrun(remappedSamples)
+    const rebuiltTrunBox = buildTrimmedAudioTrun(remappedSamples, anyFlags, anyCts)
 
     result.push({
       moof: frag.moof,
@@ -723,10 +769,12 @@ function trimAudioFragmentsAtSampleLevel(
       mdatHeaderSize: 8,
       baseDecodeTime: firstKeptDts,
       durationTicks: totalKeptDuration,
-      firstSampleCts: 0,
       truns: [
         {
           rawBox: rebuiltTrunBox,
+          trunVersion: anyCts ? 1 : 0,
+          hasPerSampleFlags: anyFlags,
+          hasPerSampleCts: anyCts,
           offsetInMdatPayload: 0,
           totalByteLen: totalKeptBytes,
           samples: remappedSamples
@@ -736,6 +784,37 @@ function trimAudioFragmentsAtSampleLevel(
   }
 
   return result
+}
+
+/**
+ * Computes the EXACT presentation timeline span across ALL samples of a track:
+ * `minPts = min(sampleDts + sample.cts)`, `maxPtsEnd = max(sampleDts + sample.cts + sample.duration)`.
+ * This fixes B-frame under-reporting (P1-4) where `lastDts + lastDur - firstCts` missed
+ * out-of-order PTS peaks at the end of a GOP.
+ */
+function computeTrackPresentationSpan(
+  fragments: readonly { frag: ParsedFragment; newBaseDecodeTime: number }[]
+): { minPts: number; maxPtsEnd: number; spanTicks: number } {
+  let minPts = Number.POSITIVE_INFINITY
+  let maxPtsEnd = Number.NEGATIVE_INFINITY
+
+  for (const item of fragments) {
+    let dtsCursor = item.newBaseDecodeTime
+    for (const trun of item.frag.truns) {
+      for (const s of trun.samples) {
+        const pts = dtsCursor + s.cts
+        const ptsEnd = pts + s.duration
+        if (pts < minPts) minPts = pts
+        if (ptsEnd > maxPtsEnd) maxPtsEnd = ptsEnd
+        dtsCursor += s.duration
+      }
+    }
+  }
+
+  if (!Number.isFinite(minPts) || !Number.isFinite(maxPtsEnd) || maxPtsEnd <= minPts) {
+    return { minPts: 0, maxPtsEnd: 0, spanTicks: 0 }
+  }
+  return { minPts, maxPtsEnd, spanTicks: maxPtsEnd - minPts }
 }
 
 function rewriteTfhdBox(origTfhd: Uint8Array, newTrackId: number): Uint8Array {
@@ -749,7 +828,6 @@ function rewriteTfhdBox(origTfhd: Uint8Array, newTrackId: number): Uint8Array {
     (origTfhd[p + 1] << 16) | (origTfhd[p + 2] << 8) | origTfhd[p + 3]
 
   const hadBaseDataOffset = (origFlags & 0x000001) !== 0
-  // Clear base-data-offset-present (0x000001) and set default-base-is-moof (0x020000)
   const newFlags = (origFlags & ~0x000001) | 0x020000
 
   const restStart = p + 8 + (hadBaseDataOffset ? 8 : 0)
@@ -767,7 +845,7 @@ function rewriteTfhdBox(origTfhd: Uint8Array, newTrackId: number): Uint8Array {
 
 function buildTfdtV1Box(baseDecodeTime: number): Uint8Array {
   const body = new Uint8Array(12)
-  body[0] = 1 // version 1 (64-bit baseMediaDecodeTime)
+  body[0] = 1
   writeUint64BE(body, 4, Math.max(0, Math.round(baseDecodeTime)))
   return makeBox("tfdt", [body])
 }
@@ -784,15 +862,14 @@ function ensureTrunHasDataOffsetField(rawTrun: Uint8Array): Uint8Array {
     return new Uint8Array(rawTrun)
   }
 
-  // Insert 4-byte data_offset right after sample_count and set data-offset-present (0x000001)
   const newFlags = flags | 0x000001
   const head = new Uint8Array(12)
   head[0] = rawTrun[p]
   head[1] = (newFlags >>> 16) & 0xff
   head[2] = (newFlags >>> 8) & 0xff
   head[3] = newFlags & 0xff
-  head.set(rawTrun.subarray(p + 4, p + 8), 4) // sample_count
-  writeInt32BE(head, 8, 0) // placeholder data_offset
+  head.set(rawTrun.subarray(p + 4, p + 8), 4)
+  writeInt32BE(head, 8, 0)
 
   const tail = rawTrun.subarray(p + 8, trun.end)
   return makeBox("trun", [head, tail])
@@ -873,8 +950,6 @@ function rewriteMoofBox(
 
   const newMoof = makeBox("moof", rebuiltMoofChildren)
 
-  // Patch every `trun.data_offset` with exact signed offset relative to start of `newMoof`
-  // pointing directly to `newMoof.byteLength + frag.mdatHeaderSize + trun.offsetInMdatPayload`
   const nm = parseBoxes(newMoof)[0]
   if (nm) {
     const nmChildren = parseBoxes(newMoof, nm.offset + nm.headerSize, nm.end)
@@ -930,17 +1005,12 @@ export interface RemuxDashInput {
 export interface RemuxDashOutput {
   data: Uint8Array
   durationSec: number
+  videoDurationSec: number
+  audioDurationSec: number
   videoFragmentCount: number
   audioFragmentCount: number
 }
 
-/**
- * Remuxes separate DASH fMP4 video and audio segments into a single standard,
- * PTS/DTS zero-aligned fragmented MP4 file:
- * - Maps every `trun.data_offset` accurately even with intervening boxes (e.g. `free`) or `tfhd.base_data_offset`
- * - Preserves B-frame initial presentation alignment via `edts/elst`
- * - Trims straddling audio fragments at sample granularity so audio DTS is strictly monotonic and A/V synced
- */
 export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   const videoTrack = extractInitTrack(input.videoInit)
   const videoFragments = extractParsedFragments(
@@ -953,10 +1023,6 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   }
 
   const videoFirstDtsTicks = videoFragments[0].baseDecodeTime
-  const videoFirstCts = Math.max(0, videoFragments[0].firstSampleCts)
-  const videoFirstPtsTicks = videoFirstDtsTicks + videoFirstCts
-  const videoFirstPtsSec = videoFirstPtsTicks / videoTrack.mediaTimescale
-
   const shiftedVideo = videoFragments.map((vf) => ({
     frag: vf,
     newBaseDecodeTime: vf.baseDecodeTime - videoFirstDtsTicks,
@@ -964,10 +1030,12 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   }))
   assertMonotonicDts(shiftedVideo, "视频轨")
 
-  const lastVideo = shiftedVideo[shiftedVideo.length - 1]
-  const videoDurationSec =
-    Math.max(0, lastVideo.newBaseDecodeTime + lastVideo.durationTicks - videoFirstCts) /
-    videoTrack.mediaTimescale
+  // P1-4: Compute full sample presentation interval `max(pts + duration) - min(pts)` across ALL samples
+  const videoSpan = computeTrackPresentationSpan(shiftedVideo)
+  const videoEditMediaTimeTicks = Math.max(0, videoSpan.minPts)
+  const videoDurationSec = videoSpan.spanTicks / videoTrack.mediaTimescale
+  const videoFirstPtsSec =
+    (videoFirstDtsTicks + videoEditMediaTimeTicks) / videoTrack.mediaTimescale
   const videoEndPtsSec = videoFirstPtsSec + videoDurationSec
 
   let audioTrack: ParsedInitTrack | null = null
@@ -976,6 +1044,7 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
     newBaseDecodeTime: number
     durationTicks: number
   }> = []
+  let audioDurationSec = 0
 
   const hasAudioInput = Boolean(
     input.audioInit && input.audioMedia && input.audioMedia.byteLength > 0
@@ -993,8 +1062,6 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
     }
 
     const audioOriginTicks = Math.round(videoFirstPtsSec * audioTrack.mediaTimescale)
-    // Trim leading audio samples prior to video's first presentation timestamp and
-    // trailing audio samples beyond video end (keeping small 50ms cushion for last frame).
     const audioMaxEndTicks = Math.round(
       (videoEndPtsSec + 0.05) * audioTrack.mediaTimescale
     )
@@ -1008,13 +1075,15 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
       throw new Error("音轨在选定视频时间范围内无有效对齐采样，请切换本地录制模式")
     }
 
-    // Subtract the EXACT SAME constant `audioOriginTicks` across ALL fragments (no per-fragment clamp!)
     shiftedAudio = trimmedAudio.map((af) => ({
       frag: af,
       newBaseDecodeTime: af.baseDecodeTime - audioOriginTicks,
       durationTicks: af.durationTicks
     }))
     assertMonotonicDts(shiftedAudio, "音频轨")
+
+    const audioSpan = computeTrackPresentationSpan(shiftedAudio)
+    audioDurationSec = audioSpan.maxPtsEnd / audioTrack.mediaTimescale
   }
 
   interface ScheduledFragment {
@@ -1025,8 +1094,6 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   }
 
   const scheduled: ScheduledFragment[] = []
-  let maxEndSec = videoDurationSec
-
   for (const v of shiftedVideo) {
     scheduled.push({
       trackId: 1,
@@ -1035,11 +1102,8 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
       frag: v.frag
     })
   }
-
   if (audioTrack) {
     for (const a of shiftedAudio) {
-      const endSec = (a.newBaseDecodeTime + a.durationTicks) / audioTrack.mediaTimescale
-      if (endSec > maxEndSec) maxEndSec = endSec
       scheduled.push({
         trackId: 2,
         sortTimeSec: a.newBaseDecodeTime / audioTrack.mediaTimescale,
@@ -1056,17 +1120,22 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
     return a.trackId - b.trackId
   })
 
-  const durationSec = Math.max(0.01, maxEndSec)
+  const durationSec = Math.max(0.01, videoDurationSec, audioDurationSec)
   const hasAudio = Boolean(audioTrack && shiftedAudio.length > 0)
 
-  // ISO/IEC 14496-12 fragmented MP4 (empty_moov): mvhd/tkhd/mdhd duration = 0, mehd carries fragment_duration
   const { box: mvhdBox, timescale: mvhdTimescale } = rewriteMvhdBox(
     videoTrack.mvhdBox,
     0,
     hasAudio ? 3 : 2
   )
 
-  const videoTrakBox = rewriteTrakBox(videoTrack.trakBox, 1, 0, 0, videoFirstCts)
+  const videoTrakBox = rewriteTrakBox(
+    videoTrack.trakBox,
+    1,
+    0,
+    0,
+    videoEditMediaTimeTicks
+  )
 
   const mvexChildren: Uint8Array[] = [
     buildMehdBox(durationSec * mvhdTimescale),
@@ -1102,6 +1171,8 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   return {
     data: finalBytes,
     durationSec,
+    videoDurationSec,
+    audioDurationSec,
     videoFragmentCount: shiftedVideo.length,
     audioFragmentCount: shiftedAudio.length
   }

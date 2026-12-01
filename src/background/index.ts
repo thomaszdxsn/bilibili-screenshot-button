@@ -2,15 +2,10 @@ import {
   OPTIONAL_CLIP_ORIGINS,
   OPTIONAL_CLIP_PERMISSIONS
 } from "../shared/settings"
-import {
-  fetchValidatedCdnRange,
-  isAuthorizedContentSender,
-  MAX_JOB_TOTAL_BYTES,
-  validateRangeRequestParams
-} from "./range-guard"
+import { attachClipFetchPortHandler } from "./clip-port-handler"
+import { isAuthorizedContentSender } from "./range-guard"
 
 const DNR_REFERER_RULE_ID = 9101
-const STREAM_CHUNK_BYTES = 256 * 1024 // 256 KB per IPC chunk
 
 async function hasClipPermissions(): Promise<boolean> {
   return chrome.permissions.contains({
@@ -19,9 +14,9 @@ async function hasClipPermissions(): Promise<boolean> {
   })
 }
 
-// Reference-counted DNR Referer rule: installed once when first clip job starts,
-// removed cleanly when the last active fetch finishes or optional permissions are revoked.
-let activeFetchRefCount = 0
+// ---- Lease-based DNR Referer Rule Management (P1-3) ----
+const activeDnrLeases = new Set<string>()
+const activeAbortRegistry = new Map<string, AbortController>()
 let dnrInstalled = false
 let dnrOpQueue: Promise<void> = Promise.resolve()
 
@@ -31,12 +26,32 @@ function runDnrSerialized(op: () => Promise<void>): Promise<void> {
   return next
 }
 
-async function acquireRefererDnrRule(): Promise<void> {
+async function removeDnrSessionRule(): Promise<void> {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) return
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [DNR_REFERER_RULE_ID]
+    })
+    dnrInstalled = false
+  } catch (err) {
+    // Keep `dnrInstalled = true` on removal failure so future cleanup attempts still know to retry
+    console.error("[BiliShot] Failed to remove DNR session rule:", err)
+  }
+}
+
+// Proactively clear any stale DNR session rule left behind across Service Worker restarts
+void runDnrSerialized(async () => {
+  if (activeDnrLeases.size === 0) {
+    await removeDnrSessionRule()
+  }
+})
+
+async function acquireDnrLease(leaseId: string): Promise<void> {
   return runDnrSerialized(async () => {
-    activeFetchRefCount++
+    activeDnrLeases.add(leaseId)
     if (dnrInstalled) return
     if (!chrome.declarativeNetRequest?.updateSessionRules) {
-      activeFetchRefCount--
+      activeDnrLeases.delete(leaseId)
       throw new Error("当前浏览器不支持按需 Referer 规则配置")
     }
     try {
@@ -69,7 +84,7 @@ async function acquireRefererDnrRule(): Promise<void> {
       })
       dnrInstalled = true
     } catch (err) {
-      activeFetchRefCount = Math.max(0, activeFetchRefCount - 1)
+      activeDnrLeases.delete(leaseId)
       throw new Error(
         err instanceof Error ? `安装防盗链规则失败：${err.message}` : "安装防盗链规则失败"
       )
@@ -77,57 +92,58 @@ async function acquireRefererDnrRule(): Promise<void> {
   })
 }
 
-async function releaseRefererDnrRule(): Promise<void> {
+async function releaseDnrLease(leaseId: string): Promise<void> {
   return runDnrSerialized(async () => {
-    activeFetchRefCount = Math.max(0, activeFetchRefCount - 1)
-    if (activeFetchRefCount > 0 || !dnrInstalled) return
-    dnrInstalled = false
-    if (!chrome.declarativeNetRequest?.updateSessionRules) return
-    await chrome.declarativeNetRequest
-      .updateSessionRules({ removeRuleIds: [DNR_REFERER_RULE_ID] })
-      .catch(() => {})
+    activeDnrLeases.delete(leaseId)
+    if (activeDnrLeases.size > 0 || !dnrInstalled) return
+    await removeDnrSessionRule()
   })
 }
 
-async function forceClearDnrRule(): Promise<void> {
-  return runDnrSerialized(async () => {
-    activeFetchRefCount = 0
-    dnrInstalled = false
-    if (!chrome.declarativeNetRequest?.updateSessionRules) return
-    await chrome.declarativeNetRequest
-      .updateSessionRules({ removeRuleIds: [DNR_REFERER_RULE_ID] })
-      .catch(() => {})
+function revokeAllLeasesAndClearDnr(): void {
+  // First abort every active fetch so in-flight requests terminate cleanly before clearing DNR
+  for (const ctrl of activeAbortRegistry.values()) {
+    ctrl.abort()
+  }
+  activeAbortRegistry.clear()
+  void runDnrSerialized(async () => {
+    activeDnrLeases.clear()
+    await removeDnrSessionRule()
   })
 }
 
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(() => {
-    void forceClearDnrRule()
+    revokeAllLeasesAndClearDnr()
   })
 }
 
-// Single-flight permission consent popup management
+// ---- Per-Waiter Single-Flight Permission Consent Popup (P1-3) ----
 interface PermissionFlight {
+  flightId: string
   requestId: string
   windowId?: number
-  waiters: Set<(result: { granted: boolean; reason?: string }) => void>
+  waiters: Map<string, (result: { granted: boolean; reason?: string }) => void>
   cleanup: () => void
 }
 
 let activePermissionFlight: PermissionFlight | null = null
 
-function settlePermissionFlight(result: { granted: boolean; reason?: string }): void {
+function settlePermissionFlight(
+  expectedFlightId: string,
+  result: { granted: boolean; reason?: string }
+): void {
   const flight = activePermissionFlight
-  if (!flight) return
+  if (!flight || flight.flightId !== expectedFlightId) return
   activePermissionFlight = null
   flight.cleanup()
-  for (const resolve of flight.waiters) {
+  for (const resolve of flight.waiters.values()) {
     resolve(result)
   }
   flight.waiters.clear()
 }
 
-async function requestPermissionSingleFlight(): Promise<{
+async function requestPermissionSingleFlight(waiterId: string): Promise<{
   granted: boolean
   reason?: string
 }> {
@@ -136,14 +152,16 @@ async function requestPermissionSingleFlight(): Promise<{
   }
 
   if (activePermissionFlight) {
-    if (activePermissionFlight.windowId !== undefined) {
-      chrome.windows.update(activePermissionFlight.windowId, { focused: true }).catch(() => {})
+    const flight = activePermissionFlight
+    if (flight.windowId !== undefined) {
+      chrome.windows.update(flight.windowId, { focused: true }).catch(() => {})
     }
     return new Promise((resolve) => {
-      activePermissionFlight!.waiters.add(resolve)
+      flight.waiters.set(waiterId, resolve)
     })
   }
 
+  const flightId = `flt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const requestId = `perm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const url = chrome.runtime.getURL(`permission.html?req=${encodeURIComponent(requestId)}`)
 
@@ -151,16 +169,24 @@ async function requestPermissionSingleFlight(): Promise<{
     const onWindowRemoved = (closedId: number) => {
       if (
         activePermissionFlight &&
+        activePermissionFlight.flightId === flightId &&
         activePermissionFlight.windowId !== undefined &&
         closedId === activePermissionFlight.windowId
       ) {
-        settlePermissionFlight({ granted: false, reason: "用户关闭了授权确认窗口" })
+        settlePermissionFlight(flightId, {
+          granted: false,
+          reason: "用户关闭了授权确认窗口"
+        })
       }
     }
 
+    const waiters = new Map<string, (result: { granted: boolean; reason?: string }) => void>()
+    waiters.set(waiterId, resolve)
+
     const flight: PermissionFlight = {
+      flightId,
       requestId,
-      waiters: new Set([resolve]),
+      waiters,
       cleanup: () => {
         chrome.windows.onRemoved.removeListener(onWindowRemoved)
       }
@@ -177,41 +203,38 @@ async function requestPermissionSingleFlight(): Promise<{
         focused: true
       })
       .then((win) => {
-        if (activePermissionFlight === flight) {
+        if (activePermissionFlight?.flightId === flightId) {
           flight.windowId = win.id
         } else if (win.id !== undefined) {
           chrome.windows.remove(win.id).catch(() => {})
         }
       })
       .catch((err) => {
-        if (activePermissionFlight === flight) {
-          settlePermissionFlight({
-            granted: false,
-            reason: err instanceof Error ? err.message : "无法打开权限确认窗口"
-          })
-        }
+        settlePermissionFlight(flightId, {
+          granted: false,
+          reason: err instanceof Error ? err.message : "无法打开权限确认窗口"
+        })
       })
   })
 }
 
-function cancelPermissionFlight(): void {
+function cancelSinglePermissionWaiter(waiterId: string): void {
   const flight = activePermissionFlight
-  if (!flight) return
-  const winId = flight.windowId
-  settlePermissionFlight({ granted: false, reason: "已取消授权请求" })
-  if (winId !== undefined) {
-    chrome.windows.remove(winId).catch(() => {})
-  }
-}
+  if (!flight || !waiterId) return
+  const resolver = flight.waiters.get(waiterId)
+  if (!resolver) return
+  flight.waiters.delete(waiterId)
+  resolver({ granted: false, reason: "已取消授权请求" })
 
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = ""
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const sub = bytes.subarray(i, Math.min(i + chunk, bytes.length))
-    binary += String.fromCharCode(...sub)
+  // Only close the shared consent window once the LAST waiter has cancelled!
+  if (flight.waiters.size === 0) {
+    const winId = flight.windowId
+    const fid = flight.flightId
+    settlePermissionFlight(fid, { granted: false, reason: "已取消授权请求" })
+    if (winId !== undefined) {
+      chrome.windows.remove(winId).catch(() => {})
+    }
   }
-  return btoa(binary)
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -238,7 +261,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ granted: false, reason: "未授权的发送方" })
       return false
     }
-    requestPermissionSingleFlight()
+    const waiterId =
+      typeof message.waiterId === "string" && message.waiterId.length > 0
+        ? message.waiterId
+        : `w_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    requestPermissionSingleFlight(waiterId)
       .then((res) => sendResponse(res))
       .catch((err) =>
         sendResponse({
@@ -250,8 +277,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "BILISHOT_CANCEL_CLIP_PERMISSIONS") {
-    if (isAuthorizedContentSender(sender, chrome.runtime.id)) {
-      cancelPermissionFlight()
+    if (
+      isAuthorizedContentSender(sender, chrome.runtime.id) &&
+      typeof message.waiterId === "string"
+    ) {
+      cancelSinglePermissionWaiter(message.waiterId)
     }
     sendResponse({ ok: true })
     return false
@@ -268,15 +298,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       String(message.requestId || "") === flight.requestId &&
       (flight.windowId === undefined || sender.tab?.windowId === flight.windowId)
 
-    if (!matchesSender) {
+    if (!matchesSender || !flight) {
       sendResponse({ ok: false })
       return false
     }
 
-    // Always re-verify actual granted permissions via chrome.permissions.contains
+    const capturedFlightId = flight.flightId
     hasClipPermissions()
       .then((actuallyGranted) => {
-        settlePermissionFlight({
+        settlePermissionFlight(capturedFlightId, {
           granted: actuallyGranted,
           reason: actuallyGranted
             ? undefined
@@ -287,7 +317,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true })
       })
       .catch(() => {
-        settlePermissionFlight({ granted: false, reason: "权限复核失败" })
+        settlePermissionFlight(capturedFlightId, {
+          granted: false,
+          reason: "权限复核失败"
+        })
         sendResponse({ ok: false })
       })
     return true
@@ -299,7 +332,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "bilishot-clip-fetch") return
 
-  // Strictly validate port sender belongs to this extension on an authorized Bilibili frame
   if (!isAuthorizedContentSender(port.sender, chrome.runtime.id)) {
     try {
       port.disconnect()
@@ -309,129 +341,11 @@ chrome.runtime.onConnect.addListener((port) => {
     return
   }
 
-  const activeControllers = new Map<string, AbortController>()
-  let activeJobId: string | null = null
-  let jobTotalBytes = 0
-  let portDisconnected = false
-
-  port.onDisconnect.addListener(() => {
-    portDisconnected = true
-    for (const ctrl of activeControllers.values()) {
-      ctrl.abort()
-    }
-    activeControllers.clear()
-  })
-
-  port.onMessage.addListener((msg) => {
-    if (!msg || typeof msg !== "object" || portDisconnected) return
-
-    if (msg.type === "START_JOB") {
-      if (typeof msg.jobId === "string" && msg.jobId.length > 0 && msg.jobId.length <= 64) {
-        activeJobId = msg.jobId
-        jobTotalBytes = 0
-      }
-      return
-    }
-
-    if (msg.type === "CANCEL" && typeof msg.requestId === "string") {
-      const ctrl = activeControllers.get(msg.requestId)
-      if (ctrl) {
-        ctrl.abort()
-        activeControllers.delete(msg.requestId)
-      }
-      return
-    }
-
-    if (msg.type === "FETCH_RANGE") {
-      const requestId = typeof msg.requestId === "string" ? msg.requestId : ""
-      const jobId = typeof msg.jobId === "string" ? msg.jobId : ""
-      const url = typeof msg.url === "string" ? msg.url : ""
-      const start = msg.start
-      const end = msg.end
-
-      if (!activeJobId || !jobId || jobId !== activeJobId) {
-        port.postMessage({
-          type: "ERROR",
-          requestId,
-          error: "无效或未启动的切片任务会话"
-        })
-        return
-      }
-
-      const rangeCheck = validateRangeRequestParams(start, end)
-      if (!rangeCheck.valid) {
-        port.postMessage({
-          type: "ERROR",
-          requestId,
-          error: rangeCheck.error || "无效的 Byte-Range 区间"
-        })
-        return
-      }
-
-      if (jobTotalBytes + rangeCheck.requestedLength > MAX_JOB_TOTAL_BYTES) {
-        port.postMessage({
-          type: "ERROR",
-          requestId,
-          error: "本次切片累计拉取字节超出安全上限，请缩短区间或改用较低清晰度"
-        })
-        return
-      }
-      jobTotalBytes += rangeCheck.requestedLength
-
-      const controller = new AbortController()
-      activeControllers.set(requestId, controller)
-
-      void (async () => {
-        let acquiredDnr = false
-        try {
-          const granted = await hasClipPermissions()
-          if (!granted) {
-            throw new Error("缺少 CDN 按需访问权限")
-          }
-          await acquireRefererDnrRule()
-          acquiredDnr = true
-
-          const buffer = await fetchValidatedCdnRange(
-            url,
-            start as number,
-            end as number,
-            controller
-          )
-
-          for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
-            if (controller.signal.aborted || portDisconnected) return
-            const slice = buffer.subarray(
-              offset,
-              Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength)
-            )
-            port.postMessage({
-              type: "CHUNK",
-              requestId,
-              data: uint8ArrayToBase64(slice)
-            })
-          }
-
-          if (!controller.signal.aborted && !portDisconnected) {
-            port.postMessage({ type: "DONE", requestId })
-          }
-        } catch (err) {
-          if (controller.signal.aborted || portDisconnected) return
-          try {
-            port.postMessage({
-              type: "ERROR",
-              requestId,
-              error: err instanceof Error ? err.message : "拉取分片失败"
-            })
-          } catch {
-            // port already closed
-          }
-        } finally {
-          activeControllers.delete(requestId)
-          if (acquiredDnr) {
-            await releaseRefererDnrRule()
-          }
-        }
-      })()
-    }
+  attachClipFetchPortHandler(port, {
+    hasClipPermissions,
+    acquireDnrLease,
+    releaseDnrLease,
+    registerActiveAbort: (leaseId, ctrl) => activeAbortRegistry.set(leaseId, ctrl),
+    unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId)
   })
 })

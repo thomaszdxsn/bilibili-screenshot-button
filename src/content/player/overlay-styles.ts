@@ -460,8 +460,31 @@ export const OVERLAY_SHADOW_CSS = `
   width: 100%;
 }
 
-.bs-wysiwyg-slice.is-hidden {
-  opacity: 0.35;
+.bs-wysiwyg-slice.is-dragging {
+  opacity: 0.42;
+}
+
+.bs-wysiwyg-slice.is-drag-over {
+  outline: 2px solid #38bdf8;
+  outline-offset: -2px;
+}
+
+.bs-hidden-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bs-hidden-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  font-size: 11.5px;
+  color: #94a3b8;
 }
 
 .bs-slice-viewport {

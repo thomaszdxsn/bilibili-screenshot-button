@@ -201,11 +201,13 @@ export function validateBridgeMessage(
       .filter((t): t is DashStreamInfo => t !== null)
 
     if (video.length > 0) {
+      const rawHadAudio = d.rawHadAudio === true || audio.length > 0
       dash = {
         durationSec:
           typeof d.durationSec === "number" && Number.isFinite(d.durationSec) && d.durationSec >= 0
             ? d.durationSec
             : durationSec,
+        rawHadAudio,
         video,
         audio
       }

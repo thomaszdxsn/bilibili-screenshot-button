@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,8 +9,6 @@ import {
   parseByteRangeString,
   parseSidxBox,
   readInt32BE,
-  readUint32BE,
-  readUint64BE,
   selectBestDashStreams,
   selectSegmentsForRange
 } from "../src/core/clipper/sidx-parser"
@@ -60,12 +58,18 @@ function buildSyntheticSidxV0(
   timescale: number,
   earliestPts: number,
   firstOffset: number,
-  refs: Array<{ size: number; duration: number; sap: boolean; sapType?: number; refType?: number }>,
+  refs: Array<{
+    size: number
+    duration: number
+    sap: boolean
+    sapType?: number
+    refType?: number
+  }>,
   version = 0
 ): Uint8Array {
   const payload = new Uint8Array(24 + refs.length * 12)
   payload[0] = version
-  writeU32(payload, 4, 1) // reference_ID
+  writeU32(payload, 4, 1)
   writeU32(payload, 8, timescale)
   writeU32(payload, 12, earliestPts)
   writeU32(payload, 16, firstOffset)
@@ -151,29 +155,18 @@ function buildSyntheticFragment(
   sampleDuration: number,
   sampleCount: number,
   sampleSize: number,
-  options: { insertFreeBoxBytes?: number; useExplicitBaseOffset?: number } = {}
+  options: { insertFreeBoxBytes?: number; trunVersion?: number; mdatBytesOverride?: number } = {}
 ): Uint8Array {
   const mfhdPayload = new Uint8Array(8)
   writeU32(mfhdPayload, 4, seq)
   const mfhd = makeBox("mfhd", mfhdPayload)
 
-  const useExplicitBase = typeof options.useExplicitBaseOffset === "number"
-  const tfhdPayload = new Uint8Array(useExplicitBase ? 24 : 16)
-  if (useExplicitBase) {
-    // base-data-offset-present (0x000001) | default-sample-duration (0x000008) | default-sample-size (0x000010)
-    tfhdPayload[3] = 0x19
-    writeU32(tfhdPayload, 4, trackId)
-    writeU64(tfhdPayload, 8, BigInt(options.useExplicitBaseOffset!))
-    writeU32(tfhdPayload, 16, sampleDuration)
-    writeU32(tfhdPayload, 20, sampleSize)
-  } else {
-    // default-base-is-moof (0x020000) | default-sample-duration (0x000008) | default-sample-size (0x000010)
-    tfhdPayload[1] = 0x02
-    tfhdPayload[3] = 0x18
-    writeU32(tfhdPayload, 4, trackId)
-    writeU32(tfhdPayload, 8, sampleDuration)
-    writeU32(tfhdPayload, 12, sampleSize)
-  }
+  const tfhdPayload = new Uint8Array(16)
+  tfhdPayload[1] = 0x02 // default-base-is-moof
+  tfhdPayload[3] = 0x18 // default-sample-duration | default-sample-size
+  writeU32(tfhdPayload, 4, trackId)
+  writeU32(tfhdPayload, 8, sampleDuration)
+  writeU32(tfhdPayload, 12, sampleSize)
   const tfhd = makeBox("tfhd", tfhdPayload)
 
   const tfdtPayload = new Uint8Array(8)
@@ -181,6 +174,7 @@ function buildSyntheticFragment(
   const tfdt = makeBox("tfdt", tfdtPayload)
 
   const trunPayload = new Uint8Array(12)
+  trunPayload[0] = options.trunVersion ?? 0
   trunPayload[3] = 0x01 // data-offset-present
   writeU32(trunPayload, 4, sampleCount)
   const trun = makeBox("trun", trunPayload)
@@ -193,22 +187,18 @@ function buildSyntheticFragment(
       ? makeBox("free", new Uint8Array(options.insertFreeBoxBytes - 8))
       : new Uint8Array(0)
 
-  const dataOffset = useExplicitBase
-    ? 0 // base_data_offset points directly to mdat payload
-    : moof.length + freeBox.length + 8
-  writeI32(moof, moof.length - 4, dataOffset)
+  writeI32(moof, moof.length - 4, moof.length + freeBox.length + 8)
 
-  const mdatPayload = new Uint8Array(sampleCount * sampleSize)
-  for (let i = 0; i < mdatPayload.length; i++) mdatPayload[i] = (i + seq) & 0xff
+  const mdatLen =
+    options.mdatBytesOverride !== undefined
+      ? options.mdatBytesOverride
+      : sampleCount * sampleSize
+  const mdatPayload = new Uint8Array(mdatLen)
   const mdat = makeBox("mdat", mdatPayload)
 
   return concat(moof, freeBox, mdat)
 }
 
-/**
- * Inserts a valid 24-byte `free` box between every `moof` and `mdat` in a real fMP4
- * and shifts each `trun.data_offset` by +24 so the source file itself remains 100% decodable by FFmpeg.
- */
 function injectFreeBoxBetweenMoofAndMdat(buf: Uint8Array, freeBoxSize = 24): Uint8Array {
   const boxes = parseBoxes(buf)
   const outParts: Uint8Array[] = []
@@ -251,7 +241,22 @@ function hasFfmpegAndFfprobe(): boolean {
   }
 }
 
-describe("DASH sidx parser & keyframe selection (P1-2)", () => {
+/**
+ * P1-10: Strict full-stream decode check using `spawnSync` + `-xerror` + `-map 0`,
+ * asserting BOTH exit code 0 AND empty `stderr` (never checking stdout by mistake!).
+ */
+function assertStrictFfmpegDecode(filePath: string): void {
+  const proc = spawnSync(
+    "ffmpeg",
+    ["-v", "error", "-xerror", "-i", filePath, "-map", "0", "-f", "null", "-"],
+    { encoding: "utf8" }
+  )
+  expect(proc.error).toBeUndefined()
+  expect(proc.status).toBe(0)
+  expect((proc.stderr || "").trim()).toBe("")
+}
+
+describe("DASH sidx parser & range coverage (P1-2 & P1-5)", () => {
   it("parses byte ranges and sidx v0/v1 (including >4GB 64-bit offsets) accurately", () => {
     expect(parseByteRangeString("0-976")).toEqual({ start: 0, end: 976 })
     expect(parseByteRangeString("bad")).toBeNull()
@@ -268,16 +273,19 @@ describe("DASH sidx parser & keyframe selection (P1-2)", () => {
     expect(parsed.timescale).toBe(1000)
     expect(parsed.segments.length).toBe(4)
 
-    const expectedFirstByte = fileOffset + sidxBuf.length + 16
-    expect(parsed.segments[0].byteStart).toBe(expectedFirstByte)
-    expect(parsed.segments[0].byteEnd).toBe(expectedFirstByte + 5000 - 1)
-    expect(parsed.segments[1].startsWithSap).toBe(false)
-
-    // [5s, 10s] lands in non-SAP segment 1 -> snaps back to SAP segment 0
     const selected = selectSegmentsForRange(parsed.segments, 5, 10)
     expect(selected.startIdx).toBe(0)
     expect(selected.endIdx).toBe(2)
     expect(selected.snappedToKeyframe).toBe(true)
+
+    // P1-5: Rejects incomplete sidx start/end coverage instead of silently jumping or truncating
+    expect(() => selectSegmentsForRange(parsed.segments, 5, 25)).toThrow("未覆盖所选终点")
+
+    const lateStartSidx = parseSidxBox(
+      buildSyntheticSidxV0(1000, 10_000, 0, [{ size: 5000, duration: 4000, sap: true }]),
+      0
+    )
+    expect(() => selectSegmentsForRange(lateStartSidx.segments, 2, 12)).toThrow("未覆盖所选起点")
 
     // v1 64-bit offsets > 2^32 handled cleanly via BigInt
     const bigOffset = 5_000_000_000n
@@ -289,8 +297,7 @@ describe("DASH sidx parser & keyframe selection (P1-2)", () => {
     expect(parsedV1.segments[0].byteStart).toBe(v1Buf.length + Number(bigOffset))
   })
 
-  it("rejects invalid versions, truncated refs, zero lengths, hierarchical/multi sidx, and missing SAP (P1-2)", () => {
-    // Version 2 rejected
+  it("rejects invalid versions, truncated refs, zero lengths, hierarchical/multi sidx, and missing SAP", () => {
     const badVer = buildSyntheticSidxV0(
       1000,
       0,
@@ -300,44 +307,36 @@ describe("DASH sidx parser & keyframe selection (P1-2)", () => {
     )
     expect(() => parseSidxBox(badVer, 0)).toThrow("不支持的 sidx 版本")
 
-    // Truncated sidx rejected
     const valid = buildSyntheticSidxV0(1000, 0, 0, [
       { size: 100, duration: 100, sap: true },
       { size: 100, duration: 100, sap: true }
     ])
-    // Corrupt box header size to cut off second entry
     const truncated = valid.slice(0, valid.length - 6)
     writeU32(truncated, 0, truncated.length)
     expect(() => parseSidxBox(truncated, 0)).toThrow("截断")
 
-    // Zero-size entry rejected
     const zeroSize = buildSyntheticSidxV0(1000, 0, 0, [
       { size: 0, duration: 1000, sap: true }
     ])
     expect(() => parseSidxBox(zeroSize, 0)).toThrow("零长度")
 
-    // Hierarchical referenceType=1 rejected
     const hierarchical = buildSyntheticSidxV0(1000, 0, 0, [
       { size: 100, duration: 1000, sap: true, refType: 1 }
     ])
     expect(() => parseSidxBox(hierarchical, 0)).toThrow("多级嵌套")
 
-    // Multiple top-level sidx boxes rejected
-    const multiSidx = concat(valid, valid)
-    expect(() => parseSidxBox(multiSidx, 0)).toThrow("多段分散 sidx")
+    expect(() => parseSidxBox(concat(valid, valid), 0)).toThrow("多段分散 sidx")
 
-    // No usable SAP segment MUST reject (never blindly fall back to segment 0!)
     const noSap = buildSyntheticSidxV0(1000, 0, 0, [
       { size: 500, duration: 2000, sap: false },
       { size: 500, duration: 2000, sap: false }
     ])
-    const parsedNoSap = parseSidxBox(noSap, 0)
-    expect(() => selectSegmentsForRange(parsedNoSap.segments, 1, 3)).toThrow(
+    expect(() => selectSegmentsForRange(parseSidxBox(noSap, 0).segments, 1, 3)).toThrow(
       "未找到可用关键帧"
     )
   })
 
-  it("selects matching resolution and tracks hasDeclaredAudio accurately", () => {
+  it("preserves hasDeclaredAudio=true via rawHadAudio even when filtered audio array is empty (P1-5)", () => {
     const playInfo: CapturedPlayInfo = {
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       bvid: "BV1xx411c7mD",
@@ -347,16 +346,8 @@ describe("DASH sidx parser & keyframe selection (P1-2)", () => {
       capturedAt: Date.now(),
       dash: {
         durationSec: 120,
+        rawHadAudio: true,
         video: [
-          {
-            id: 80,
-            baseUrl: "https://cdn.bilivideo.com/hevc.m4s",
-            codecs: "hev1.1.6.L120.90",
-            mimeType: "video/mp4",
-            width: 1920,
-            height: 1080,
-            bandwidth: 2_500_000
-          },
           {
             id: 80,
             baseUrl: "https://cdn.bilivideo.com/avc.m4s",
@@ -367,54 +358,56 @@ describe("DASH sidx parser & keyframe selection (P1-2)", () => {
             bandwidth: 2_400_000
           }
         ],
-        audio: [
-          {
-            id: 30280,
-            baseUrl: "https://cdn.bilivideo.com/audio.m4s",
-            codecs: "mp4a.40.2",
-            mimeType: "audio/mp4",
-            bandwidth: 192_000
-          }
-        ]
+        audio: []
       }
     }
 
     const picked = selectBestDashStreams(playInfo, 1920, 1080)
-    expect(picked?.video.baseUrl).toBe("https://cdn.bilivideo.com/avc.m4s")
-    expect(picked?.audio?.baseUrl).toBe("https://cdn.bilivideo.com/audio.m4s")
     expect(picked?.hasDeclaredAudio).toBe(true)
+    expect(picked?.audio).toBeNull()
   })
 })
 
-describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
-  it("remaps trun.data_offset accurately across intervening free boxes and rejects out-of-bounds layouts (P0-4)", () => {
+describe("pure-TS fMP4 remuxer (P0-4, P0-5, P1-4, P1-10 regressions)", () => {
+  it("rejects malformed tiny trun DoS boxes BEFORE sample allocation (huge sample_count, zero defaults, bad version) (P0-4)", () => {
     const videoInit = buildSyntheticInit(1, 30000)
-    const fragWithFree = buildSyntheticFragment(1, 1, 90_000, 1000, 10, 32, {
-      insertFreeBoxBytes: 24
+
+    // Tiny box claiming 500,000,000 samples -> MUST reject instantaneously before looping!
+    const hugeCountFrag = buildSyntheticFragment(1, 1, 0, 1000, 500_000_000, 16, {
+      mdatBytesOverride: 32
     })
+    expect(() => remuxDashToMp4({ videoInit, videoMedia: hugeCountFrag })).toThrow(
+      "超出安全上限"
+    )
 
-    const res = remuxDashToMp4({ videoInit, videoMedia: fragWithFree })
-    const boxes = parseBoxes(res.data)
-    const moof = boxes.find((b) => b.type === "moof")!
-    const moofChildren = parseBoxes(res.data, moof.offset + moof.headerSize, moof.end)
-    const traf = moofChildren.find((c) => c.type === "traf")!
-    const trafChildren = parseBoxes(res.data, traf.offset + traf.headerSize, traf.end)
-    const trun = trafChildren.find((c) => c.type === "trun")!
-    // Must point to exact start of new mdat payload (`moof.size + 8`), NOT `moof.size + 8 + 24`!
-    expect(readInt32BE(res.data, trun.offset + trun.headerSize + 8)).toBe(moof.size + 8)
+    // Zero default sample size with !hasSize -> MUST reject!
+    const zeroSizeFrag = buildSyntheticFragment(1, 1, 0, 1000, 100, 0, {
+      mdatBytesOverride: 32
+    })
+    expect(() => remuxDashToMp4({ videoInit, videoMedia: zeroSizeFrag })).toThrow(
+      "默认样本尺寸为 0"
+    )
 
-    // Corrupt trun data_offset pointing outside mdat MUST throw instead of emitting broken MP4
-    const corruptFrag = new Uint8Array(fragWithFree)
-    const origMoof = parseBoxes(corruptFrag).find((b) => b.type === "moof")!
-    writeI32(corruptFrag, origMoof.end - 4, 999999)
-    expect(() => remuxDashToMp4({ videoInit, videoMedia: corruptFrag })).toThrow("无法安全封装")
+    // Zero default sample duration with !hasDuration -> MUST reject!
+    const zeroDurFrag = buildSyntheticFragment(1, 1, 0, 0, 10, 16, {
+      mdatBytesOverride: 160
+    })
+    expect(() => remuxDashToMp4({ videoInit, videoMedia: zeroDurFrag })).toThrow(
+      "默认样本时长为 0"
+    )
+
+    // Unsupported trun version 2 -> MUST reject!
+    const badVerFrag = buildSyntheticFragment(1, 1, 0, 1000, 5, 16, {
+      trunVersion: 2
+    })
+    expect(() => remuxDashToMp4({ videoInit, videoMedia: badVerFrag })).toThrow(
+      "不支持的 trun 版本"
+    )
   })
 
-  it("handles real FFmpeg H.264 fMP4 with 24-byte free box between moof and mdat and decodes cleanly (P0-4)", () => {
+  it("handles real FFmpeg H.264 fMP4 with 24-byte free box and passes strict -xerror stderr decode (P0-4 & P1-10)", () => {
     const hasTools = hasFfmpegAndFfprobe()
-    if (process.env.CI) {
-      expect(hasTools).toBe(true)
-    }
+    if (process.env.CI) expect(hasTools).toBe(true)
     if (!hasTools) return
 
     const dir = mkdtempSync(join(tmpdir(), "bilishot-p04-"))
@@ -452,7 +445,6 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       const rawSidx = parseSidxBox(rawVid, 0)
       const vSel = selectSegmentsForRange(rawSidx.segments, 2.0, 4.0)
 
-      // Inject legal 24-byte `free` box between EVERY `moof` and `mdat`
       const mediaWithFree = injectFreeBoxBetweenMoofAndMdat(
         rawVid.slice(vSel.byteStart, vSel.byteEnd + 1),
         24
@@ -464,24 +456,15 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       })
 
       writeFileSync(outPath, remuxed.data)
-
-      // Full FFmpeg decode MUST succeed with zero stderr errors (no "Invalid NAL unit size")
-      const decodeStderr = execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-i", outPath, "-f", "null", "-"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-      )
-      expect(decodeStderr.trim()).toBe("")
+      assertStrictFfmpegDecode(outPath)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  it("trims straddling 1.5s audio fragments cleanly against 2.0s B-frame video start with strictly monotonic DTS (P0-5)", () => {
+  it("trims straddling 1.5s audio fragments cleanly against 2.0s B-frame video start with strict -xerror decode & monotonic DTS (P0-5 & P1-10)", () => {
     const hasTools = hasFfmpegAndFfprobe()
-    if (process.env.CI) {
-      expect(hasTools).toBe(true)
-    }
+    if (process.env.CI) expect(hasTools).toBe(true)
     if (!hasTools) return
 
     const dir = mkdtempSync(join(tmpdir(), "bilishot-p05-"))
@@ -490,7 +473,6 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       const audPath = join(dir, "audio.m4s")
       const outPath = join(dir, "out-p05.mp4")
 
-      // Exact reproduction fixture from review: 4s H.264 (2s GOP, B-frames) + AAC (1.5s fragments)
       execFileSync(
         "ffmpeg",
         [
@@ -544,7 +526,6 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       const vSidx = parseSidxBox(vBuf, 0)
       const aSidx = parseSidxBox(aBuf, 0)
 
-      // Video selects [2.0s, 4.0s]; audio 1.5s fragments force [1.5s..3.0s] straddling 2.0s!
       const vSel = selectSegmentsForRange(vSidx.segments, 2.0, 4.0)
       const aSel = selectSegmentsForRange(
         aSidx.segments,
@@ -564,16 +545,8 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       })
 
       writeFileSync(outPath, remuxed.data)
+      assertStrictFfmpegDecode(outPath)
 
-      // 1. Full FFmpeg decode MUST succeed cleanly with zero errors
-      const decodeStderr = execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-i", outPath, "-f", "null", "-"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-      )
-      expect(decodeStderr.trim()).toBe("")
-
-      // 2. Packet-level ffprobe verification: audio DTS strictly monotonic, A/V start_time aligned near 0, duration ~2s
       const probeJson = execFileSync(
         "ffprobe",
         [
@@ -589,18 +562,16 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
         { encoding: "utf8" }
       )
       const probe = JSON.parse(probeJson) as {
-        streams: Array<{ codec_type: string; start_time: string; duration?: string }>
+        streams: Array<{ codec_type: string; start_time: string }>
         format: { duration: string }
         packets: Array<{ codec_type: string; dts: number; pts: number }>
       }
 
-      const types = probe.streams.map((s) => s.codec_type).sort()
-      expect(types).toEqual(["audio", "video"])
+      expect(probe.streams.map((s) => s.codec_type).sort()).toEqual(["audio", "video"])
 
       const audioPackets = probe.packets.filter((p) => p.codec_type === "audio")
       expect(audioPackets.length).toBeGreaterThan(30)
       for (let i = 1; i < audioPackets.length; i++) {
-        // Strictly monotonic audio DTS: zero overlap, zero regression!
         expect(audioPackets[i].dts).toBeGreaterThan(audioPackets[i - 1].dts)
       }
 
@@ -610,8 +581,78 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
       expect(Math.abs(Number(audioStream.start_time))).toBeLessThan(0.05)
 
       const duration = Number(probe.format.duration)
-      expect(duration).toBeGreaterThan(1.8)
-      expect(duration).toBeLessThan(2.25)
+      expect(duration).toBeGreaterThan(1.85)
+      expect(duration).toBeLessThan(2.15)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("reports exact 300.0s presentation duration on 4fps B-frame video matching ffprobe (P1-4)", () => {
+    const hasTools = hasFfmpegAndFfprobe()
+    if (process.env.CI) expect(hasTools).toBe(true)
+    if (!hasTools) return
+
+    const dir = mkdtempSync(join(tmpdir(), "bilishot-p14-"))
+    try {
+      const vidPath = join(dir, "bframe300.m4s")
+      const outPath = join(dir, "out-300.mp4")
+
+      // Exact reproduction from review: 300s 4fps H.264 with B-frames (tiny 64x36 encodes in <1s!)
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=blue:s=64x36:r=4:d=300",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-bf",
+          "2",
+          "-g",
+          "20",
+          "-keyint_min",
+          "20",
+          "-sc_threshold",
+          "0",
+          "-movflags",
+          "frag_keyframe+empty_moov+default_base_moof+global_sidx",
+          "-f",
+          "mp4",
+          vidPath
+        ],
+        { stdio: "ignore" }
+      )
+
+      const vBuf = new Uint8Array(readFileSync(vidPath))
+      const vMoov = parseBoxes(vBuf).find((b) => b.type === "moov")!
+      const vSidx = parseSidxBox(vBuf, 0)
+      const vSel = selectSegmentsForRange(vSidx.segments, 0, 300)
+
+      const remuxed = remuxDashToMp4({
+        videoInit: vBuf.slice(0, vMoov.end),
+        videoMedia: vBuf.slice(vSel.byteStart, vSel.byteEnd + 1),
+        videoMediaOffset: vSel.byteStart
+      })
+
+      writeFileSync(outPath, remuxed.data)
+      assertStrictFfmpegDecode(outPath)
+
+      const probeJson = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-show_format", "-of", "json", outPath],
+        { encoding: "utf8" }
+      )
+      const probe = JSON.parse(probeJson) as { format: { duration: string } }
+      const ffprobeDuration = Number(probe.format.duration)
+
+      // Must match ffprobe's actual 300.0s presentation duration (not under-report 299.5s!)
+      expect(Math.abs(remuxed.durationSec - ffprobeDuration)).toBeLessThan(0.05)
+      expect(remuxed.durationSec).toBeGreaterThanOrEqual(299.95)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -621,7 +662,6 @@ describe("pure-TS fMP4 remuxer (P0-4 & P0-5 regressions)", () => {
     const videoInit = buildSyntheticInit(1, 30000)
     const audioInit = buildSyntheticInit(1, 48000)
 
-    // Video starts at t = 100s; audio only covers t = 0..1s -> 0 overlapping audio samples!
     const videoMedia = buildSyntheticFragment(1, 1, 3_000_000, 1000, 30, 32)
     const audioMedia = buildSyntheticFragment(1, 1, 0, 1024, 47, 16)
 

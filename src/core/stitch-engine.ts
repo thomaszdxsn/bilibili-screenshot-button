@@ -335,6 +335,74 @@ export interface RenderedStitchResult {
 }
 
 /**
+ * Renders a single frame's exact cropped + subtitle-burned slice onto `targetCanvas` using
+ * the exact same `resolveFrameCropRange` + `drawSubtitleOverlay` math as `renderStitchedCanvas`.
+ * Guarantees 100% WYSIWYG parity between the interactive workbench and the final exported image (P1-9).
+ */
+export async function renderSingleFrameSliceToCanvas(
+  frame: StitchFrame,
+  config: StitchConfig,
+  targetCanvas: HTMLCanvasElement,
+  maxWidth = 720,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return
+  const range = resolveFrameCropRange(frame, config)
+  const srcY = clampNumber(
+    Math.round((frame.height * range.topPct) / 100),
+    0,
+    Math.max(0, frame.height - 1)
+  )
+  const srcBottom = clampNumber(
+    Math.round((frame.height * range.bottomPct) / 100),
+    srcY + 1,
+    frame.height
+  )
+  const srcH = Math.max(1, srcBottom - srcY)
+  const destW = Math.max(1, Math.min(maxWidth, frame.width))
+  const destH = Math.max(1, Math.round((srcH * destW) / frame.width))
+
+  const decoded = await decodeFrameBlob(frame)
+  try {
+    if (signal?.aborted) return
+    targetCanvas.width = destW
+    targetCanvas.height = destH
+    const ctx = targetCanvas.getContext("2d")
+    if (!ctx) return
+
+    const shouldBurnSubtitle =
+      config.burnExternalSubtitles &&
+      frame.subtitleEnabled &&
+      frame.subtitleText.trim().length > 0
+
+    if (shouldBurnSubtitle) {
+      const scratch = document.createElement("canvas")
+      scratch.width = frame.width
+      scratch.height = frame.height
+      const sCtx = scratch.getContext("2d")
+      if (sCtx) {
+        sCtx.drawImage(decoded.source, 0, 0, frame.width, frame.height)
+        drawSubtitleOverlay(
+          sCtx,
+          frame.width,
+          frame.height,
+          frame.subtitleText,
+          config.subtitleStyle
+        )
+        ctx.drawImage(scratch, 0, srcY, frame.width, srcH, 0, 0, destW, destH)
+        scratch.width = 0
+        scratch.height = 0
+        return
+      }
+    }
+
+    ctx.drawImage(decoded.source, 0, srcY, frame.width, srcH, 0, 0, destW, destH)
+  } finally {
+    decoded.dispose()
+  }
+}
+
+/**
  * Renders the stitched long image sequentially — decoding and disposing one frame at a time
  * (`ImageBitmap.close()`) so peak RAM stays tiny even for 20×4K queues, and respecting
  * cancellation (`AbortSignal`) for single-flight preview rendering.

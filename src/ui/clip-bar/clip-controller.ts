@@ -21,12 +21,34 @@ import { recordVideoClipToWebm } from "../../core/clipper/recorder-clipper"
 import { selectBestDashStreams } from "../../core/clipper/sidx-parser"
 import type { CapturedPlayInfo, ClipProgress } from "../../core/clipper/types"
 
+export interface MediaIdentitySnapshot {
+  videoEl: HTMLVideoElement | null
+  href: string
+  videoKey: string
+  bvid: string
+  cid?: number
+  routeGeneration: number
+}
+
 export interface ClipControllerDeps {
   getVideo: () => HTMLVideoElement | null
+  getMediaSnapshot: () => MediaIdentitySnapshot
   getOverlayRoot: () => ShadowRoot
   getPlayInfo: () => CapturedPlayInfo | null
   isDrmDetected: () => boolean
   showToast: (message: string, variant?: "success" | "info" | "error") => void
+}
+
+function isSameMediaSnapshot(
+  a: MediaIdentitySnapshot,
+  b: MediaIdentitySnapshot
+): boolean {
+  if (!a.videoEl || a.videoEl !== b.videoEl) return false
+  if (a.videoKey !== b.videoKey) return false
+  if (a.routeGeneration !== b.routeGeneration) return false
+  if (a.bvid.toLowerCase() !== b.bvid.toLowerCase()) return false
+  if (a.cid !== undefined && b.cid !== undefined && a.cid !== b.cid) return false
+  return true
 }
 
 export class ClipBarController {
@@ -36,7 +58,7 @@ export class ClipBarController {
   private busy = false
   private jobGeneration = 0
   private activeJobController: AbortController | null = null
-  private awaitingPermission = false
+  private activePermissionWaiterId: string | null = null
   private barEl: HTMLDivElement | null = null
   private progress: ClipProgress | null = null
   private fallbackHint: string | null = null
@@ -137,9 +159,10 @@ export class ClipBarController {
     if (!video) return
     this.startSec = Math.max(0, Math.floor(video.currentTime))
     if (this.endSec <= this.startSec) {
-      const dur = Number.isFinite(video.duration) && video.duration > 0
-        ? video.duration
-        : this.startSec + 15
+      const dur =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : this.startSec + 15
       this.endSec = Math.min(dur, this.startSec + 15)
     }
     this.render()
@@ -149,9 +172,10 @@ export class ClipBarController {
     if (this.busy) return
     const video = this.deps.getVideo()
     if (!video) return
-    const dur = Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : Number.POSITIVE_INFINITY
+    const dur =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : Number.POSITIVE_INFINITY
     const cur = Math.min(dur, Math.max(0, Math.ceil(video.currentTime)))
     this.endSec = cur
     if (this.endSec <= this.startSec) {
@@ -164,10 +188,29 @@ export class ClipBarController {
     this.close()
   }
 
+  private isPlayInfoBoundToSnapshot(
+    playInfo: CapturedPlayInfo | null,
+    snapshot: MediaIdentitySnapshot
+  ): playInfo is CapturedPlayInfo {
+    if (!playInfo) return false
+    if (playInfo.routeGeneration !== snapshot.routeGeneration) return false
+    // P0-2: Whenever page has a BV ID, playInfo MUST carry the exact matching BV ID!
+    if (snapshot.bvid) {
+      if (!playInfo.bvid || playInfo.bvid.toLowerCase() !== snapshot.bvid.toLowerCase()) {
+        return false
+      }
+    }
+    if (snapshot.cid !== undefined && playInfo.cid !== undefined && playInfo.cid !== snapshot.cid) {
+      return false
+    }
+    return true
+  }
+
   private hasUsableDash(): boolean {
+    const snapshot = this.deps.getMediaSnapshot()
     const playInfo = this.deps.getPlayInfo()
-    const video = this.deps.getVideo()
-    if (!playInfo || !video) return false
+    const video = snapshot.videoEl
+    if (!video || !this.isPlayInfoBoundToSnapshot(playInfo, snapshot)) return false
     const selected = selectBestDashStreams(playInfo, video.videoWidth, video.videoHeight)
     if (!selected) return false
     if (selected.hasDeclaredAudio && !selected.audio) return false
@@ -177,7 +220,7 @@ export class ClipBarController {
   private getStreamQualityLabel(): string {
     const video = this.deps.getVideo()
     const playInfo = this.deps.getPlayInfo()
-    if (this.preferredEngine === "recorder") {
+    if (this.preferredEngine === "recorder" || !this.hasUsableDash()) {
       return "本地播放录制 (WebM)"
     }
     if (playInfo && video) {
@@ -194,19 +237,23 @@ export class ClipBarController {
     return "本地播放录制 (WebM)"
   }
 
-  private isJobOwner(gen: number, controller: AbortController): boolean {
-    return (
-      gen === this.jobGeneration &&
-      this.activeJobController === controller &&
-      !controller.signal.aborted
-    )
+  private isJobOwner(
+    gen: number,
+    controller: AbortController,
+    initialSnapshot: MediaIdentitySnapshot
+  ): boolean {
+    if (gen !== this.jobGeneration || this.activeJobController !== controller || controller.signal.aborted) {
+      return false
+    }
+    return isSameMediaSnapshot(initialSnapshot, this.deps.getMediaSnapshot())
   }
 
   private cancelActiveJob(): void {
     this.jobGeneration++
-    if (this.awaitingPermission) {
-      this.awaitingPermission = false
-      cancelPendingClipPermissions()
+    if (this.activePermissionWaiterId) {
+      const wid = this.activePermissionWaiterId
+      this.activePermissionWaiterId = null
+      cancelPendingClipPermissions(wid)
     }
     if (this.activeJobController) {
       this.activeJobController.abort()
@@ -241,7 +288,8 @@ export class ClipBarController {
       return
     }
 
-    const video = this.deps.getVideo()
+    const initialSnapshot = this.deps.getMediaSnapshot()
+    const video = initialSnapshot.videoEl
     if (!video) {
       this.deps.showToast("未找到视频播放器", "error")
       return
@@ -255,6 +303,7 @@ export class ClipBarController {
 
     const myGen = ++this.jobGeneration
     const controller = new AbortController()
+    const waiterId = `w_${myGen}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.activeJobController = controller
     this.busy = true
     this.fallbackHint = null
@@ -265,8 +314,8 @@ export class ClipBarController {
     try {
       if (!useRecorder) {
         const playInfo = this.deps.getPlayInfo()
-        if (!playInfo) {
-          throw new Error("未获取到当前视频的 DASH 播放流，请切换本地录制模式")
+        if (!this.isPlayInfoBoundToSnapshot(playInfo, initialSnapshot)) {
+          throw new Error("当前播放流尚未与页面视频完成绑定，请切换本地录制模式或刷新后重试")
         }
 
         this.progress = {
@@ -276,10 +325,10 @@ export class ClipBarController {
         }
         this.render()
 
-        this.awaitingPermission = true
+        this.activePermissionWaiterId = waiterId
         let perm = await checkClipPermissions()
-        this.awaitingPermission = false
-        if (!this.isJobOwner(myGen, controller)) return
+        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+        this.activePermissionWaiterId = null
 
         if (!perm.granted) {
           this.progress = {
@@ -288,13 +337,13 @@ export class ClipBarController {
             message: "请在弹出窗口中确认按需授权（仅用于拉取选中片段）..."
           }
           this.render()
-          this.awaitingPermission = true
-          perm = await requestClipPermissions()
-          this.awaitingPermission = false
-          if (!this.isJobOwner(myGen, controller)) return
+          this.activePermissionWaiterId = waiterId
+          perm = await requestClipPermissions(waiterId)
+          if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+          this.activePermissionWaiterId = null
         }
 
-        // Re-check compliance after async permission dialog in case page navigated or DRM triggered
+        // Re-verify compliance & identical media snapshot after async permission dialog (P1-2)
         const postPermCompliance = this.getComplianceStatus()
         if (!postPermCompliance.allowed) {
           this.deps.showToast(postPermCompliance.reason ?? "当前页面已不再允许切片", "info")
@@ -317,13 +366,13 @@ export class ClipBarController {
           endSec: this.endSec,
           signal: controller.signal,
           onProgress: (p) => {
-            if (!this.isJobOwner(myGen, controller)) return
+            if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
             this.progress = p
             this.render()
           }
         })
 
-        if (!this.isJobOwner(myGen, controller)) return
+        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
 
         const meta = getVideoMetadata()
         const filename = buildClipFilename(
@@ -346,13 +395,13 @@ export class ClipBarController {
           endSec: this.endSec,
           signal: controller.signal,
           onProgress: (p) => {
-            if (!this.isJobOwner(myGen, controller)) return
+            if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
             this.progress = p
             this.render()
           }
         })
 
-        if (!this.isJobOwner(myGen, controller)) return
+        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
 
         const meta = getVideoMetadata()
         const filename = buildClipFilename(
@@ -370,7 +419,7 @@ export class ClipBarController {
         )
       }
     } catch (err) {
-      if (!this.isJobOwner(myGen, controller)) return
+      if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
       if (err instanceof DOMException && err.name === "AbortError") {
         this.deps.showToast("已取消片段截取", "info")
       } else {
@@ -383,9 +432,11 @@ export class ClipBarController {
         }
       }
     } finally {
-      // Only the owning job generation may clear shared busy/controller state!
+      // Only the owning job generation may clear shared busy/controller/waiter state (P1-3)
       if (myGen === this.jobGeneration && this.activeJobController === controller) {
-        this.awaitingPermission = false
+        if (this.activePermissionWaiterId === waiterId) {
+          this.activePermissionWaiterId = null
+        }
         this.busy = false
         this.activeJobController = null
         this.progress = null
@@ -394,10 +445,6 @@ export class ClipBarController {
     }
   }
 
-  /**
-   * 100% DOM-safe rendering (zero `innerHTML` with dynamic data — prevents any HTML/XSS injection
-   * from untrusted MAIN-world stream metadata or server error strings).
-   */
   private render(): void {
     const root = this.deps.getOverlayRoot()
     if (!this.open) {
@@ -429,7 +476,6 @@ export class ClipBarController {
 
     this.barEl.replaceChildren()
 
-    // Header
     const head = document.createElement("div")
     head.className = "bs-clip-head"
 
@@ -460,7 +506,6 @@ export class ClipBarController {
     headRight.append(streamBadge, closeBtn)
     head.append(titleSpan, headRight)
 
-    // Points row
     const points = document.createElement("div")
     points.className = "bs-clip-points"
 
@@ -536,12 +581,23 @@ export class ClipBarController {
     arrow.textContent = "──▶"
 
     points.append(
-      buildPointGroup("起点 A", this.startSec, "start", "设为当前 [", "设为当前播放时间 (快捷键 [)"),
+      buildPointGroup(
+        "起点 A",
+        this.startSec,
+        "start",
+        "设为当前 [",
+        "设为当前播放时间 (快捷键 [)"
+      ),
       arrow,
-      buildPointGroup("终点 B", this.endSec, "end", "设为当前 ]", "设为当前播放时间 (快捷键 ])")
+      buildPointGroup(
+        "终点 B",
+        this.endSec,
+        "end",
+        "设为当前 ]",
+        "设为当前播放时间 (快捷键 ])"
+      )
     )
 
-    // Footer row
     const foot = document.createElement("div")
     foot.className = "bs-clip-foot"
 
@@ -598,6 +654,8 @@ export class ClipBarController {
         : "💾 保存片段 (MP4)"
       exportBtn.disabled = !validation.valid
       exportBtn.addEventListener("click", (e) => {
+        // P0-2: Privileged export entrypoint strictly requires a trusted user gesture
+        if (!e.isTrusted) return
         e.stopPropagation()
         void this.startExport(false)
       })
@@ -607,7 +665,6 @@ export class ClipBarController {
     foot.append(statusDiv, actionsDiv)
     this.barEl.append(head, points, foot)
 
-    // Progress bar (strictly DOM-safe textContent + clamped numeric width)
     if (this.progress) {
       const progDiv = document.createElement("div")
       progDiv.className = "bs-clip-progress"
@@ -626,7 +683,6 @@ export class ClipBarController {
       this.barEl.appendChild(progDiv)
     }
 
-    // Fallback hint (strictly DOM-safe textContent!)
     if (this.fallbackHint) {
       const fbDiv = document.createElement("div")
       fbDiv.className = "bs-clip-fallback"
@@ -637,6 +693,7 @@ export class ClipBarController {
       fbBtn.className = "bs-step-btn accent"
       fbBtn.textContent = "使用本地录制 (WebM)"
       fbBtn.addEventListener("click", (e) => {
+        if (!e.isTrusted) return
         e.stopPropagation()
         void this.startExport(true)
       })

@@ -17,6 +17,7 @@ import type {
 
 const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per chunk (under 4 MiB server cap)
 const FALLBACK_HEADER_PROBE_END = 65535
+const FETCH_RANGE_TIMEOUT_MS = 30_000 // P0-1: Bounded deadline prevents indefinite hang
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const binary = atob(base64)
@@ -57,23 +58,32 @@ export async function checkClipPermissions(): Promise<ClipPermissionStatus> {
   })
 }
 
-export async function requestClipPermissions(): Promise<ClipPermissionStatus> {
+export async function requestClipPermissions(
+  waiterId: string
+): Promise<ClipPermissionStatus> {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "BILISHOT_REQUEST_CLIP_PERMISSIONS" }, (res) => {
-      if (chrome.runtime.lastError) {
-        resolve({ granted: false, reason: chrome.runtime.lastError.message })
-        return
+    chrome.runtime.sendMessage(
+      { type: "BILISHOT_REQUEST_CLIP_PERMISSIONS", waiterId },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ granted: false, reason: chrome.runtime.lastError.message })
+          return
+        }
+        resolve({ granted: Boolean(res?.granted), reason: res?.reason })
       }
-      resolve({ granted: Boolean(res?.granted), reason: res?.reason })
-    })
+    )
   })
 }
 
-export function cancelPendingClipPermissions(): void {
+export function cancelPendingClipPermissions(waiterId: string): void {
+  if (!waiterId) return
   try {
-    chrome.runtime.sendMessage({ type: "BILISHOT_CANCEL_CLIP_PERMISSIONS" }, () => {
-      void chrome.runtime.lastError
-    })
+    chrome.runtime.sendMessage(
+      { type: "BILISHOT_CANCEL_CLIP_PERMISSIONS", waiterId },
+      () => {
+        void chrome.runtime.lastError
+      }
+    )
   } catch {
     // ignore
   }
@@ -86,28 +96,46 @@ class ClipFetchSession {
     string,
     {
       chunks: Uint8Array[]
+      timer: number
       resolve: (data: Uint8Array) => void
       reject: (err: Error) => void
     }
   >()
   private closed = false
 
-  constructor() {
+  constructor(allowedUrls: readonly string[]) {
     this.jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     this.port = chrome.runtime.connect({ name: "bilishot-clip-fetch" })
-    this.port.postMessage({ type: "START_JOB", jobId: this.jobId })
+    this.port.postMessage({
+      type: "START_JOB",
+      jobId: this.jobId,
+      allowedUrls: [...allowedUrls]
+    })
 
     this.port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== "object") return
-      const req = this.pending.get(String(msg.requestId || ""))
+      const reqId = String(msg.requestId || "")
+      if (msg.type === "ERROR" && !reqId) {
+        // Session-level error (e.g. START_JOB rejected): fail all pending requests immediately
+        const err = new Error(typeof msg.error === "string" ? msg.error : "切片会话启动失败")
+        for (const req of this.pending.values()) {
+          window.clearTimeout(req.timer)
+          req.reject(err)
+        }
+        this.pending.clear()
+        return
+      }
+      const req = this.pending.get(reqId)
       if (!req) return
       if (msg.type === "CHUNK" && typeof msg.data === "string") {
         req.chunks.push(base64ToUint8Array(msg.data))
       } else if (msg.type === "DONE") {
-        this.pending.delete(String(msg.requestId))
+        window.clearTimeout(req.timer)
+        this.pending.delete(reqId)
         req.resolve(concatUint8Arrays(req.chunks))
       } else if (msg.type === "ERROR") {
-        this.pending.delete(String(msg.requestId))
+        window.clearTimeout(req.timer)
+        this.pending.delete(reqId)
         req.reject(new Error(typeof msg.error === "string" ? msg.error : "CDN 分片拉取失败"))
       }
     })
@@ -116,6 +144,7 @@ class ClipFetchSession {
       this.closed = true
       const err = new Error(chrome.runtime.lastError?.message || "后台拉取通道断开")
       for (const req of this.pending.values()) {
+        window.clearTimeout(req.timer)
         req.reject(err)
       }
       this.pending.clear()
@@ -126,7 +155,8 @@ class ClipFetchSession {
     url: string,
     start: number,
     end: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    options: { allowEofShortening?: boolean } = {}
   ): Promise<Uint8Array> {
     if (signal.aborted) {
       return Promise.reject(new DOMException("已取消片段截取", "AbortError"))
@@ -138,10 +168,12 @@ class ClipFetchSession {
     return new Promise((resolve, reject) => {
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 
-      const onAbort = () => {
+      const cancelAndReject = (err: Error) => {
         const active = this.pending.get(requestId)
         if (!active) return
+        window.clearTimeout(active.timer)
         this.pending.delete(requestId)
+        signal.removeEventListener("abort", onAbort)
         if (!this.closed) {
           try {
             this.port.postMessage({ type: "CANCEL", requestId })
@@ -149,13 +181,21 @@ class ClipFetchSession {
             // ignore
           }
         }
-        reject(new DOMException("已取消片段截取", "AbortError"))
+        reject(err)
       }
+
+      const onAbort = () =>
+        cancelAndReject(new DOMException("已取消片段截取", "AbortError"))
+
+      const timer = window.setTimeout(() => {
+        cancelAndReject(new Error("分片拉取超时，请重试或切换本地录制模式"))
+      }, FETCH_RANGE_TIMEOUT_MS)
 
       signal.addEventListener("abort", onAbort, { once: true })
 
       this.pending.set(requestId, {
         chunks: [],
+        timer,
         resolve: (data) => {
           signal.removeEventListener("abort", onAbort)
           resolve(data)
@@ -172,7 +212,8 @@ class ClipFetchSession {
         requestId,
         url,
         start,
-        end
+        end,
+        allowEofShortening: Boolean(options.allowEofShortening)
       })
     })
   }
@@ -180,12 +221,15 @@ class ClipFetchSession {
   public close(): void {
     if (this.closed) return
     this.closed = true
+    for (const req of this.pending.values()) {
+      window.clearTimeout(req.timer)
+    }
+    this.pending.clear()
     try {
       this.port.disconnect()
     } catch {
       // ignore
     }
-    this.pending.clear()
   }
 }
 
@@ -195,7 +239,8 @@ async function fetchStreamRangeChunked(
   start: number,
   end: number,
   signal: AbortSignal,
-  onBytes?: (fetchedBytes: number) => void
+  onBytes?: (fetchedBytes: number) => void,
+  allowEofShortening = false
 ): Promise<Uint8Array> {
   if (!stream.baseUrl) {
     throw new Error("未找到可用的视频流地址")
@@ -208,7 +253,9 @@ async function fetchStreamRangeChunked(
       throw new DOMException("已取消片段截取", "AbortError")
     }
     const chunkEnd = Math.min(end, cursor + CHUNK_SIZE_BYTES - 1)
-    const buf = await session.fetchRange(stream.baseUrl, cursor, chunkEnd, signal)
+    const buf = await session.fetchRange(stream.baseUrl, cursor, chunkEnd, signal, {
+      allowEofShortening
+    })
     parts.push(buf)
     onBytes?.(buf.byteLength)
     cursor = chunkEnd + 1
@@ -233,12 +280,15 @@ async function fetchInitAndSidx(
     return { initBytes, sidx }
   }
 
+  // Only the initial fallback probe (0..65535) is permitted to shorten at EOF
   const probe = await fetchStreamRangeChunked(
     session,
     stream,
     0,
     FALLBACK_HEADER_PROBE_END,
-    signal
+    signal,
+    undefined,
+    true
   )
   const boxes = parseBoxes(probe)
   const moov = boxes.find((b) => b.type === "moov")
@@ -251,10 +301,6 @@ async function fetchInitAndSidx(
   return { initBytes, sidx }
 }
 
-/**
- * Runs concurrent tasks with a shared abort controller so any single failure immediately
- * aborts sibling in-flight network requests instead of letting them continue wasting bandwidth.
- */
 async function raceFailFast<T extends readonly unknown[]>(
   tasks: { [K in keyof T]: (sig: AbortSignal) => Promise<T[K]> },
   parentSignal?: AbortSignal
@@ -298,12 +344,16 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
     throw new Error("未检测到可切片的 DASH 播放流，可切换至本地录制模式")
   }
 
-  // Never silently drop audio when the video has declared audio tracks
+  // P1-5: Never silently produce muted MP4 if raw media declared audio tracks
   if (streams.hasDeclaredAudio && !streams.audio) {
-    throw new Error("当前视频包含音轨但未匹配到有效音频流，请切换至本地录制模式")
+    throw new Error("当前视频声明包含音轨但未匹配到有效音频流，请切换至本地录制模式")
   }
 
-  const session = new ClipFetchSession()
+  // P0-2: Bind ONLY the selected 1-2 stream URLs to this job's background session
+  const boundUrls = streams.audio
+    ? [streams.video.baseUrl, streams.audio.baseUrl]
+    : [streams.video.baseUrl]
+  const session = new ClipFetchSession(boundUrls)
 
   try {
     onProgress?.({
@@ -330,9 +380,6 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
       { requireSap: true }
     )
 
-    // For audio, select segments covering videoSelection's exact keyframe-aligned span.
-    // The remuxer trims leading/trailing audio samples at sample granularity so straddling
-    // segments are aligned seamlessly without overlap or DTS regression.
     const audioSelection =
       audioHeader && streams.audio
         ? selectSegmentsForRange(
@@ -343,8 +390,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
           )
         : null
 
-    // P0-3: Enforce the 300-second compliance ceiling on the ACTUAL keyframe-aligned output timeline
-    // BEFORE downloading any media bytes!
+    // Enforce 300-second ceiling on actual keyframe-aligned span BEFORE fetching media bytes
     const actualVideoCheck = validateActualExportDuration(
       videoSelection.actualStartSec,
       videoSelection.actualEndSec
@@ -424,7 +470,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
       audioMediaOffset: audioSelection?.byteStart ?? 0
     })
 
-    // Final post-remux 300s duration assertion on actual muxed timeline
+    // P1-4: Post-mux 300s duration assertion using exact sample-level presentation span
     const muxedDurationCheck = validateActualExportDuration(0, remuxed.durationSec)
     if (!muxedDurationCheck.valid) {
       throw new Error(muxedDurationCheck.reason || "封装后的片段时长超过 5 分钟上限")

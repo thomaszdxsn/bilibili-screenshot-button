@@ -91,12 +91,17 @@ function getCurrentInitialStateIdentity(): { bvid: string; cid?: number } {
   const win = window as unknown as {
     __INITIAL_STATE__?: {
       bvid?: string
-      videoData?: { bvid?: string; cid?: number; pages?: Array<{ page?: number; cid?: number }> }
-      p?: number
+      videoData?: {
+        bvid?: string
+        cid?: number
+        pages?: Array<{ page?: number; cid?: number }>
+      }
     }
   }
   const st = win.__INITIAL_STATE__
-  if (!st || typeof st !== "object") return { bvid: extractBvidFromHref(window.location.href) }
+  if (!st || typeof st !== "object") {
+    return { bvid: extractBvidFromHref(window.location.href) }
+  }
   const bvid = st.bvid || st.videoData?.bvid || extractBvidFromHref(window.location.href)
   let cid = st.videoData?.cid
   try {
@@ -114,7 +119,6 @@ function getCurrentInitialStateIdentity(): { bvid: string; cid?: number } {
 
 function normalizeTrack(raw: RawDashTrack): DashStreamInfo | null {
   const baseUrl = raw.baseUrl || raw.base_url || ""
-  // Only forward allowlisted CDN HTTPS URLs; never broadcast unnecessary signed backup URLs
   if (!isAllowedCdnHttpsUrl(baseUrl)) return null
   const seg = raw.SegmentBase || raw.segment_base
   return {
@@ -161,6 +165,8 @@ function parsePlayinfoPayload(
         : 0
 
   if (dashRaw && Array.isArray(dashRaw.video) && dashRaw.video.length > 0) {
+    // Preserve whether raw media declared audio tracks BEFORE filtering invalid/unsupported entries (P1-5)
+    const rawHadAudio = Array.isArray(dashRaw.audio) && dashRaw.audio.length > 0
     const video = dashRaw.video
       .slice(0, 32)
       .map(normalizeTrack)
@@ -179,6 +185,7 @@ function parsePlayinfoPayload(
         isDrm,
         dash: {
           durationSec,
+          rawHadAudio,
           video,
           audio
         },
@@ -211,10 +218,9 @@ let initialPlayinfoConsumedForGen0 = false
 function publishPlayInfo(info: CapturedPlayInfo | null): void {
   if (!info) return
   if (!isBilibiliOrigin(window.location.origin)) return
-  // Drop stale responses whose route generation or BV no longer matches current page
   if (info.routeGeneration !== routeGeneration) return
   const currentBvid = extractBvidFromHref(window.location.href)
-  if (currentBvid && info.bvid && currentBvid.toLowerCase() !== info.bvid.toLowerCase()) {
+  if (currentBvid && (!info.bvid || currentBvid.toLowerCase() !== info.bvid.toLowerCase())) {
     return
   }
 
@@ -234,8 +240,6 @@ function publishPlayInfo(info: CapturedPlayInfo | null): void {
 }
 
 function inspectInitialWindowPlayinfo(): void {
-  // Only read SSR `window.__playinfo__` during the initial page load (routeGeneration === 0),
-  // because Bilibili does NOT overwrite `window.__playinfo__` on SPA navigations!
   if (routeGeneration !== 0) return
   const win = window as unknown as { __playinfo__?: RawPlayinfoEnvelope }
   if (!win.__playinfo__) return
@@ -279,17 +283,16 @@ function installNetworkObservers(): void {
   const origFetch = window.fetch
   if (typeof origFetch === "function") {
     window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
-      const url =
+      const reqUrl =
         typeof input === "string"
           ? input
           : input instanceof URL
             ? input.href
             : input?.url || ""
-      const isTarget = Boolean(url && isTrustedPublicPlayurlApi(url, window.location.href))
-      // Snapshot route context & query BV/CID at request INITIATION time
+      const isTarget = Boolean(reqUrl && isTrustedPublicPlayurlApi(reqUrl, window.location.href))
       const snapshotCtx: RouteContext | null = isTarget
         ? (() => {
-            const q = extractQueryIdentity(url)
+            const q = extractQueryIdentity(reqUrl)
             return {
               routeGeneration,
               href: window.location.href,
@@ -304,6 +307,10 @@ function installNetworkObservers(): void {
         promise
           .then((res) => {
             if (!res || !res.ok) return
+            // P1-2: Also verify final response URL after any redirect is exact trusted Bilibili playurl API
+            if (res.url && !isTrustedPublicPlayurlApi(res.url, window.location.href)) {
+              return
+            }
             return res
               .clone()
               .json()
@@ -353,16 +360,28 @@ function installNetworkObservers(): void {
   ) {
     const snapshotCtx = this.__bsCtx
     if (snapshotCtx) {
-      this.addEventListener("load", () => {
-        try {
-          if (this.status >= 200 && this.status < 300 && this.responseText) {
-            const json = JSON.parse(this.responseText) as RawPlayinfoEnvelope
-            publishPlayInfo(parsePlayinfoPayload(json, snapshotCtx))
+      // P1-2: Use `{ once: true }` so reused XHR instances never replay stale snapshotCtx,
+      // and verify final `this.responseURL` is also trusted Bilibili playurl API!
+      this.addEventListener(
+        "load",
+        () => {
+          try {
+            if (
+              this.responseURL &&
+              !isTrustedPublicPlayurlApi(this.responseURL, window.location.href)
+            ) {
+              return
+            }
+            if (this.status >= 200 && this.status < 300 && this.responseText) {
+              const json = JSON.parse(this.responseText) as RawPlayinfoEnvelope
+              publishPlayInfo(parsePlayinfoPayload(json, snapshotCtx))
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-      })
+        },
+        { once: true }
+      )
     }
     return origSend.call(this, body)
   }

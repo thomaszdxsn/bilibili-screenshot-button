@@ -26,7 +26,10 @@ import {
   type FilenameTemplate,
   type ImageFormat
 } from "../../shared/settings"
-import { ClipBarController } from "../../ui/clip-bar/clip-controller"
+import {
+  ClipBarController,
+  type MediaIdentitySnapshot
+} from "../../ui/clip-bar/clip-controller"
 import { StitchWorkbenchController } from "../../ui/stitch-drawer/stitch-controller"
 import { OVERLAY_SHADOW_CSS } from "./overlay-styles"
 
@@ -44,6 +47,7 @@ export class BiliShotPlayerController {
   private settings: BiliShotSettings = { ...DEFAULT_SETTINGS }
   private playInfo: CapturedPlayInfo | null = null
   private currentVideoKey = ""
+  private routeGeneration = 0
   private drmDetectedOnCurrentMedia = false
   private boundVideoEl: HTMLVideoElement | null = null
 
@@ -61,7 +65,6 @@ export class BiliShotPlayerController {
   private unsubscribeSettings: (() => void) | null = null
   private routePollTimer: number | null = null
 
-  // Bound event listeners for clean teardown in `destroy()`
   private readonly onWindowMessageBound = (e: MessageEvent) => this.handleWindowMessage(e)
   private readonly onFullscreenChangeBound = () => this.handleFullscreenChange()
   private readonly onDocumentClickBound = (e: MouseEvent) => this.handleDocumentClick(e)
@@ -82,6 +85,7 @@ export class BiliShotPlayerController {
 
     this.clipController = new ClipBarController({
       getVideo: () => this.findVideo(),
+      getMediaSnapshot: () => this.getMediaSnapshot(),
       getOverlayRoot: () => this.ensureOverlayRoot(),
       getPlayInfo: () => this.playInfo,
       isDrmDetected: () => this.drmDetectedOnCurrentMedia,
@@ -118,6 +122,22 @@ export class BiliShotPlayerController {
     )
   }
 
+  private getMediaSnapshot(): MediaIdentitySnapshot {
+    const href = window.location.href
+    const bvid =
+      extractBvidFromUrl(href) ||
+      new URLSearchParams(window.location.search).get("bvid") ||
+      ""
+    return {
+      videoEl: this.findVideo(),
+      href,
+      videoKey: getVideoKeyFromUrl(href),
+      bvid,
+      cid: this.playInfo?.cid,
+      routeGeneration: this.routeGeneration
+    }
+  }
+
   private findVideo(): HTMLVideoElement | null {
     return (
       document.querySelector<HTMLVideoElement>(".bpx-player-video-wrap video") ||
@@ -128,7 +148,6 @@ export class BiliShotPlayerController {
 
   private findPlayerContainer(): HTMLElement {
     const fsEl = document.fullscreenElement as HTMLElement | null
-    // Note: raw <video> fullscreen cannot render HTML child overlays; fall back safely
     if (fsEl && fsEl.tagName.toUpperCase() !== "VIDEO") {
       return fsEl
     }
@@ -144,12 +163,22 @@ export class BiliShotPlayerController {
     const video = this.findVideo()
     if (video === this.boundVideoEl) return
 
+    const hadPreviousVideo = this.boundVideoEl !== null
     if (this.boundVideoEl) {
       this.boundVideoEl.removeEventListener("encrypted", this.onVideoEncryptedBound)
       this.boundVideoEl.removeEventListener("emptied", this.onVideoSourceResetBound)
     }
 
     this.boundVideoEl = video
+
+    // P1-2: Switching <video> elements immediately invalidates cached playInfo, stops auto-capture & aborts clip jobs
+    if (hadPreviousVideo) {
+      this.playInfo = null
+      this.drmDetectedOnCurrentMedia = false
+      this.stitchController.onVideoSourceInvalidated()
+      this.clipController.onDrmOrMediaInvalidated("播放器视频源已变更，已中止旧切片会话")
+    }
+
     if (video) {
       video.addEventListener("encrypted", this.onVideoEncryptedBound)
       video.addEventListener("emptied", this.onVideoSourceResetBound)
@@ -170,10 +199,14 @@ export class BiliShotPlayerController {
   }
 
   private handleVideoSourceReset(): void {
-    this.drmDetectedOnCurrentMedia = false
-    if (this.clipController.isBusy()) {
-      this.clipController.onDrmOrMediaInvalidated("视频源已变更，片段截取已中止")
-    }
+    // P1-2: `emptied` clears stale playInfo, stops auto-capture, and aborts active clip jobs
+    this.playInfo = null
+    this.drmDetectedOnCurrentMedia = Boolean(
+      this.boundVideoEl &&
+        (this.boundVideoEl as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
+    )
+    this.stitchController.onVideoSourceInvalidated()
+    this.clipController.onDrmOrMediaInvalidated("视频源已重置，片段截取已中止")
   }
 
   private ensureOverlayRoot(): ShadowRoot {
@@ -262,12 +295,22 @@ export class BiliShotPlayerController {
     }, 1500)
   }
 
-  private checkRouteChange(): void {
+  private checkRouteChange(bridgeRouteGen?: number): void {
     const nextKey = getVideoKeyFromUrl(window.location.href)
-    if (nextKey === this.currentVideoKey) return
+    const genChanged =
+      typeof bridgeRouteGen === "number" && bridgeRouteGen > this.routeGeneration
+    if (nextKey === this.currentVideoKey && !genChanged) return
+
     this.currentVideoKey = nextKey
+    this.routeGeneration = genChanged ? bridgeRouteGen! : this.routeGeneration + 1
     this.playInfo = null
-    this.drmDetectedOnCurrentMedia = false
+
+    // P1-2: Do NOT wipe DRM detection if the active video element already holds mediaKeys!
+    const currentVideo = this.findVideo()
+    this.drmDetectedOnCurrentMedia = Boolean(
+      currentVideo && (currentVideo as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
+    )
+
     this.closeMicroMenu()
     this.clipController.onVideoRouteChanged()
     this.stitchController.onVideoRouteChanged(nextKey)
@@ -292,7 +335,6 @@ export class BiliShotPlayerController {
     const existing = controlRight.querySelector<HTMLElement>(`[${CONTROL_BTN_ATTR}="1"]`)
     if (existing) return
 
-    // Native <button type="button"> for proper Enter/Space keyboard accessibility
     const btn = document.createElement("button")
     btn.type = "button"
     btn.className = "bpx-player-ctrl-btn bpx-player-ctrl-bilishot"
@@ -330,6 +372,7 @@ export class BiliShotPlayerController {
     })
 
     btn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
       this.cancelMenuOpen()
@@ -338,6 +381,7 @@ export class BiliShotPlayerController {
     })
 
     btn.addEventListener("contextmenu", (e) => {
+      if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
       this.cancelMenuOpen()
@@ -422,7 +466,7 @@ export class BiliShotPlayerController {
       label: string,
       kbd: string,
       onClick: () => void,
-      opts: { disabled?: boolean; title?: string } = {}
+      opts: { disabled?: boolean; title?: string; requireTrusted?: boolean } = {}
     ) => {
       const btn = document.createElement("button")
       btn.type = "button"
@@ -443,6 +487,7 @@ export class BiliShotPlayerController {
 
       btn.append(left, right)
       btn.addEventListener("click", (e) => {
+        if (opts.requireTrusted && !e.isTrusted) return
         e.stopPropagation()
         this.closeMicroMenu()
         onClick()
@@ -460,21 +505,26 @@ export class BiliShotPlayerController {
       "📷",
       "保存为 PNG (无损)",
       this.settings.defaultFormat === "png" ? "Alt+S" : "",
-      () => void this.captureAndSave("png")
+      () => void this.captureAndSave("png"),
+      { requireTrusted: true }
     )
     addItem(
       "🖼",
       `保存为 JPG (${this.settings.jpegQuality}%)`,
       this.settings.defaultFormat === "jpeg" ? "Alt+S" : "",
-      () => void this.captureAndSave("jpeg")
+      () => void this.captureAndSave("jpeg"),
+      { requireTrusted: true }
     )
-    addItem("📋", "复制到剪贴板", "Alt+C", () => this.captureAndCopy())
+    addItem("📋", "复制到剪贴板", "Alt+C", () => this.captureAndCopy(), {
+      requireTrusted: true
+    })
     addDivider()
     addItem(
       "🎞",
       queueCount > 0 ? `字幕叠图 (${queueCount})` : "字幕叠图 (台词长图)",
       "Shift+S",
-      () => this.stitchController.openOrStart()
+      () => this.stitchController.openOrStart(),
+      { requireTrusted: true }
     )
     addItem(
       "✂️",
@@ -483,6 +533,7 @@ export class BiliShotPlayerController {
       () => this.clipController.toggle(),
       {
         disabled: !compliance.allowed,
+        requireTrusted: true,
         title: compliance.allowed
           ? "标记起止时间并导出公开投稿短片段（上限 5 分钟）"
           : compliance.reason || "当前页面不支持片段截取"
@@ -598,7 +649,6 @@ export class BiliShotPlayerController {
       (v) => persist({ defaultFormat: v as ImageFormat })
     )
 
-    // JPG quality range
     const qField = document.createElement("label")
     qField.className = "bs-field"
     const qLabel = document.createElement("span")
@@ -723,10 +773,6 @@ export class BiliShotPlayerController {
     }
   }
 
-  /**
-   * Synchronous user-gesture clipboard copy: draws frame synchronously and passes the PNG
-   * Blob Promise directly into `ClipboardItem` before any `await`, preserving user activation.
-   */
   private captureAndCopy(): void {
     const video = this.findVideo()
     if (!video) {
@@ -767,19 +813,26 @@ export class BiliShotPlayerController {
     if (!validated) return
 
     if (validated.type === "ROUTE_CHANGE") {
-      this.checkRouteChange()
+      this.checkRouteChange(validated.routeGeneration)
       return
     }
 
     if (validated.type === "PLAYINFO") {
-      // Cross-check candidate playinfo against current isolated page BV identity
-      const currentBvid = extractBvidFromUrl(window.location.href)
-      if (
-        currentBvid &&
-        validated.payload.bvid &&
-        currentBvid.toLowerCase() !== validated.payload.bvid.toLowerCase()
-      ) {
+      // P0-2 & P1-2: Require exact routeGeneration match and strict BV match whenever page URL has a BV
+      if (validated.payload.routeGeneration !== this.routeGeneration) {
         return
+      }
+      const currentBvid =
+        extractBvidFromUrl(window.location.href) ||
+        new URLSearchParams(window.location.search).get("bvid") ||
+        ""
+      if (currentBvid) {
+        if (
+          !validated.payload.bvid ||
+          currentBvid.toLowerCase() !== validated.payload.bvid.toLowerCase()
+        ) {
+          return
+        }
       }
       this.playInfo = validated.payload
       if (validated.payload.isDrm) {
@@ -808,12 +861,13 @@ export class BiliShotPlayerController {
   }
 
   private handleWindowKeydown(e: KeyboardEvent): void {
+    // P0-2 & P1-8: Require trusted user keystrokes, ignore IME composition and key auto-repeat
+    if (!e.isTrusted || e.isComposing || e.repeat) return
     if (isEditableEvent(e)) return
     if (this.stitchController.isModalOpen() || this.settingsModalEl) return
     if (!this.findVideo()) return
     if (!this.settings.shortcutsEnabled) return
 
-    // When clip bar is open & idle, `[` and `]` mark A / B
     if (
       this.clipController.isOpen() &&
       !this.clipController.isBusy() &&
@@ -836,7 +890,7 @@ export class BiliShotPlayerController {
       }
     }
 
-    // Shift+Enter -> One-key copy stitched long image and auto-clear/collapse queue
+    // Shift+Enter -> One-key copy stitched long image & auto-clear queue (if unchanged)
     if (
       e.shiftKey &&
       !e.altKey &&
@@ -851,7 +905,6 @@ export class BiliShotPlayerController {
       return
     }
 
-    // Alt+S -> Save screenshot
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyS") {
       e.preventDefault()
       e.stopPropagation()
@@ -859,7 +912,6 @@ export class BiliShotPlayerController {
       return
     }
 
-    // Alt+C -> Copy PNG to clipboard
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyC") {
       e.preventDefault()
       e.stopPropagation()
@@ -867,7 +919,6 @@ export class BiliShotPlayerController {
       return
     }
 
-    // Shift+S -> Add frame to subtitle stitch queue
     if (e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyS") {
       e.preventDefault()
       e.stopPropagation()
@@ -875,7 +926,6 @@ export class BiliShotPlayerController {
       return
     }
 
-    // Alt+X -> Toggle A-B clip bar
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyX") {
       e.preventDefault()
       e.stopPropagation()

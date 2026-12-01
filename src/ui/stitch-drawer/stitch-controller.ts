@@ -11,6 +11,7 @@ import {
   DEFAULT_STITCH_CONFIG,
   MAX_STITCH_FRAMES,
   MIN_SUBTITLE_SLICE_PCT,
+  renderSingleFrameSliceToCanvas,
   renderStitchedCanvas,
   resolveFrameCropRange,
   type ExportWidthMode,
@@ -19,8 +20,8 @@ import {
   type StitchFrame
 } from "../../core/stitch-engine"
 import {
-  sampleVideoSubtitleRegion,
-  SubtitleChangeDetector
+  SubtitleChangeDetector,
+  VideoSubtitleSampler
 } from "../../core/subtitle-change-detector"
 import {
   clampNumber,
@@ -82,6 +83,7 @@ export class StitchWorkbenchController {
   private config: StitchConfig = { ...DEFAULT_STITCH_CONFIG }
   private queueGeneration = 0
   private reservedSlots = 0
+  private exportInFlight = false
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -90,18 +92,28 @@ export class StitchWorkbenchController {
   private capsuleVisible = false
   private modalOpen = false
 
-  // Auto hard-subtitle capture state (M2 Feature #2)
+  // P1-7: Auto hard-subtitle capture with strict generation & video lifecycle bindings
   private autoCaptureActive = false
+  private autoCaptureGeneration = 0
   private autoCaptureTimer: number | null = null
   private autoCaptureInFlight = false
+  private autoCaptureBoundVideo: HTMLVideoElement | null = null
   private readonly changeDetector = new SubtitleChangeDetector()
-  private sampleCanvas: HTMLCanvasElement | null = null
+  private readonly sampler = new VideoSubtitleSampler()
+  private readonly onAutoStopLifecycleBound = () => this.stopAutoCapture()
 
+  // P1-8: True single-flight + dirty coalescing mini-preview using a persistent <canvas>
   private capsuleEl: HTMLDivElement | null = null
+  private persistentMiniCanvas: HTMLCanvasElement | null = null
+  private miniPreviewRunning = false
+  private miniPreviewDirty = false
+  private miniPreviewTimer: number | null = null
+
+  // P1-9: Single-canvas WYSIWYG workbench state + pointer capture cleanup + drag reorder
   private modalEl: HTMLDivElement | null = null
-  private capsulePreviewAbort: AbortController | null = null
-  private capsulePreviewTimer: number | null = null
+  private wysiwygRenderAbort: AbortController | null = null
   private activePointerCleanup: (() => void) | null = null
+  private dragFrameId: string | null = null
   private persistTimer: number | null = null
 
   constructor(private readonly deps: StitchControllerDeps) {}
@@ -123,14 +135,15 @@ export class StitchWorkbenchController {
     return this.frames.length > 0
   }
 
-  public async addCurrentFrame(options: { silent?: boolean } = {}): Promise<boolean> {
+  public async addCurrentFrame(
+    options: { silent?: boolean; expectedAutoGen?: number } = {}
+  ): Promise<boolean> {
     const video = this.deps.getVideo()
     if (!video) {
       if (!options.silent) this.deps.showToast("未找到视频播放器", "error")
       return false
     }
 
-    // Cross-video isolation: do not mix frames from a new video into an unexported previous queue
     const meta = getVideoMetadata()
     if (
       this.frames.length > 0 &&
@@ -150,7 +163,6 @@ export class StitchWorkbenchController {
       return false
     }
 
-    // Reserve a slot synchronously BEFORE async `canvasToBlob` so concurrent calls can never exceed 20
     if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
       this.stopAutoCapture()
       this.capsuleVisible = true
@@ -172,8 +184,14 @@ export class StitchWorkbenchController {
       const captured = captureVideoFrame(video, { overlaySubtitle: false })
       const blob = await canvasToBlob(captured.canvas, "png")
 
-      // Re-validate queue generation and video identity after async blob encoding
+      // P1-7: Verify queue generation, auto-capture generation (if auto), and video identity after async await
       if (gen !== this.queueGeneration) {
+        return false
+      }
+      if (
+        options.expectedAutoGen !== undefined &&
+        options.expectedAutoGen !== this.autoCaptureGeneration
+      ) {
         return false
       }
       const postMeta = getVideoMetadata()
@@ -214,12 +232,12 @@ export class StitchWorkbenchController {
         hidden: false,
         customCrop: null
       }
-      createdUrl = null // ownership transferred to `this.frames`
+      createdUrl = null
 
       this.frames.push(frame)
       this.capsuleVisible = true
       this.renderCapsule()
-      this.scheduleCapsulePreview()
+      this.requestMiniPreviewRender()
 
       if (this.modalOpen) {
         this.renderWysiwygCanvas()
@@ -257,7 +275,7 @@ export class StitchWorkbenchController {
     }
     this.capsuleVisible = true
     this.renderCapsule()
-    this.scheduleCapsulePreview(true)
+    this.requestMiniPreviewRender(true)
   }
 
   public openWorkbench(): void {
@@ -274,6 +292,7 @@ export class StitchWorkbenchController {
 
   public closeWorkbench(): void {
     this.cleanupActivePointer()
+    this.cancelWysiwygRender()
     this.modalOpen = false
     if (this.modalEl) {
       this.modalEl.remove()
@@ -282,14 +301,15 @@ export class StitchWorkbenchController {
     if (this.frames.length > 0) {
       this.capsuleVisible = true
       this.renderCapsule()
-      this.scheduleCapsulePreview(true)
+      this.requestMiniPreviewRender(true)
     }
   }
 
   public clearQueue(): void {
     this.queueGeneration++
     this.stopAutoCapture()
-    this.cancelCapsulePreview()
+    this.cancelMiniPreviewTimer()
+    this.cancelWysiwygRender()
     this.cleanupActivePointer()
     for (const frame of this.frames) {
       URL.revokeObjectURL(frame.objectUrl)
@@ -307,11 +327,20 @@ export class StitchWorkbenchController {
   }
 
   /**
-   * One-key `Shift+Enter` or direct capsule copy: initiates ClipboardItem synchronously inside
-   * user activation stack, optionally clearing & collapsing the queue on success.
+   * P1-8: Copies current stitched long image synchronously inside user gesture, with re-entry lock
+   * and queue-version + frame-ID verification so `clearAfter: true` NEVER clears frames added
+   * or queues restarted while clipboard copy was in flight!
    */
   public copyCurrentStitch(options: { clearAfter?: boolean } = {}): void {
     if (this.frames.length === 0) return
+    if (this.exportInFlight) {
+      this.deps.showToast("正在导出长图，请稍候...", "info")
+      return
+    }
+
+    this.exportInFlight = true
+    const snapshotGen = this.queueGeneration
+    const snapshotIds = this.frames.map((f) => f.id)
     const framesSnapshot = [...this.frames]
     const configSnapshot = { ...this.config }
 
@@ -323,7 +352,6 @@ export class StitchWorkbenchController {
       return canvasToBlob(canvas, "png")
     })()
 
-    // Initiate clipboard.write synchronously inside the user-gesture call stack!
     void copyPngPromiseToClipboard(pngBlobPromise)
       .then(() => {
         const layout = computeStitchLayout(framesSnapshot, configSnapshot)
@@ -333,7 +361,13 @@ export class StitchWorkbenchController {
           "success"
         )
         if (options.clearAfter) {
-          this.clearQueue()
+          const sameQueue =
+            this.queueGeneration === snapshotGen &&
+            this.frames.length === snapshotIds.length &&
+            this.frames.every((f, idx) => f.id === snapshotIds[idx])
+          if (sameQueue) {
+            this.clearQueue()
+          }
         }
       })
       .catch((err) => {
@@ -342,10 +376,18 @@ export class StitchWorkbenchController {
           "error"
         )
       })
+      .finally(() => {
+        this.exportInFlight = false
+      })
   }
 
   public async saveCurrentStitch(format: "jpeg" | "png"): Promise<void> {
     if (this.frames.length === 0) return
+    if (this.exportInFlight) {
+      this.deps.showToast("正在导出长图，请稍候...", "info")
+      return
+    }
+    this.exportInFlight = true
     try {
       const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config)
       if (layout.slices.length === 0) {
@@ -364,6 +406,8 @@ export class StitchWorkbenchController {
       )
     } catch (err) {
       this.deps.showToast(err instanceof Error ? err.message : "导出失败", "error")
+    } finally {
+      this.exportInFlight = false
     }
   }
 
@@ -380,6 +424,10 @@ export class StitchWorkbenchController {
     }
   }
 
+  public onVideoSourceInvalidated(): void {
+    this.stopAutoCapture()
+  }
+
   public destroy(): void {
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer)
@@ -388,7 +436,7 @@ export class StitchWorkbenchController {
     this.clearQueue()
   }
 
-  // ---- M2 Feature #2: Auto-capture on hard subtitle change ----
+  // ---- P1-7: Auto hard-subtitle capture strictly bound to video pause/ended/emptied ----
 
   public toggleAutoCapture(): void {
     if (this.autoCaptureActive) {
@@ -399,10 +447,22 @@ export class StitchWorkbenchController {
     this.startAutoCapture()
   }
 
+  private detachAutoCaptureVideoListeners(): void {
+    if (!this.autoCaptureBoundVideo) return
+    this.autoCaptureBoundVideo.removeEventListener("pause", this.onAutoStopLifecycleBound)
+    this.autoCaptureBoundVideo.removeEventListener("ended", this.onAutoStopLifecycleBound)
+    this.autoCaptureBoundVideo.removeEventListener("emptied", this.onAutoStopLifecycleBound)
+    this.autoCaptureBoundVideo = null
+  }
+
   private startAutoCapture(): void {
     const video = this.deps.getVideo()
     if (!video) {
       this.deps.showToast("未找到视频播放器", "error")
+      return
+    }
+    if (video.paused || video.ended) {
+      this.deps.showToast("请先开始播放视频后再开启「自动捕台词」", "info")
       return
     }
     if (this.videoChangedNotice) {
@@ -414,23 +474,29 @@ export class StitchWorkbenchController {
       return
     }
 
+    this.autoCaptureGeneration++
     this.autoCaptureActive = true
     this.changeDetector.reset()
-    if (!this.sampleCanvas) {
-      this.sampleCanvas = document.createElement("canvas")
-    }
+    this.detachAutoCaptureVideoListeners()
+    this.autoCaptureBoundVideo = video
+    video.addEventListener("pause", this.onAutoStopLifecycleBound, { once: true })
+    video.addEventListener("ended", this.onAutoStopLifecycleBound, { once: true })
+    video.addEventListener("emptied", this.onAutoStopLifecycleBound, { once: true })
 
-    // Seed with current frame if queue already has frames so we wait for the NEXT change
     if (this.frames.length > 0) {
-      const luma = sampleVideoSubtitleRegion(video, this.sampleCanvas)
-      if (luma) {
-        this.changeDetector.seedCapturedFrame(luma, Date.now())
+      try {
+        const luma = this.sampler.sample(video)
+        if (luma) {
+          this.changeDetector.seedCapturedFrame(luma, Date.now())
+        }
+      } catch {
+        // ignore initial seed error; tick guard handles persistent read failures
       }
     }
 
     this.capsuleVisible = true
     this.renderCapsule()
-    this.deps.showToast("🔴 自动捕台词已开启：正常观看即可自动捕捉字幕变化", "info")
+    this.deps.showToast("🔴 自动捕台词已开启：播放中自动捕捉字幕，暂停或点「完成」即停止", "info")
 
     this.autoCaptureTimer = window.setInterval(() => {
       this.pollAutoCaptureTick()
@@ -438,10 +504,15 @@ export class StitchWorkbenchController {
   }
 
   public stopAutoCapture(): void {
+    this.autoCaptureGeneration++
     if (this.autoCaptureTimer !== null) {
       window.clearInterval(this.autoCaptureTimer)
       this.autoCaptureTimer = null
     }
+    this.detachAutoCaptureVideoListeners()
+    this.sampler.dispose()
+    this.changeDetector.reset()
+    this.autoCaptureInFlight = false
     if (this.autoCaptureActive) {
       this.autoCaptureActive = false
       if (this.capsuleVisible) {
@@ -453,26 +524,30 @@ export class StitchWorkbenchController {
   private pollAutoCaptureTick(): void {
     if (!this.autoCaptureActive || this.autoCaptureInFlight || this.modalOpen) return
     const video = this.deps.getVideo()
-    if (!video || video.paused || video.ended) {
-      if (video?.ended) {
-        this.stopAutoCapture()
-      }
+    if (!video || video !== this.autoCaptureBoundVideo || video.paused || video.ended) {
+      this.stopAutoCapture()
       return
     }
     if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
       this.stopAutoCapture()
       return
     }
-    if (!this.sampleCanvas) {
-      this.sampleCanvas = document.createElement("canvas")
-    }
 
-    const luma = sampleVideoSubtitleRegion(video, this.sampleCanvas)
+    let luma: Uint8Array | null
+    try {
+      luma = this.sampler.sample(video)
+    } catch {
+      this.stopAutoCapture()
+      this.deps.showToast("画面采样受限，已自动停止捕台词（仍可手动按 Shift+S 抓帧）", "error")
+      return
+    }
     if (!luma) return
+
     const decision = this.changeDetector.evaluate(luma, Date.now())
     if (decision === "capture") {
+      const autoGen = this.autoCaptureGeneration
       this.autoCaptureInFlight = true
-      void this.addCurrentFrame({ silent: true }).finally(() => {
+      void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
         this.autoCaptureInFlight = false
       })
     }
@@ -499,74 +574,96 @@ export class StitchWorkbenchController {
     this.config.attributionText = parts.join(" · ")
   }
 
+  private cancelMiniPreviewTimer(): void {
+    if (this.miniPreviewTimer !== null) {
+      window.clearTimeout(this.miniPreviewTimer)
+      this.miniPreviewTimer = null
+    }
+    this.miniPreviewDirty = false
+  }
+
   private removeCapsule(): void {
-    this.cancelCapsulePreview()
+    this.cancelMiniPreviewTimer()
     if (this.capsuleEl) {
       this.capsuleEl.remove()
       this.capsuleEl = null
     }
-  }
-
-  private cancelCapsulePreview(): void {
-    if (this.capsulePreviewTimer !== null) {
-      window.clearTimeout(this.capsulePreviewTimer)
-      this.capsulePreviewTimer = null
-    }
-    if (this.capsulePreviewAbort) {
-      this.capsulePreviewAbort.abort()
-      this.capsulePreviewAbort = null
+    if (this.persistentMiniCanvas) {
+      this.persistentMiniCanvas.width = 0
+      this.persistentMiniCanvas.height = 0
+      this.persistentMiniCanvas = null
     }
   }
 
-  private scheduleCapsulePreview(immediate = false): void {
-    this.cancelCapsulePreview()
+  /**
+   * P1-8: True single-flight + dirty-coalescing mini-preview scheduler.
+   * Waits for the active decode/draw (`ImageBitmap.close()`) to finish completely before
+   * starting a single latest coalesced pass — never overlaps concurrent image decodes!
+   */
+  private requestMiniPreviewRender(immediate = false): void {
     if (!this.capsuleVisible || this.frames.length === 0) return
 
-    const run = () => {
-      const controller = new AbortController()
-      this.capsulePreviewAbort = controller
-      void this.renderCapsulePreviewCanvas(controller.signal)
-    }
-    if (immediate) {
-      run()
+    if (this.miniPreviewRunning) {
+      this.miniPreviewDirty = true
       return
     }
-    this.capsulePreviewTimer = window.setTimeout(() => {
-      this.capsulePreviewTimer = null
-      run()
+
+    if (this.miniPreviewTimer !== null) {
+      window.clearTimeout(this.miniPreviewTimer)
+      this.miniPreviewTimer = null
+    }
+
+    if (immediate) {
+      void this.runSingleFlightMiniPreview()
+      return
+    }
+
+    this.miniPreviewTimer = window.setTimeout(() => {
+      this.miniPreviewTimer = null
+      void this.runSingleFlightMiniPreview()
     }, 90)
   }
 
-  private async renderCapsulePreviewCanvas(signal: AbortSignal): Promise<void> {
-    if (!this.capsuleEl || this.frames.length === 0) return
-    const previewCanvas =
-      this.capsuleEl.querySelector<HTMLCanvasElement>('[data-role="mini-preview"]')
-    const dimLabel = this.capsuleEl.querySelector<HTMLElement>('[data-role="mini-dim"]')
-    if (!previewCanvas) return
+  private async runSingleFlightMiniPreview(): Promise<void> {
+    if (this.miniPreviewRunning || !this.capsuleVisible || this.frames.length === 0) return
+    this.miniPreviewRunning = true
+    this.miniPreviewDirty = false
 
     try {
-      const { canvas, layout } = await renderStitchedCanvas(this.frames, this.config, {
-        maxWidthOverride: 196,
-        signal
+      const framesSnapshot = [...this.frames]
+      const configSnapshot = { ...this.config }
+      const { canvas } = await renderStitchedCanvas(framesSnapshot, configSnapshot, {
+        maxWidthOverride: 196
       })
-      if (signal.aborted || !previewCanvas.isConnected) return
-      previewCanvas.width = canvas.width
-      previewCanvas.height = canvas.height
-      const ctx = previewCanvas.getContext("2d")
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height)
-        ctx.drawImage(canvas, 0, 0)
+
+      if (this.persistentMiniCanvas && this.persistentMiniCanvas.isConnected) {
+        this.persistentMiniCanvas.width = canvas.width
+        this.persistentMiniCanvas.height = canvas.height
+        const ctx = this.persistentMiniCanvas.getContext("2d")
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height)
+          ctx.drawImage(canvas, 0, 0)
+        }
+        const dimLabel = this.capsuleEl?.querySelector<HTMLElement>('[data-role="mini-dim"]')
+        if (dimLabel) {
+          const fullLayout = computeStitchLayout(framesSnapshot, configSnapshot)
+          dimLabel.textContent = `${fullLayout.outputWidth}×${fullLayout.outputHeight}`
+        }
       }
-      if (dimLabel) {
-        const fullLayout = computeStitchLayout(this.frames, this.config)
-        dimLabel.textContent = `${fullLayout.outputWidth}×${fullLayout.outputHeight}`
+      canvas.width = 0
+      canvas.height = 0
+    } catch {
+      // ignore transient preview errors
+    } finally {
+      this.miniPreviewRunning = false
+      if (this.miniPreviewDirty && this.capsuleVisible && this.frames.length > 0) {
+        this.miniPreviewDirty = false
+        void this.runSingleFlightMiniPreview()
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return
     }
   }
 
-  // ---- UX #1: Live Mini-Preview Capsule (DOM-safe, zero untrusted innerHTML) ----
+  // ---- UX #1: Live Mini-Preview Capsule (reuses persistent mini-preview <canvas>) ----
 
   private renderCapsule(): void {
     const root = this.deps.getOverlayRoot()
@@ -579,6 +676,13 @@ export class StitchWorkbenchController {
       this.capsuleEl = document.createElement("div")
       this.capsuleEl.className = "bs-stitch-capsule-wrap"
       root.appendChild(this.capsuleEl)
+    }
+
+    if (!this.persistentMiniCanvas) {
+      const c = document.createElement("canvas")
+      c.className = "bs-mini-preview-canvas"
+      c.dataset.role = "mini-preview"
+      this.persistentMiniCanvas = c
     }
 
     this.capsuleEl.replaceChildren()
@@ -608,7 +712,6 @@ export class StitchWorkbenchController {
       this.capsuleEl.appendChild(notice)
     }
 
-    // Live downsampled stitched mini-preview card right above the pill
     if (this.frames.length > 0) {
       const previewCard = document.createElement("div")
       previewCard.className = "bs-mini-preview-card"
@@ -621,14 +724,13 @@ export class StitchWorkbenchController {
       const dimSpan = document.createElement("span")
       dimSpan.dataset.role = "mini-dim"
       dimSpan.className = "bs-mini-dim"
+      const fullLayout = computeStitchLayout(this.frames, this.config)
+      dimSpan.textContent = `${fullLayout.outputWidth}×${fullLayout.outputHeight}`
       previewHeader.append(titleSpan, dimSpan)
 
       const canvasWrap = document.createElement("div")
       canvasWrap.className = "bs-mini-preview-scroll"
-      const miniCanvas = document.createElement("canvas")
-      miniCanvas.className = "bs-mini-preview-canvas"
-      miniCanvas.dataset.role = "mini-preview"
-      canvasWrap.appendChild(miniCanvas)
+      canvasWrap.appendChild(this.persistentMiniCanvas)
 
       previewCard.append(previewHeader, canvasWrap)
       previewCard.addEventListener("click", (e) => {
@@ -711,18 +813,21 @@ export class StitchWorkbenchController {
 
     pill.append(addBtn, autoBtn, copyBtn, saveBtn, editBtn, closeBtn)
     this.capsuleEl.appendChild(pill)
-
-    if (this.frames.length > 0) {
-      this.scheduleCapsulePreview(true)
-    }
   }
 
-  // ---- UX #3: Single-Canvas WYSIWYG Workbench (No Split Two-Column Layout) ----
+  // ---- UX #3 & P1-9: True WYSIWYG Single-Canvas Workbench (Shared Export Pipeline + Drag Reorder + Multiline Textarea) ----
 
   private cleanupActivePointer(): void {
     if (this.activePointerCleanup) {
       this.activePointerCleanup()
       this.activePointerCleanup = null
+    }
+  }
+
+  private cancelWysiwygRender(): void {
+    if (this.wysiwygRenderAbort) {
+      this.wysiwygRenderAbort.abort()
+      this.wysiwygRenderAbort = null
     }
   }
 
@@ -753,14 +858,13 @@ export class StitchWorkbenchController {
     modal.setAttribute("role", "dialog")
     modal.setAttribute("aria-label", "BiliShot 单画布所见即所得微调")
 
-    // Top bar
     const header = document.createElement("header")
     header.className = "bs-modal-header"
 
     const titleWrap = document.createElement("div")
     titleWrap.className = "bs-modal-title"
     const titleText = document.createElement("span")
-    titleText.textContent = "🎞 单画布微调（悬停任意条拖红线 / 双击改软字幕）"
+    titleText.textContent = "🎞 单画布微调（拖拽排序 / 悬停拖红线 / 双击改多行字幕）"
     const countBadge = document.createElement("span")
     countBadge.className = "bs-badge"
     countBadge.dataset.role = "count-badge"
@@ -802,12 +906,10 @@ export class StitchWorkbenchController {
     headerActions.append(captureMoreBtn, clearAllBtn, closeBtn)
     header.append(titleWrap, headerActions)
 
-    // Centered single-canvas WYSIWYG stage
     const stage = document.createElement("main")
     stage.className = "bs-wysiwyg-stage"
     stage.dataset.role = "wysiwyg-stage"
 
-    // Fixed compact single-row bottom toolbar
     const toolbar = document.createElement("footer")
     toolbar.className = "bs-wysiwyg-toolbar"
     toolbar.dataset.role = "wysiwyg-toolbar"
@@ -827,7 +929,6 @@ export class StitchWorkbenchController {
     if (!toolbar) return
     toolbar.replaceChildren()
 
-    // Group 1: Global height & bottom offset sliders (persisted to local storage!)
     const hWrap = document.createElement("label")
     hWrap.className = "bs-tb-slider"
     const hLabel = document.createElement("span")
@@ -864,7 +965,6 @@ export class StitchWorkbenchController {
     })
     oWrap.append(oLabel, oInput)
 
-    // Group 2: Gap, Width, CC, Attribution
     const gapSel = document.createElement("select")
     gapSel.className = "bs-mini-select"
     gapSel.title = "拼接缝隙"
@@ -967,7 +1067,6 @@ export class StitchWorkbenchController {
       controlsGroup.appendChild(footerInput)
     }
 
-    // Group 3: Export buttons
     const exportGroup = document.createElement("div")
     exportGroup.className = "bs-tb-right"
 
@@ -1001,6 +1100,11 @@ export class StitchWorkbenchController {
     const warnBadge = this.modalEl.querySelector<HTMLElement>('[data-role="warn-badge"]')
     if (!stage) return
 
+    this.cleanupActivePointer()
+    this.cancelWysiwygRender()
+    const renderCtrl = new AbortController()
+    this.wysiwygRenderAbort = renderCtrl
+
     const layout = computeStitchLayout(this.frames, this.config)
     if (countBadge) {
       countBadge.textContent = `${this.frames.length}/${MAX_STITCH_FRAMES} 帧`
@@ -1023,58 +1127,93 @@ export class StitchWorkbenchController {
 
     stage.replaceChildren()
 
+    const container = document.createElement("div")
+    container.style.width = "min(680px, 100%)"
+    container.style.display = "flex"
+    container.style.flexDirection = "column"
+    container.style.gap = "10px"
+
+    // Visible assembled WYSIWYG sheet (100% matches exported layout — no hidden-frame gaps!)
     const sheet = document.createElement("div")
     sheet.className = "bs-wysiwyg-sheet"
     sheet.style.gap = `${layout.gapPx}px`
     sheet.style.background = this.config.gapStyle === "card" ? "#0d0f14" : "#16181f"
 
+    const hiddenFrames: Array<{ frame: StitchFrame; index: number }> = []
+    const renderTasks: Array<() => Promise<void>> = []
+
     this.frames.forEach((frame, index) => {
+      if (frame.hidden) {
+        hiddenFrames.push({ frame, index })
+        return
+      }
+
       const range = resolveFrameCropRange(frame, this.config)
       const sliceEl = document.createElement("div")
-      sliceEl.className = `bs-wysiwyg-slice${frame.isMain ? " is-main" : ""}${
-        frame.hidden ? " is-hidden" : ""
-      }`
+      sliceEl.className = `bs-wysiwyg-slice${frame.isMain ? " is-main" : ""}`
+      sliceEl.draggable = true
 
-      // Viewport aspect ratio matches exact cropped slice (WYSIWYG!)
-      const visibleFrac = Math.max(0.04, (range.bottomPct - range.topPct) / 100)
-      const sliceAspect = frame.width / Math.max(1, frame.height * visibleFrac)
+      // P1-9: Restore drag-and-drop sorting on every slice
+      sliceEl.addEventListener("dragstart", (e) => {
+        if ((e.target as HTMLElement).closest(".bs-seam-handle, textarea")) {
+          e.preventDefault()
+          return
+        }
+        this.dragFrameId = frame.id
+        sliceEl.classList.add("is-dragging")
+        e.dataTransfer?.setData("text/plain", frame.id)
+      })
+      sliceEl.addEventListener("dragend", () => {
+        this.dragFrameId = null
+        sliceEl.classList.remove("is-dragging")
+      })
+      sliceEl.addEventListener("dragover", (e) => {
+        if (!this.dragFrameId || this.dragFrameId === frame.id) return
+        e.preventDefault()
+        sliceEl.classList.add("is-drag-over")
+      })
+      sliceEl.addEventListener("dragleave", () => {
+        sliceEl.classList.remove("is-drag-over")
+      })
+      sliceEl.addEventListener("drop", (e) => {
+        e.preventDefault()
+        sliceEl.classList.remove("is-drag-over")
+        if (!this.dragFrameId || this.dragFrameId === frame.id) return
+        const fromIdx = this.frames.findIndex((f) => f.id === this.dragFrameId)
+        const toIdx = this.frames.findIndex((f) => f.id === frame.id)
+        if (fromIdx >= 0 && toIdx >= 0) {
+          this.moveFrame(fromIdx, toIdx)
+        }
+      })
 
       const viewport = document.createElement("div")
       viewport.className = "bs-slice-viewport"
-      viewport.style.aspectRatio = String(sliceAspect)
 
-      const img = document.createElement("img")
-      img.src = frame.objectUrl
-      img.alt = `Frame ${index + 1}`
-      img.draggable = false
-      img.className = "bs-slice-img"
-      // Position full image inside cropped viewport so ONLY [topPct..bottomPct] is shown
-      img.style.height = `${100 / visibleFrac}%`
-      img.style.top = `${-(range.topPct / (range.bottomPct - range.topPct)) * 100}%`
-      viewport.appendChild(img)
+      // True WYSIWYG canvas rendered via the EXACT SAME crop + subtitle-burn pipeline as final export!
+      const sliceCanvas = document.createElement("canvas")
+      sliceCanvas.style.display = "block"
+      sliceCanvas.style.width = "100%"
+      sliceCanvas.style.height = "auto"
+      viewport.appendChild(sliceCanvas)
 
-      // Live CC/AI subtitle preview overlay (double-click to edit typos inline!)
-      if (this.config.burnExternalSubtitles && frame.subtitleEnabled && frame.subtitleText.trim()) {
-        const subOverlay = document.createElement("div")
-        subOverlay.className = `bs-slice-sub-preview ${this.config.subtitleStyle}`
-        subOverlay.textContent = frame.subtitleText
-        subOverlay.title = "双击直接修正 CC/AI 字幕错别字"
-        subOverlay.addEventListener("dblclick", (e) => {
-          e.stopPropagation()
-          this.openInlineSubtitleEditor(sliceEl, frame)
-        })
-        viewport.appendChild(subOverlay)
-      }
+      renderTasks.push(() =>
+        renderSingleFrameSliceToCanvas(
+          frame,
+          this.config,
+          sliceCanvas,
+          680,
+          renderCtrl.signal
+        )
+      )
 
-      // Hover contextual action pill
       const hoverBar = document.createElement("div")
       hoverBar.className = "bs-slice-hover-bar"
 
       const tag = document.createElement("span")
       tag.className = "bs-slice-tag"
       tag.textContent = frame.isMain
-        ? `★ 主图 · ${formatDisplayTime(frame.timestampSec)}`
-        : `#${index + 1} · ${formatDisplayTime(frame.timestampSec)} (${Math.round(
+        ? `⋮⋮ ★ 主图 · ${formatDisplayTime(frame.timestampSec)}`
+        : `⋮⋮ #${index + 1} · ${formatDisplayTime(frame.timestampSec)} (${Math.round(
             range.topPct
           )}%-${Math.round(range.bottomPct)}%)`
 
@@ -1110,20 +1249,14 @@ export class StitchWorkbenchController {
         )
       }
       if (index > 0) {
-        btnGroup.appendChild(
-          makeBtn("↑", "上移一格", () => this.moveFrame(index, index - 1))
-        )
+        btnGroup.appendChild(makeBtn("↑", "上移一格", () => this.moveFrame(index, index - 1)))
       }
       if (index < this.frames.length - 1) {
-        btnGroup.appendChild(
-          makeBtn("↓", "下移一格", () => this.moveFrame(index, index + 1))
-        )
+        btnGroup.appendChild(makeBtn("↓", "下移一格", () => this.moveFrame(index, index + 1)))
       }
       btnGroup.appendChild(
-        makeBtn(
-          "✎ 字幕",
-          "编辑/修正外挂 CC/AI 字幕文本",
-          () => this.openInlineSubtitleEditor(sliceEl, frame)
+        makeBtn("✎ 字幕", "编辑/修正多行 CC/AI 字幕文本", () =>
+          this.openInlineSubtitleEditor(sliceEl, frame)
         )
       )
       btnGroup.appendChild(
@@ -1146,8 +1279,8 @@ export class StitchWorkbenchController {
         )
       }
       btnGroup.appendChild(
-        makeBtn(frame.hidden ? "显示" : "隐藏", "切换该帧显示状态", () => {
-          frame.hidden = !frame.hidden
+        makeBtn("隐藏", "暂时隐藏该帧（不会出现在导出长图中）", () => {
+          frame.hidden = true
           this.renderWysiwygCanvas()
         })
       )
@@ -1158,8 +1291,8 @@ export class StitchWorkbenchController {
       hoverBar.append(tag, btnGroup)
       viewport.appendChild(hoverBar)
 
-      // Draggable top & bottom red seam handles on non-main strips (with pointer capture & pointercancel!)
-      if (!frame.isMain && !frame.hidden) {
+      // Draggable top & bottom red seam handles with exact pointerId + lostpointercapture cleanup
+      if (!frame.isMain) {
         const topSeam = document.createElement("div")
         topSeam.className = "bs-seam-handle top"
         topSeam.title = "上下拖拽调整该条上裁切红线"
@@ -1179,24 +1312,32 @@ export class StitchWorkbenchController {
             startEvent.preventDefault()
             startEvent.stopPropagation()
             this.cleanupActivePointer()
+            sliceEl.draggable = false
 
+            const pointerId = startEvent.pointerId
             const startY = startEvent.clientY
-            const imgRect = img.getBoundingClientRect()
-            const fullImageHeightPx = Math.max(20, imgRect.height)
+            const canvasRect = sliceCanvas.getBoundingClientRect()
             const initialRange = resolveFrameCropRange(frame, this.config)
+            const initialFrac = Math.max(
+              0.04,
+              (initialRange.bottomPct - initialRange.topPct) / 100
+            )
+            // Compute full-frame virtual pixel height from rendered slice height
+            const fullImageHeightPx = Math.max(40, canvasRect.height / initialFrac)
+            let redrawScheduled = false
 
             try {
-              handle.setPointerCapture(startEvent.pointerId)
+              handle.setPointerCapture(pointerId)
             } catch {
               // ignore
             }
 
             const onMove = (moveEvent: PointerEvent) => {
+              if (moveEvent.pointerId !== pointerId) return
               const deltaPct = ((moveEvent.clientY - startY) / fullImageHeightPx) * 100
               let nextTop = initialRange.topPct
               let nextBottom = initialRange.bottomPct
               if (edge === "top") {
-                // Dragging seam upward (negative deltaY) expands crop upward (smaller topPct)
                 nextTop = clampNumber(
                   initialRange.topPct + deltaPct,
                   0,
@@ -1213,41 +1354,50 @@ export class StitchWorkbenchController {
                 topPct: Math.round(nextTop * 10) / 10,
                 bottomPct: Math.round(nextBottom * 10) / 10
               }
-
-              const newFrac = Math.max(
-                0.04,
-                (frame.customCrop.bottomPct - frame.customCrop.topPct) / 100
-              )
-              viewport.style.aspectRatio = String(frame.width / Math.max(1, frame.height * newFrac))
-              img.style.height = `${100 / newFrac}%`
-              img.style.top = `${-(frame.customCrop.topPct / (frame.customCrop.bottomPct - frame.customCrop.topPct)) * 100}%`
-              tag.textContent = `#${index + 1} · ${formatDisplayTime(
+              tag.textContent = `⋮⋮ #${index + 1} · ${formatDisplayTime(
                 frame.timestampSec
               )} (${Math.round(frame.customCrop.topPct)}%-${Math.round(
                 frame.customCrop.bottomPct
               )}%)`
+
+              if (!redrawScheduled) {
+                redrawScheduled = true
+                window.requestAnimationFrame(() => {
+                  redrawScheduled = false
+                  void renderSingleFrameSliceToCanvas(
+                    frame,
+                    this.config,
+                    sliceCanvas,
+                    680,
+                    renderCtrl.signal
+                  )
+                })
+              }
             }
 
-            const finishDrag = (endEvent: PointerEvent) => {
-              try {
-                if (handle.hasPointerCapture(endEvent.pointerId)) {
-                  handle.releasePointerCapture(endEvent.pointerId)
-                }
-              } catch {
-                // ignore
-              }
+            const finishDrag = () => {
               this.cleanupActivePointer()
+              sliceEl.draggable = true
               this.renderWysiwygCanvas()
             }
 
             handle.addEventListener("pointermove", onMove)
             handle.addEventListener("pointerup", finishDrag)
             handle.addEventListener("pointercancel", finishDrag)
+            handle.addEventListener("lostpointercapture", finishDrag)
 
             this.activePointerCleanup = () => {
               handle.removeEventListener("pointermove", onMove)
               handle.removeEventListener("pointerup", finishDrag)
               handle.removeEventListener("pointercancel", finishDrag)
+              handle.removeEventListener("lostpointercapture", finishDrag)
+              try {
+                if (handle.hasPointerCapture(pointerId)) {
+                  handle.releasePointerCapture(pointerId)
+                }
+              } catch {
+                // ignore
+              }
             }
           })
         }
@@ -1257,7 +1407,6 @@ export class StitchWorkbenchController {
         viewport.append(topSeam, bottomSeam)
       }
 
-      // Double-clicking anywhere on a slice also allows adding/editing subtitle text
       viewport.addEventListener("dblclick", (e) => {
         e.stopPropagation()
         this.openInlineSubtitleEditor(sliceEl, frame)
@@ -1275,11 +1424,53 @@ export class StitchWorkbenchController {
       sheet.appendChild(footerEl)
     }
 
-    stage.appendChild(sheet)
+    container.appendChild(sheet)
+
+    // Render hidden frames cleanly as collapsed restore pills OUTSIDE the visible canvas sheet (P1-9)
+    if (hiddenFrames.length > 0) {
+      const hiddenTray = document.createElement("div")
+      hiddenTray.className = "bs-hidden-tray"
+      for (const { frame, index } of hiddenFrames) {
+        const chip = document.createElement("div")
+        chip.className = "bs-hidden-chip"
+        const label = document.createElement("span")
+        label.textContent = `#${index + 1} (${formatDisplayTime(frame.timestampSec)}) 已隐藏`
+        const restoreBtn = document.createElement("button")
+        restoreBtn.type = "button"
+        restoreBtn.className = "bs-mini-btn"
+        restoreBtn.textContent = "恢复显示"
+        restoreBtn.addEventListener("click", () => {
+          frame.hidden = false
+          this.renderWysiwygCanvas()
+        })
+        const delBtn = document.createElement("button")
+        delBtn.type = "button"
+        delBtn.className = "bs-mini-btn danger"
+        delBtn.textContent = "✕"
+        delBtn.addEventListener("click", () => this.deleteFrame(frame.id))
+        chip.append(label, restoreBtn, delBtn)
+        hiddenTray.appendChild(chip)
+      }
+      container.appendChild(hiddenTray)
+    }
+
+    stage.appendChild(container)
+
+    // Decode & render WYSIWYG slice canvases sequentially to keep peak RAM low
+    void (async () => {
+      for (const task of renderTasks) {
+        if (renderCtrl.signal.aborted) break
+        await task().catch(() => {})
+      }
+    })()
   }
 
+  /**
+   * P1-9: Multiline `<textarea>` editor preserves bilingual line breaks (`\n`).
+   * Ctrl/Cmd+Enter or blur commits; Escape cancels.
+   */
   private openInlineSubtitleEditor(sliceEl: HTMLElement, frame: StitchFrame): void {
-    const existing = sliceEl.querySelector<HTMLInputElement>(".bs-inline-sub-edit")
+    const existing = sliceEl.querySelector<HTMLTextAreaElement>(".bs-inline-sub-edit")
     if (existing) {
       existing.focus()
       return
@@ -1288,37 +1479,47 @@ export class StitchWorkbenchController {
     const editorBar = document.createElement("div")
     editorBar.className = "bs-inline-sub-bar"
 
-    const input = document.createElement("input")
-    input.type = "text"
-    input.className = "bs-inline-sub-edit"
-    input.value = frame.subtitleText
-    input.placeholder = "输入或修正外挂 CC/AI 字幕（回车确认，留空清除）"
+    const textarea = document.createElement("textarea")
+    textarea.rows = 2
+    textarea.className = "bs-inline-sub-edit"
+    textarea.value = frame.subtitleText
+    textarea.placeholder = "输入或修正外挂 CC/AI 字幕（支持换行保留双语，Ctrl/Cmd+Enter 或点击外部确认）"
 
+    let closed = false
     const commit = () => {
-      frame.subtitleText = input.value.trim()
+      if (closed) return
+      closed = true
+      frame.subtitleText = textarea.value.trim()
       frame.subtitleEnabled = frame.subtitleText.length > 0
       editorBar.remove()
       this.renderWysiwygCanvas()
     }
 
-    input.addEventListener("keydown", (e) => {
+    textarea.addEventListener("keydown", (e) => {
       e.stopPropagation()
-      if (e.key === "Enter") {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault()
         commit()
       } else if (e.key === "Escape") {
+        closed = true
         editorBar.remove()
       }
     })
-    input.addEventListener("blur", commit)
+    textarea.addEventListener("blur", commit)
 
-    editorBar.appendChild(input)
+    editorBar.appendChild(textarea)
     sliceEl.appendChild(editorBar)
-    input.focus()
-    input.select()
+    textarea.focus()
+    textarea.select()
   }
 
   private moveFrame(fromIdx: number, toIdx: number): void {
-    if (fromIdx < 0 || toIdx < 0 || fromIdx >= this.frames.length || toIdx >= this.frames.length) {
+    if (
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= this.frames.length ||
+      toIdx >= this.frames.length
+    ) {
       return
     }
     const [moved] = this.frames.splice(fromIdx, 1)
@@ -1341,6 +1542,7 @@ export class StitchWorkbenchController {
       this.frames[0].isMain = true
     }
     this.renderCapsule()
+    this.requestMiniPreviewRender()
     if (this.modalOpen) {
       this.renderWysiwygCanvas()
     }
@@ -1367,7 +1569,6 @@ export class StitchWorkbenchController {
       const captured = captureVideoFrame(video, { overlaySubtitle: false })
       const blob = await canvasToBlob(captured.canvas, "png")
 
-      // Re-verify ownership & that frame still exists in queue after async await
       if (
         gen !== this.queueGeneration ||
         getVideoMetadata().videoKey !== expectedVideoKey ||
@@ -1392,8 +1593,11 @@ export class StitchWorkbenchController {
       if (this.modalOpen) {
         this.renderWysiwygCanvas()
       }
-      this.scheduleCapsulePreview(true)
-      this.deps.showToast(`已回跳至 ${formatDisplayTime(frame.timestampSec)} 并重抓替换`, "success")
+      this.requestMiniPreviewRender(true)
+      this.deps.showToast(
+        `已回跳至 ${formatDisplayTime(frame.timestampSec)} 并重抓替换`,
+        "success"
+      )
     } catch (err) {
       if (newUrl) URL.revokeObjectURL(newUrl)
       this.deps.showToast(err instanceof Error ? err.message : "回跳重抓失败", "error")
