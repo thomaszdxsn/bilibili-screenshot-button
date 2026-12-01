@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BiliShot 偏好设置</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="BiliShot" class="logo" />
+          <div>
+            <h1>BiliShot</h1>
+            <p class="subtitle">v1.0.0 · 100% 本地处理无广告</p>
+          </div>
+        </div>
+        <span class="saved-pill" id="saved-pill">已自动保存</span>
+      </header>
+
+      <section class="group">
+        <label class="field">
+          <span class="label">播放器主按钮左键默认动作</span>
+          <select id="defaultAction">
+            <option value="save">保存到本地文件</option>
+            <option value="copy">一键复制到剪贴板 (PNG)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span class="label">默认保存格式</span>
+          <select id="defaultFormat">
+            <option value="png">PNG（原画无损）</option>
+            <option value="jpeg">JPG（体积更小，可调质量）</option>
+          </select>
+        </label>
+
+        <label class="field" id="qualityRow">
+          <span class="label">
+            <span>JPG 压缩质量</span>
+            <strong id="jpegQualityVal">90%</strong>
+          </span>
+          <input type="range" id="jpegQuality" min="70" max="98" step="1" value="90" />
+          <span class="hint">注：复制到剪贴板时始终编码为 PNG 以确保微信/飞书可直接粘贴</span>
+        </label>
+      </section>
+
+      <section class="group">
+        <label class="field">
+          <span class="label">截图文件名模板</span>
+          <select id="filenameTemplate">
+            <option value="{title}_{time}">{title}_{time}（推荐）</option>
+            <option value="{bvid}_{time}">{bvid}_{time}</option>
+            <option value="bilibili_{timestamp}">bilibili_{timestamp}</option>
+          </select>
+          <span class="preview" id="filenamePreview"></span>
+        </label>
+      </section>
+
+      <section class="group">
+        <label class="toggle-row">
+          <span>
+            <strong>启用播放器快捷键</strong>
+            <small>焦点在输入框/弹幕/评论区时自动屏蔽</small>
+          </span>
+          <input type="checkbox" id="shortcutsEnabled" />
+        </label>
+
+        <div class="shortcuts-grid">
+          <div><kbd>Alt+S</kbd> <span>原画截屏保存</span></div>
+          <div><kbd>Alt+C</kbd> <span>复制到剪贴板</span></div>
+          <div><kbd>Shift+S</kbd> <span>加入字幕叠图</span></div>
+          <div><kbd>Alt+X</kbd> <span>开启片段截取</span></div>
+        </div>
+      </section>
+
+      <section class="group">
+        <label class="toggle-row">
+          <span>
+            <strong>单帧截屏叠加外挂 CC 字幕</strong>
+            <small>默认关闭；字幕叠图工作台可单独控制</small>
+          </span>
+          <input type="checkbox" id="includeExternalSubtitle" />
+        </label>
+
+        <label class="field" id="subtitleStyleRow">
+          <span class="label">外挂字幕绘制样式</span>
+          <select id="subtitleRenderStyle">
+            <option value="outline">白字黑描边（电影感）</option>
+            <option value="capsule">半透明黑底胶囊</option>
+          </select>
+        </label>
+      </section>
+
+      <footer class="footer">
+        在 B 站播放器控制栏单击截屏，悬停或右键展开字幕叠图与短片段截取菜单。
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

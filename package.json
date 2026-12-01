@@ -1,33 +1,32 @@
 {
   "name": "bilibili-screenshot-button",
-  "displayName": "Bilibili screenshot button",
-  "version": "0.0.1",
-  "description": "A button can download bilibili video screenshot",
+  "displayName": "BiliShot",
+  "version": "1.0.0",
+  "description": "Capture crisp PNG/JPG frames, copy to clipboard, stitch subtitle collages, and clip short segments on Bilibili. 100% local.",
   "author": "thomaszdxsn",
+  "type": "module",
   "repository": {
     "type": "git",
     "url": "https://github.com/thomaszdxsn/bilibili-screenshot-button"
   },
   "scripts": {
-    "dev": "plasmo dev",
-    "build": "plasmo build",
-    "test": "plasmo test"
-  },
-  "dependencies": {
-    "plasmo": "0.84.2",
-    "react": "18.2.0",
-    "react-dom": "18.2.0"
+    "dev": "node scripts/build.mjs --watch",
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs && node scripts/package.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "devDependencies": {
-    "@ianvs/prettier-plugin-sort-imports": "4.1.1",
-    "@types/chrome": "0.0.251",
-    "@types/node": "20.9.0",
-    "@types/react": "18.2.37",
-    "@types/react-dom": "18.2.15",
-    "prettier": "3.0.3",
-    "typescript": "5.2.2"
+    "@types/chrome": "^0.0.280",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.24.2",
+    "fflate": "^0.8.2",
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
   },
-  "manifest": {
-    "permissions": ["https://*.bilibili.com/*"]
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
   }
 }

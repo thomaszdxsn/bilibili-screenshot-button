@@ -1,0 +1,10 @@
+{
+  "extensionName": {
+    "message": "BiliShot - Screenshot, Subtitle Stitch & Clip for Bilibili",
+    "description": "Extension name in English"
+  },
+  "extensionDescription": {
+    "message": "Capture crisp PNG/JPG frames, copy to clipboard, stitch subtitle collages, and clip short segments on Bilibili. 100% local.",
+    "description": "Extension description in English"
+  }
+}
