@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest"
 import {
   attachClipFetchPortHandler,
+  PORT_ERROR_GRANT_EXPIRED,
   type MinimalPort
 } from "../src/background/clip-port-handler"
 import {
+  GRANT_TTL_MS,
   parsePublicUgcPageIdentity,
   VerifiedMediaGrantStore,
-  verifyPublicMediaFromBilibiliApi
+  verifyPublicMediaFromBilibiliApi,
+  type SessionStorageAdapter
 } from "../src/background/public-media-verifier"
 import {
   CdnGuardError,
@@ -17,6 +20,7 @@ import {
   validateRangeRequestParams
 } from "../src/background/range-guard"
 import { isAllowedCdnHttpsUrl } from "../src/core/clipper/bridge-protocol"
+import { ClipPortError } from "../src/core/clipper/dash-clipper"
 import { ClipBarController } from "../src/ui/clip-bar/clip-controller"
 
 function createMockPort() {
@@ -69,6 +73,27 @@ function createMockPort() {
   }
 }
 
+function createInMemorySessionStorage(): SessionStorageAdapter & {
+  clear: () => void
+  raw: Map<string, unknown>
+} {
+  const raw = new Map<string, unknown>()
+  return {
+    raw,
+    clear() {
+      raw.clear()
+    },
+    async get(key: string) {
+      return raw.has(key) ? { [key]: structuredClone(raw.get(key)) } : {}
+    },
+    async set(items: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(items)) {
+        raw.set(k, structuredClone(v))
+      }
+    }
+  }
+}
+
 function createFakeDomNode(tag = "div") {
   const node: Record<string, unknown> = {
     tagName: tag.toUpperCase(),
@@ -99,7 +124,7 @@ function createFakeDomNode(tag = "div") {
   return node
 }
 
-describe("Background independent public UGC verification & capability grants (Blocking #1 + #3)", () => {
+describe("Background independent public UGC verification & strict playurl fail-closed (Item 1)", () => {
   it("verifies public UGC via api.bilibili.com with credentials:omit & redirect:error, resolves ?p=2 CID, and narrows allowedUrls", async () => {
     const calls: Array<{ url: string; credentials?: RequestCredentials; redirect?: RequestRedirect }> = []
     const mockFetch: typeof fetch = async (input, init) => {
@@ -195,6 +220,7 @@ describe("Background independent public UGC verification & capability grants (Bl
 
     expect(res.ok).toBe(true)
     if (res.ok) {
+      expect(res.isPublicUgc).toBe(true)
       expect(res.bvid).toBe("BV1xx411c7mD")
       expect(res.cid).toBe(2002)
       expect(res.partNumber).toBe(2)
@@ -210,8 +236,105 @@ describe("Background independent public UGC verification & capability grants (Bl
     }
   })
 
+  it("strictly fails closed (isPublicUgc:false, hasDash:false) on playurl HTTP 503, business rejection, network timeout, or empty streams; authorizes WebM ONLY on confirmed public non-DASH durl", async () => {
+    const okViewResponse = () =>
+      new Response(
+        JSON.stringify({
+          code: 0,
+          data: { bvid: "BV1xx411c7mD", cid: 12345, duration: 150 }
+        }),
+        { status: 200 }
+      )
+
+    // 1) view succeeds + playurl HTTP 503 -> MUST fail closed (NEVER authorize WebM!)
+    const http503 = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) return okViewResponse()
+        return new Response("Service Unavailable", { status: 503 })
+      }
+    })
+    expect(http503.ok).toBe(false)
+    expect(http503.isPublicUgc).toBe(false)
+    expect(http503.hasDash).toBe(false)
+
+    // 2) view succeeds + playurl business rejection (code -10403 / -404) -> MUST fail closed!
+    const bizReject = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) return okViewResponse()
+        return new Response(
+          JSON.stringify({ code: -10403, message: "大会员专享限制" }),
+          { status: 200 }
+        )
+      }
+    })
+    expect(bizReject.ok).toBe(false)
+    expect(bizReject.isPublicUgc).toBe(false)
+    expect(bizReject.hasDash).toBe(false)
+    if (!bizReject.ok) expect(bizReject.isComplianceBlock).toBe(true)
+
+    // 3) view succeeds + playurl network throw/timeout -> MUST fail closed!
+    const netThrow = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) return okViewResponse()
+        throw new Error("ETIMEDOUT")
+      }
+    })
+    expect(netThrow.ok).toBe(false)
+    expect(netThrow.isPublicUgc).toBe(false)
+    expect(netThrow.hasDash).toBe(false)
+
+    // 4) view + playurl both code 0, but NEITHER dash NOR valid public durl -> MUST fail closed!
+    const emptyStreams = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) return okViewResponse()
+        return new Response(
+          JSON.stringify({ code: 0, data: { is_preview: 0, is_drm: false } }),
+          { status: 200 }
+        )
+      }
+    })
+    expect(emptyStreams.ok).toBe(false)
+    expect(emptyStreams.isPublicUgc).toBe(false)
+    expect(emptyStreams.hasDash).toBe(false)
+
+    // 5) view + playurl BOTH succeed (code 0, non-preview, non-DRM) with public Bilibili CDN durl -> authorizes WebM only!
+    const publicDurl = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) return okViewResponse()
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              timelength: 150000,
+              is_preview: 0,
+              is_drm: false,
+              durl: [
+                {
+                  url: "https://upos-sz-mirror.bilivideo.com/legacy-public.mp4",
+                  length: 150000
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+    })
+    expect(publicDurl.ok).toBe(true)
+    if (publicDurl.ok) {
+      expect(publicDurl.isPublicUgc).toBe(true)
+      expect(publicDurl.hasDash).toBe(false)
+      expect(publicDurl.allowedUrls).toEqual([])
+      expect(publicDurl.playInfo).toBeNull()
+    }
+  })
+
   it("fails closed on bangumi/cheese redirect_url, paid/ugc_pay/upower_exclusive, is_preview/DRM, and API network errors", async () => {
-    // 1) redirect_url to bangumi
     const redirectRes = await verifyPublicMediaFromBilibiliApi({
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       fetchImpl: async () =>
@@ -228,9 +351,9 @@ describe("Background independent public UGC verification & capability grants (Bl
         )
     })
     expect(redirectRes.ok).toBe(false)
+    expect(redirectRes.isPublicUgc).toBe(false)
     if (!redirectRes.ok) expect(redirectRes.isComplianceBlock).toBe(true)
 
-    // 2) paid UGC (ugc_pay / is_upower_exclusive)
     const paidRes = await verifyPublicMediaFromBilibiliApi({
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       fetchImpl: async () =>
@@ -267,7 +390,6 @@ describe("Background independent public UGC verification & capability grants (Bl
     expect(upowerRes.ok).toBe(false)
     if (!upowerRes.ok) expect(upowerRes.isComplianceBlock).toBe(true)
 
-    // 3) playurl returns is_preview or DRM
     const previewRes = await verifyPublicMediaFromBilibiliApi({
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       fetchImpl: async (input) => {
@@ -286,7 +408,6 @@ describe("Background independent public UGC verification & capability grants (Bl
     expect(previewRes.ok).toBe(false)
     if (!previewRes.ok) expect(previewRes.isComplianceBlock).toBe(true)
 
-    // 4) API failure fails closed (never falls back to client/page trust)
     const netErrRes = await verifyPublicMediaFromBilibiliApi({
       pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
       fetchImpl: async () => {
@@ -294,6 +415,7 @@ describe("Background independent public UGC verification & capability grants (Bl
       }
     })
     expect(netErrRes.ok).toBe(false)
+    expect(netErrRes.isPublicUgc).toBe(false)
   })
 
   it("preserves rawHadAudio and disables DASH (no silent export) when declared audio fails CDN allowlist", async () => {
@@ -345,7 +467,7 @@ describe("Background independent public UGC verification & capability grants (Bl
     }
   })
 
-  it("binds VerifiedMediaGrantStore strictly to (tabId, frameId, bvid, partNumber)", () => {
+  it("binds VerifiedMediaGrantStore strictly to (tabId, frameId, bvid, partNumber) and persists across MV3 SW restart via storage.session (Item 3)", async () => {
     expect(parsePublicUgcPageIdentity("https://www.bilibili.com/video/BV1xx411c7mD?p=3")).toEqual({
       bvid: "BV1xx411c7mD",
       partNumber: 3
@@ -355,70 +477,128 @@ describe("Background independent public UGC verification & capability grants (Bl
     ).toEqual({ bvid: "BV1xx411c7mD", partNumber: 1 })
     expect(parsePublicUgcPageIdentity("https://www.bilibili.com/bangumi/play/ep123")).toBeNull()
 
-    const store = new VerifiedMediaGrantStore()
-    const grant = store.issue({
-      sender: { tabId: 7, frameId: 0, url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1" },
+    let clock = 1_000_000
+    const sessionStorage = createInMemorySessionStorage()
+    const store1 = new VerifiedMediaGrantStore({
+      storage: sessionStorage,
+      nowMs: () => clock
+    })
+    const sender = {
+      tabId: 7,
+      frameId: 0,
+      url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1"
+    }
+    const grant = await store1.issueAndPersist({
+      sender,
       bvid: "BV1xx411c7mD",
       cid: 1001,
       partNumber: 1,
       allowedUrls: ["https://upos.bilivideo.com/v.m4s"]
     })
 
-    // Exact match passes
-    expect(
-      store.resolveForSender(grant.grantId, {
-        tabId: 7,
-        frameId: 0,
-        url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1"
-      })?.grantId
-    ).toBe(grant.grantId)
+    // Exact match passes on original SW instance
+    expect(store1.resolveForSender(grant.grantId, sender)?.grantId).toBe(grant.grantId)
+
+    // Simulate MV3 Service Worker idle shutdown & restart (brand-new store2 with empty memory Map!)
+    const store2 = new VerifiedMediaGrantStore({
+      storage: sessionStorage,
+      nowMs: () => clock
+    })
+    // Memory-only sync check misses before hydration, async check hydrates from storage.session!
+    const restored = await store2.resolveForSenderAsync(grant.grantId, sender)
+    expect(restored?.grantId).toBe(grant.grantId)
+    expect(restored?.allowedUrls.has("https://upos.bilivideo.com/v.m4s")).toBe(true)
+
+    // End-to-end Port START_JOB + pipelined FETCH_RANGE on restarted SW succeeds cleanly!
+    const mock = createMockPort()
+    const store3 = new VerifiedMediaGrantStore({
+      storage: sessionStorage,
+      nowMs: () => clock
+    })
+    attachClipFetchPortHandler(mock.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: (gid) => store3.resolveForSenderAsync(gid, sender),
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {},
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {},
+      fetchImpl: async () =>
+        new Response(new Uint8Array(16), {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-15/1000" }
+        })
+    })
+    mock.sendFromClient({ type: "START_JOB", jobId: "job_restart", grantId: grant.grantId })
+    mock.sendFromClient({
+      type: "FETCH_RANGE",
+      jobId: "job_restart",
+      requestId: "r_after_restart",
+      url: "https://upos.bilivideo.com/v.m4s",
+      start: 0,
+      end: 15
+    })
+    const restartRes = await mock.waitForTerminal("r_after_restart")
+    expect(restartRes.type).toBe("DONE")
 
     // Wrong tab, wrong frame, wrong BV, wrong partNumber, or missing URL MUST fail closed
     expect(
-      store.resolveForSender(grant.grantId, {
+      await store2.resolveForSenderAsync(grant.grantId, {
         tabId: 99,
         frameId: 0,
-        url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1"
+        url: sender.url
       })
     ).toBeNull()
     expect(
-      store.resolveForSender(grant.grantId, {
+      await store2.resolveForSenderAsync(grant.grantId, {
         tabId: 7,
         frameId: 2,
-        url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1"
+        url: sender.url
       })
     ).toBeNull()
     expect(
-      store.resolveForSender(grant.grantId, {
+      await store2.resolveForSenderAsync(grant.grantId, {
         tabId: 7,
         frameId: 0,
         url: "https://www.bilibili.com/video/BV9other99999"
       })
     ).toBeNull()
     expect(
-      store.resolveForSender(grant.grantId, {
+      await store2.resolveForSenderAsync(grant.grantId, {
         tabId: 7,
         frameId: 0,
         url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
       })
     ).toBeNull()
-    expect(store.resolveForSender(grant.grantId, { tabId: 7, frameId: 0 })).toBeNull()
+    expect(
+      await store2.resolveForSenderAsync(grant.grantId, { tabId: 7, frameId: 0 })
+    ).toBeNull()
+
+    // Expired TTL after SW restart MUST NOT be restored
+    clock += GRANT_TTL_MS + 1000
+    const storeExpired = new VerifiedMediaGrantStore({
+      storage: sessionStorage,
+      nowMs: () => clock
+    })
+    expect(await storeExpired.resolveForSenderAsync(grant.grantId, sender)).toBeNull()
   })
 
-  it("handles late initialization after SPA route normalization without missing DASH mode (Blocking #3)", async () => {
+  it("handles late SPA init, auto re-verifies 1x on GRANT_EXPIRED without degrading to WebM, and blocks WebM on mismatched video duration (Items 1 & 3)", async () => {
     const origWindow = globalThis.window
     const origDocument = globalThis.document
     try {
       Object.defineProperty(globalThis, "window", {
         value: {
           location: {
-            href: "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007"
+            href: "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007",
+            search: "?spm_id_from=333.1007"
           }
         },
         configurable: true
       })
       Object.defineProperty(globalThis, "document", {
         value: {
+          title: "Test Public Video",
+          querySelector: () => null,
           createElement: (tag: string) => createFakeDomNode(tag),
           createTextNode: (text: string) => ({ textContent: text })
         },
@@ -430,80 +610,152 @@ describe("Background independent public UGC verification & capability grants (Bl
         duration: 180,
         currentTime: 30,
         videoWidth: 1920,
-        videoHeight: 1080
+        videoHeight: 1080,
+        currentSrc: "blob:https://www.bilibili.com/abc",
+        isConnected: true
       } as unknown as HTMLVideoElement
       const fakeShadowRoot = createFakeDomNode("shadow-root") as unknown as ShadowRoot
 
-      let verifyCalled = 0
+      const makeGrant = (grantId: string) => ({
+        ok: true as const,
+        grantId,
+        bvid: "BV1xx411c7mD",
+        cid: 1001,
+        authoritativeDurationSec: 180,
+        isPublicUgc: true as const,
+        hasDash: true,
+        rawHadAudio: true,
+        playInfo: {
+          pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+          bvid: "BV1xx411c7mD",
+          cid: 1001,
+          routeGeneration: 0,
+          durationSec: 180,
+          isDrm: false,
+          capturedAt: Date.now(),
+          dash: {
+            durationSec: 180,
+            rawHadAudio: true,
+            video: [
+              {
+                id: 80,
+                baseUrl: "https://upos.bilivideo.com/v.m4s",
+                codecs: "avc1.640032",
+                mimeType: "video/mp4",
+                width: 1920,
+                height: 1080
+              }
+            ],
+            audio: [
+              {
+                id: 30280,
+                baseUrl: "https://upos.bilivideo.com/a.m4s",
+                codecs: "mp4a.40.2",
+                mimeType: "audio/mp4"
+              }
+            ]
+          }
+        }
+      })
+
+      let verifyCalls = 0
+      const seenDashGrants: string[] = []
+      const downloads: string[] = []
+      const toasts: string[] = []
+
       const controller = new ClipBarController({
         getVideo: () => fakeVideo,
         getMediaSnapshot: () => ({
           videoEl: fakeVideo,
+          videoSrc: fakeVideo.currentSrc,
           href: "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007",
-          videoKey: "BV1xx411c7mD::p=1",
+          videoKey: "/video/BV1xx411c7mD/",
           bvid: "BV1xx411c7mD",
           routeGeneration: 0
         }),
         getOverlayRoot: () => fakeShadowRoot,
         isDrmDetected: () => false,
-        showToast: () => {},
-        verifyPublicMedia: async (w, h) => {
-          verifyCalled++
-          expect(w).toBe(1920)
-          expect(h).toBe(1080)
-          return {
-            ok: true,
-            grantId: "gr_late_init_test",
-            bvid: "BV1xx411c7mD",
-            cid: 1001,
-            authoritativeDurationSec: 180,
-            isPublicUgc: true,
-            hasDash: true,
-            rawHadAudio: true,
-            playInfo: {
-              pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
-              bvid: "BV1xx411c7mD",
-              cid: 1001,
-              routeGeneration: 0,
-              durationSec: 180,
-              isDrm: false,
-              capturedAt: Date.now(),
-              dash: {
-                durationSec: 180,
-                rawHadAudio: true,
-                video: [
-                  {
-                    id: 80,
-                    baseUrl: "https://upos.bilivideo.com/v.m4s",
-                    codecs: "avc1.640032",
-                    mimeType: "video/mp4",
-                    width: 1920,
-                    height: 1080
-                  }
-                ],
-                audio: [
-                  {
-                    id: 30280,
-                    baseUrl: "https://upos.bilivideo.com/a.m4s",
-                    codecs: "mp4a.40.2",
-                    mimeType: "audio/mp4"
-                  }
-                ]
-              }
-            }
+        showToast: (m) => toasts.push(m),
+        verifyPublicMedia: async () => {
+          verifyCalls++
+          return makeGrant(`gr_v${verifyCalls}`)
+        },
+        checkPermissions: async () => ({ granted: true }),
+        clipDash: async (p) => {
+          seenDashGrants.push(p.grantId)
+          if (p.grantId === "gr_v1") {
+            // Simulate storage.session cleared or TTL expired on first attempt
+            throw new ClipPortError("grant expired", PORT_ERROR_GRANT_EXPIRED)
           }
-        }
+          return {
+            blob: new Blob([new Uint8Array([1, 2, 3])], { type: "video/mp4" }),
+            ext: "mp4",
+            actualStartSec: p.startSec,
+            actualEndSec: p.endSec,
+            engine: "dash-remux"
+          }
+        },
+        downloadClip: (_blob, filename) => downloads.push(filename)
       })
 
-      // Opening clip bar after page has already finished initial SPA normalization
-      // immediately triggers on-demand Background verification and enters DASH MP4 main engine!
+      // 1) Late init after SPA normalization immediately verifies & selects DASH
       controller.show()
       await new Promise((r) => setTimeout(r, 15))
-
-      expect(verifyCalled).toBe(1)
-      expect(controller.isOpen()).toBe(true)
+      expect(verifyCalls).toBe(1)
       expect(controller.getPreferredEngine()).toBe("dash")
-      expect(controller.getVerifiedGrant()?.grantId).toBe("gr_late_init_test")
+      expect(controller.getVerifiedGrant()?.grantId).toBe("gr_v1")
+
+      // 2) Exporting after SW restart/TTL expiry triggers controlled 1x re-verify & succeeds in DASH (never degrades to WebM!)
+      await controller.exportClip(false)
+      expect(verifyCalls).toBe(2)
+      expect(seenDashGrants).toEqual(["gr_v1", "gr_v2"])
+      expect(controller.getPreferredEngine()).toBe("dash")
+      expect(controller.getVerifiedGrant()?.grantId).toBe("gr_v2")
+      expect(downloads.length).toBe(1)
+      expect(downloads[0].endsWith(".mp4")).toBe(true)
+
+      // 3) Pre-WebM media source verification blocks mismatched video duration (e.g. 15s ad/preview stub vs 180s authoritative UGC)
+      let recorderCalled = false
+      const mismatchedVideo = {
+        ...fakeVideo,
+        duration: 15,
+        currentTime: 2
+      } as unknown as HTMLVideoElement
+      const mismatchToasts: string[] = []
+      const webmController = new ClipBarController({
+        getVideo: () => mismatchedVideo,
+        getMediaSnapshot: () => ({
+          videoEl: mismatchedVideo,
+          videoSrc: "blob:https://www.bilibili.com/ad-stub",
+          href: "https://www.bilibili.com/video/BV1xx411c7mD/",
+          videoKey: "/video/BV1xx411c7mD/",
+          bvid: "BV1xx411c7mD",
+          routeGeneration: 0
+        }),
+        getOverlayRoot: () => fakeShadowRoot,
+        isDrmDetected: () => false,
+        showToast: (m) => mismatchToasts.push(m),
+        verifyPublicMedia: async () => ({
+          ok: true,
+          grantId: "gr_durl_only",
+          bvid: "BV1xx411c7mD",
+          cid: 1001,
+          authoritativeDurationSec: 180,
+          isPublicUgc: true,
+          hasDash: false,
+          rawHadAudio: false,
+          playInfo: null
+        }),
+        recordWebm: async () => {
+          recorderCalled = true
+          throw new Error("should never run")
+        }
+      })
+      webmController.show()
+      await new Promise((r) => setTimeout(r, 15))
+      await webmController.exportClip(true)
+      expect(recorderCalled).toBe(false)
+      expect(mismatchToasts.some((t) => t.includes("不一致"))).toBe(true)
     } finally {
       Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
@@ -511,7 +763,7 @@ describe("Background independent public UGC verification & capability grants (Bl
   })
 })
 
-describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 + P0/P1)", () => {
+describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 + Item 3)", () => {
   it("validates sender identity, CDN URLs, range bounds, and strict Content-Range total/EOF rules", () => {
     expect(isAllowedCdnHttpsUrl("https://cn-sh.bilivideo.com/x.m4s")).toBe(true)
     expect(isAllowedCdnHttpsUrl("http://cn-sh.bilivideo.com/x.m4s")).toBe(false)
@@ -534,12 +786,10 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(validateRangeRequestParams(1.5, 100).valid).toBe(false)
     expect(validateRangeRequestParams(0, MAX_SINGLE_RANGE_BYTES).valid).toBe(false)
 
-    // Strict 206 & total > respEnd checks
     expect(validatePartialContentResponse(200, null, 0, 1023).valid).toBe(false)
     expect(validatePartialContentResponse(206, "bytes 0-1023/1023", 0, 1023).valid).toBe(false)
     expect(validatePartialContentResponse(206, "bytes 0-1023/1024", 0, 1023).valid).toBe(true)
 
-    // Normal exact range rejects EOF shortening; probe (allowEofShortening=true) permits exact EOF
     expect(
       validatePartialContentResponse(206, "bytes 0-999/1000", 0, 65535, {
         allowEofShortening: false
@@ -575,11 +825,11 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(userCtrl.signal.aborted).toBe(false)
   })
 
-  it("rejects client-forged allowedUrls / missing grantId and enforces Background grant binding, 206/overflow/opaqueredirect errors, and clean CANCEL", async () => {
+  it("rejects client-forged allowedUrls / missing grantId with structured GRANT_EXPIRED code and enforces Background grant binding, 206/overflow/opaqueredirect errors, and clean CANCEL", async () => {
     const validVideoUrl = "https://upos.bilivideo.com/video.m4s"
     const spoofedPaidUrl = "https://upos.bilivideo.com/spoofed-vip-bangumi.m4s"
 
-    const grantStore = new VerifiedMediaGrantStore()
+    const grantStore = new VerifiedMediaGrantStore({ storage: null })
     const sender = {
       tabId: 12,
       frameId: 0,
@@ -655,17 +905,22 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
       fetchImpl: mockFetch
     })
 
-    // 0a) Spoofed client-supplied allowedUrls without grantId MUST be rejected!
+    // 0a) Spoofed client-supplied allowedUrls without grantId -> rejected with code: GRANT_EXPIRED
     mock.sendFromClient({
       type: "START_JOB",
       jobId: "job_spoof",
       allowedUrls: [spoofedPaidUrl]
     })
     expect(
-      mock.posted.some((m) => m.type === "ERROR" && String(m.error).includes("grantId"))
+      mock.posted.some(
+        (m) =>
+          m.type === "ERROR" &&
+          m.code === PORT_ERROR_GRANT_EXPIRED &&
+          String(m.error).includes("grantId")
+      )
     ).toBe(true)
 
-    // 0b) Forged / unknown grantId MUST be rejected!
+    // 0b) Forged / unknown grantId -> rejected with code: GRANT_EXPIRED
     mock.sendFromClient({
       type: "START_JOB",
       jobId: "job_forged",
@@ -673,10 +928,15 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
       allowedUrls: [spoofedPaidUrl]
     })
     expect(
-      mock.posted.some((m) => m.type === "ERROR" && String(m.error).includes("核验凭证无效"))
+      mock.posted.some(
+        (m) =>
+          m.type === "ERROR" &&
+          m.code === PORT_ERROR_GRANT_EXPIRED &&
+          String(m.error).includes("核验凭证无效")
+      )
     ).toBe(true)
 
-    // 0c) Start job with valid Background-issued grantId (even if client tries to sneak allowedUrls, Background ignores it!)
+    // 0c) Start job with valid Background-issued grantId (client-supplied allowedUrls ignored!)
     mock.sendFromClient({
       type: "START_JOB",
       jobId: "job1",
@@ -684,7 +944,7 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
       allowedUrls: [spoofedPaidUrl]
     })
 
-    // Duplicate START_JOB rejected (cannot reset budget)
+    // Duplicate START_JOB rejected
     mock.sendFromClient({
       type: "START_JOB",
       jobId: "job2",
@@ -707,7 +967,7 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(unboundRes.type).toBe("ERROR")
     expect(String(unboundRes.error)).toContain("白名单")
 
-    // 1) 200 OK -> MUST receive ERROR
+    // 1) 200 OK -> ERROR
     mode = "ok200"
     mock.sendFromClient({
       type: "FETCH_RANGE",
@@ -722,7 +982,7 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(String(res200.error)).toContain("206")
     expect(activeLeases.size).toBe(0)
 
-    // 2) Mismatched 206 Content-Range -> MUST receive ERROR
+    // 2) Mismatched 206 Content-Range -> ERROR
     mode = "bad206"
     mock.sendFromClient({
       type: "FETCH_RANGE",
@@ -736,7 +996,7 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(resBad206.type).toBe("ERROR")
     expect(activeLeases.size).toBe(0)
 
-    // 3) Stream byte overflow -> MUST receive ERROR
+    // 3) Stream byte overflow -> ERROR
     mode = "overflow"
     mock.sendFromClient({
       type: "FETCH_RANGE",
@@ -751,7 +1011,7 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(String(resOverflow.error)).toContain("上限")
     expect(activeLeases.size).toBe(0)
 
-    // 4) Chrome opaqueredirect -> MUST receive ERROR
+    // 4) Chrome opaqueredirect -> ERROR
     mode = "opaque"
     mock.sendFromClient({
       type: "FETCH_RANGE",

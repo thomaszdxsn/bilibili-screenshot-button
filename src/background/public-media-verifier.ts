@@ -5,8 +5,9 @@ import type { CapturedPlayInfo, DashStreamInfo } from "../core/clipper/types"
 
 const VIEW_API_BASE = "https://api.bilibili.com/x/web-interface/view"
 const PLAYURL_API_BASE = "https://api.bilibili.com/x/player/playurl"
-const GRANT_TTL_MS = 10 * 60 * 1000 // 10 minutes
+export const GRANT_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const MAX_STORED_GRANTS = 64
+const SESSION_STORAGE_KEY = "bilishot_verified_media_grants_v1"
 
 export interface PublicPageIdentity {
   bvid: string
@@ -57,6 +58,11 @@ interface RawDashTrack {
   }
 }
 
+interface RawDurlEntry {
+  url?: string
+  length?: number
+}
+
 interface RawViewResponse {
   code?: number
   message?: string
@@ -87,7 +93,7 @@ interface RawPlayurlResponse {
     is_preview?: number
     is_drm?: boolean
     drm_tech_type?: number
-    durl?: unknown[]
+    durl?: RawDurlEntry[]
     dash?: {
       duration?: number
       video?: RawDashTrack[]
@@ -124,6 +130,15 @@ function normalizeVerifiedTrack(raw: RawDashTrack): DashStreamInfo | null {
   }
 }
 
+function hasValidPublicDurl(durl: unknown): boolean {
+  if (!Array.isArray(durl) || durl.length === 0) return false
+  return durl.some((entry) => {
+    if (!entry || typeof entry !== "object") return false
+    const url = (entry as RawDurlEntry).url
+    return typeof url === "string" && isAllowedCdnHttpsUrl(url)
+  })
+}
+
 export interface VerifiedPublicMediaResult {
   ok: true
   pageUrl: string
@@ -140,6 +155,8 @@ export interface VerifiedPublicMediaResult {
 
 export interface FailedPublicMediaResult {
   ok: false
+  isPublicUgc: false
+  hasDash: false
   reason: string
   isComplianceBlock?: boolean
 }
@@ -152,6 +169,16 @@ export type PublicMediaVerificationOutcome =
  * Independently verifies that `pageUrl` corresponds to a public, non-paid, non-DRM UGC
  * Bilibili video by querying `api.bilibili.com` directly from the trusted extension context
  * (with `credentials: "omit"` and `redirect: "error"` — ZERO reliance on MAIN-world data!).
+ *
+ * Fail-closed invariant:
+ * - BOTH `web-interface/view` AND `player/playurl` MUST return HTTP 200 with `code === 0`
+ *   and pass all compliance checks (`redirect_url`, `pay`, `ugc_pay`, `is_upower_exclusive`,
+ *   `is_preview`, `is_drm`, `drm_tech_type`).
+ * - Any `playurl` HTTP error, network failure, JSON error, or business rejection fails closed
+ *   (`ok: false, isPublicUgc: false, hasDash: false`) and NEVER authorizes WebM fallback.
+ * - Non-DASH WebM fallback (`isPublicUgc: true, hasDash: false`) is granted ONLY when both
+ *   APIs succeed with `code === 0`, pass all compliance checks, and return an explicit valid
+ *   public Bilibili CDN stream (`dash` or `durl`).
  */
 export async function verifyPublicMediaFromBilibiliApi(params: {
   pageUrl: string
@@ -163,6 +190,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   if (!compliance.allowed) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: compliance.reason || "当前页面不支持片段截取",
       isComplianceBlock: true
     }
@@ -172,6 +201,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   if (!identity) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "无法从当前公开投稿页面解析有效的 BV 号",
       isComplianceBlock: true
     }
@@ -193,6 +224,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
     if (!viewRes.ok) {
       return {
         ok: false,
+        isPublicUgc: false,
+        hasDash: false,
         reason: `公开投稿元信息核验失败 (HTTP ${viewRes.status})，无法确认该视频为公开 UGC`
       }
     }
@@ -200,6 +233,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   } catch {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "无法连接 B 站公开接口核验视频合规状态，已拒绝切片"
     }
   }
@@ -207,6 +242,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   if (viewJson.code !== 0 || !viewJson.data) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "当前视频未通过公开投稿核验（可能为私密、下架或受限内容）",
       isComplianceBlock: true
     }
@@ -216,6 +253,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   if (typeof vData.redirect_url === "string" && vData.redirect_url.trim().length > 0) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "该页面重定向至番剧/影视或课程内容，为遵守合规规范已禁用片段截取",
       isComplianceBlock: true
     }
@@ -229,6 +268,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   ) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "检测到付费/充电专属内容，为遵守平台版权与商店规范已禁用片段截取",
       isComplianceBlock: true
     }
@@ -244,6 +285,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
     if (!matched || typeof matched.cid !== "number" || !Number.isSafeInteger(matched.cid)) {
       return {
         ok: false,
+        isPublicUgc: false,
+        hasDash: false,
         reason: `未找到分 P (${identity.partNumber}) 对应的公开视频分片信息`
       }
     }
@@ -254,11 +297,17 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   }
 
   if (cid <= 0) {
-    return { ok: false, reason: "未能解析出公开视频的权威 CID" }
+    return {
+      ok: false,
+      isPublicUgc: false,
+      hasDash: false,
+      reason: "未能解析出公开视频的权威 CID"
+    }
   }
 
-  // Step 2: Independently query public unauthenticated DASH playurl using authoritative (bvid, cid)
-  let playJson: RawPlayurlResponse | null = null
+  // Step 2: Independently query public unauthenticated playurl using authoritative (bvid, cid)
+  // STRICT FAIL-CLOSED: any HTTP error, timeout/network error, JSON error, or non-zero code MUST fail!
+  let playJson: RawPlayurlResponse
   try {
     const playRes = await fetchImpl(
       `${PLAYURL_API_BASE}?bvid=${encodeURIComponent(
@@ -270,27 +319,31 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
         redirect: "error"
       }
     )
-    if (playRes.ok) {
-      playJson = (await playRes.json()) as RawPlayurlResponse
+    if (!playRes.ok) {
+      return {
+        ok: false,
+        isPublicUgc: false,
+        hasDash: false,
+        reason: `公开播放流核验失败 (HTTP ${playRes.status})，无法确认该视频不受试看或加密限制`
+      }
     }
+    playJson = (await playRes.json()) as RawPlayurlResponse
   } catch {
-    playJson = null
+    return {
+      ok: false,
+      isPublicUgc: false,
+      hasDash: false,
+      reason: "公开播放流核验请求失败或超时，为遵守合规规范已拒绝切片"
+    }
   }
 
   if (!playJson || playJson.code !== 0 || !playJson.data) {
-    // Public UGC was confirmed by `view`, but DASH playurl unavailable -> allow WebM fallback only (no CDN URLs granted!)
     return {
-      ok: true,
-      pageUrl: params.pageUrl,
-      bvid: identity.bvid,
-      cid,
-      partNumber: identity.partNumber,
-      authoritativeDurationSec,
-      isPublicUgc: true,
+      ok: false,
+      isPublicUgc: false,
       hasDash: false,
-      rawHadAudio: false,
-      playInfo: null,
-      allowedUrls: []
+      reason: `公开播放接口拒绝访问 (code ${String(playJson?.code ?? "unknown")})，无法确认该视频可公开截取`,
+      isComplianceBlock: true
     }
   }
 
@@ -302,25 +355,43 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   ) {
     return {
       ok: false,
+      isPublicUgc: false,
+      hasDash: false,
       reason: "检测到试看或 DRM 加密视频流，已禁用片段截取",
       isComplianceBlock: true
     }
   }
 
+  const playurlDurationSec =
+    typeof pData.timelength === "number" && pData.timelength > 0
+      ? pData.timelength / 1000
+      : authoritativeDurationSec
+
   const dashRaw = pData.dash
+  const hasPublicDurl = hasValidPublicDurl(pData.durl)
+
   if (!dashRaw || !Array.isArray(dashRaw.video) || dashRaw.video.length === 0) {
+    // Only authorize non-DASH WebM fallback when playurl explicitly returned a valid public CDN durl!
+    if (hasPublicDurl) {
+      return {
+        ok: true,
+        pageUrl: params.pageUrl,
+        bvid: identity.bvid,
+        cid,
+        partNumber: identity.partNumber,
+        authoritativeDurationSec: playurlDurationSec || authoritativeDurationSec,
+        isPublicUgc: true,
+        hasDash: false,
+        rawHadAudio: false,
+        playInfo: null,
+        allowedUrls: []
+      }
+    }
     return {
-      ok: true,
-      pageUrl: params.pageUrl,
-      bvid: identity.bvid,
-      cid,
-      partNumber: identity.partNumber,
-      authoritativeDurationSec,
-      isPublicUgc: true,
+      ok: false,
+      isPublicUgc: false,
       hasDash: false,
-      rawHadAudio: false,
-      playInfo: null,
-      allowedUrls: []
+      reason: "公开播放接口未返回有效的公开 DASH 或传统流地址，已拒绝切片"
     }
   }
 
@@ -334,25 +405,33 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
     .filter((t): t is DashStreamInfo => t !== null)
 
   if (videoTracks.length === 0) {
+    if (hasPublicDurl) {
+      return {
+        ok: true,
+        pageUrl: params.pageUrl,
+        bvid: identity.bvid,
+        cid,
+        partNumber: identity.partNumber,
+        authoritativeDurationSec: playurlDurationSec || authoritativeDurationSec,
+        isPublicUgc: true,
+        hasDash: false,
+        rawHadAudio,
+        playInfo: null,
+        allowedUrls: []
+      }
+    }
     return {
-      ok: true,
-      pageUrl: params.pageUrl,
-      bvid: identity.bvid,
-      cid,
-      partNumber: identity.partNumber,
-      authoritativeDurationSec,
-      isPublicUgc: true,
+      ok: false,
+      isPublicUgc: false,
       hasDash: false,
-      rawHadAudio,
-      playInfo: null,
-      allowedUrls: []
+      reason: "公开播放流未包含合法的 B 站 CDN 视频轨，已拒绝切片"
     }
   }
 
   const dashDuration =
     typeof dashRaw.duration === "number" && dashRaw.duration > 0
       ? dashRaw.duration
-      : authoritativeDurationSec
+      : playurlDurationSec || authoritativeDurationSec
 
   const playInfo: CapturedPlayInfo = {
     pageUrl: params.pageUrl,
@@ -377,6 +456,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
   )
 
   if (!selected || (selected.hasDeclaredAudio && !selected.audio)) {
+    // Both view & playurl succeeded with code=0, non-preview, non-DRM, and valid Bilibili CDN video tracks exist,
+    // but DASH pair cannot be muxed (e.g. declared audio track missing valid CDN URL) -> allow WebM fallback only (no CDN URLs granted).
     return {
       ok: true,
       pageUrl: params.pageUrl,
@@ -439,12 +520,97 @@ export interface GrantSenderInfo {
   url?: string
 }
 
+export interface SessionStorageAdapter {
+  get: (key: string) => Promise<Record<string, unknown>>
+  set: (items: Record<string, unknown>) => Promise<void>
+}
+
+interface SerializedGrant {
+  grantId: string
+  tabId?: number
+  frameId?: number
+  bvid: string
+  cid: number
+  partNumber: number
+  allowedUrls: string[]
+  createdAtMs: number
+}
+
+function getDefaultChromeSessionStorage(): SessionStorageAdapter | null {
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.storage?.session &&
+    typeof chrome.storage.session.get === "function" &&
+    typeof chrome.storage.session.set === "function"
+  ) {
+    return {
+      get: (key) => chrome.storage.session.get(key),
+      set: (items) => chrome.storage.session.set(items)
+    }
+  }
+  return null
+}
+
+function deserializeGrant(raw: unknown): VerifiedMediaGrant | null {
+  if (!raw || typeof raw !== "object") return null
+  const r = raw as Record<string, unknown>
+  if (
+    typeof r.grantId !== "string" ||
+    !r.grantId ||
+    typeof r.bvid !== "string" ||
+    !r.bvid ||
+    typeof r.cid !== "number" ||
+    !Number.isSafeInteger(r.cid) ||
+    typeof r.partNumber !== "number" ||
+    !Number.isSafeInteger(r.partNumber) ||
+    typeof r.createdAtMs !== "number" ||
+    !Number.isFinite(r.createdAtMs) ||
+    !Array.isArray(r.allowedUrls)
+  ) {
+    return null
+  }
+  const urls = new Set<string>()
+  for (const u of r.allowedUrls) {
+    if (typeof u === "string" && isAllowedCdnHttpsUrl(u)) {
+      urls.add(u)
+    }
+  }
+  return {
+    grantId: r.grantId,
+    tabId: typeof r.tabId === "number" ? r.tabId : undefined,
+    frameId: typeof r.frameId === "number" ? r.frameId : undefined,
+    bvid: r.bvid,
+    cid: r.cid,
+    partNumber: r.partNumber,
+    allowedUrls: urls,
+    createdAtMs: r.createdAtMs
+  }
+}
+
 /**
  * Background-held capability store mapping opaque `grantId`s issued ONLY by
  * `verifyPublicMediaFromBilibiliApi` to their authoritative allowlisted CDN URLs and sender binding.
+ *
+ * Persists minimal grant records into trusted-context-only `chrome.storage.session` so grants
+ * survive MV3 Service Worker idle shutdown/restart while still strictly honoring TTL & sender binding.
  */
 export class VerifiedMediaGrantStore {
   private readonly grants = new Map<string, VerifiedMediaGrant>()
+  private readonly storage: SessionStorageAdapter | null
+  private readonly nowMs: () => number
+  private hydrated = false
+  private persistQueue: Promise<void> = Promise.resolve()
+
+  constructor(options?: {
+    storage?: SessionStorageAdapter | null
+    nowMs?: () => number
+  }) {
+    this.storage =
+      options && "storage" in options
+        ? (options.storage ?? null)
+        : getDefaultChromeSessionStorage()
+    this.nowMs = options?.nowMs ?? (() => Date.now())
+  }
 
   public issue(params: {
     sender: GrantSenderInfo
@@ -454,7 +620,8 @@ export class VerifiedMediaGrantStore {
     allowedUrls: readonly string[]
   }): VerifiedMediaGrant {
     this.pruneExpired()
-    const grantId = `gr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    const now = this.nowMs()
+    const grantId = `gr_${now}_${Math.random().toString(36).slice(2, 10)}`
     const grant: VerifiedMediaGrant = {
       grantId,
       tabId: params.sender.tabId,
@@ -463,13 +630,28 @@ export class VerifiedMediaGrantStore {
       cid: params.cid,
       partNumber: params.partNumber ?? 1,
       allowedUrls: new Set(params.allowedUrls),
-      createdAtMs: Date.now()
+      createdAtMs: now
     }
     this.grants.set(grantId, grant)
-    if (this.grants.size > MAX_STORED_GRANTS) {
+    while (this.grants.size > MAX_STORED_GRANTS) {
       const oldestKey = this.grants.keys().next().value
-      if (oldestKey) this.grants.delete(oldestKey)
+      if (!oldestKey) break
+      this.grants.delete(oldestKey)
     }
+    this.schedulePersist()
+    return grant
+  }
+
+  public async issueAndPersist(params: {
+    sender: GrantSenderInfo
+    bvid: string
+    cid: number
+    partNumber?: number
+    allowedUrls: readonly string[]
+  }): Promise<VerifiedMediaGrant> {
+    await this.ensureHydrated()
+    const grant = this.issue(params)
+    await this.persistQueue
     return grant
   }
 
@@ -477,29 +659,123 @@ export class VerifiedMediaGrantStore {
     grantId: string,
     sender: GrantSenderInfo
   ): VerifiedMediaGrant | null {
-    this.pruneExpired()
+    const pruned = this.pruneExpired()
+    if (pruned) this.schedulePersist()
     const grant = this.grants.get(grantId)
     if (!grant) return null
-    if (grant.tabId !== undefined && sender.tabId !== grant.tabId) return null
-    if (grant.frameId !== undefined && sender.frameId !== grant.frameId) return null
-    if (!sender.url) return null
+    return this.matchesSender(grant, sender) ? grant : null
+  }
+
+  public async resolveForSenderAsync(
+    grantId: string,
+    sender: GrantSenderInfo
+  ): Promise<VerifiedMediaGrant | null> {
+    const pruned = this.pruneExpired()
+    let grant = this.grants.get(grantId)
+    if (!grant && this.storage) {
+      // Hydrate from trusted-only chrome.storage.session on memory miss (e.g., MV3 SW restart)
+      await this.hydrateFromStorage(true)
+      grant = this.grants.get(grantId)
+    } else if (pruned) {
+      this.schedulePersist()
+    }
+    if (!grant) return null
+    return this.matchesSender(grant, sender) ? grant : null
+  }
+
+  public async flush(): Promise<void> {
+    await this.persistQueue
+  }
+
+  private matchesSender(grant: VerifiedMediaGrant, sender: GrantSenderInfo): boolean {
+    if (grant.tabId !== undefined && sender.tabId !== grant.tabId) return false
+    if (grant.frameId !== undefined && sender.frameId !== grant.frameId) return false
+    if (!sender.url) return false
     const currentIdentity = parsePublicUgcPageIdentity(sender.url)
     if (
       !currentIdentity ||
       currentIdentity.bvid.toLowerCase() !== grant.bvid.toLowerCase() ||
       currentIdentity.partNumber !== grant.partNumber
     ) {
-      return null
+      return false
     }
-    return grant
+    return true
   }
 
-  private pruneExpired(): void {
-    const now = Date.now()
+  private async ensureHydrated(): Promise<void> {
+    if (this.hydrated || !this.storage) {
+      this.hydrated = true
+      return
+    }
+    await this.hydrateFromStorage(false)
+  }
+
+  private async hydrateFromStorage(forceReload: boolean): Promise<void> {
+    if (!this.storage) return
+    if (this.hydrated && !forceReload) return
+    this.hydrated = true
+    try {
+      const data = await this.storage.get(SESSION_STORAGE_KEY)
+      const rawList = data?.[SESSION_STORAGE_KEY]
+      if (!Array.isArray(rawList)) return
+      const now = this.nowMs()
+      let droppedAny = false
+      for (const item of rawList) {
+        const parsed = deserializeGrant(item)
+        if (!parsed || now - parsed.createdAtMs > GRANT_TTL_MS) {
+          droppedAny = true
+          continue
+        }
+        if (!this.grants.has(parsed.grantId)) {
+          this.grants.set(parsed.grantId, parsed)
+        }
+      }
+      while (this.grants.size > MAX_STORED_GRANTS) {
+        const oldestKey = this.grants.keys().next().value
+        if (!oldestKey) break
+        this.grants.delete(oldestKey)
+        droppedAny = true
+      }
+      if (droppedAny) {
+        this.schedulePersist()
+      }
+    } catch {
+      // Ignore transient storage.session read error; fail-closed if grant not in memory
+    }
+  }
+
+  private schedulePersist(): void {
+    if (!this.storage) return
+    const storage = this.storage
+    const snapshot: SerializedGrant[] = []
+    for (const g of this.grants.values()) {
+      snapshot.push({
+        grantId: g.grantId,
+        tabId: g.tabId,
+        frameId: g.frameId,
+        bvid: g.bvid,
+        cid: g.cid,
+        partNumber: g.partNumber,
+        allowedUrls: Array.from(g.allowedUrls),
+        createdAtMs: g.createdAtMs
+      })
+    }
+    this.persistQueue = this.persistQueue
+      .then(() => storage.set({ [SESSION_STORAGE_KEY]: snapshot }))
+      .catch(() => {
+        // Ignore storage write errors so in-memory flow continues cleanly
+      })
+  }
+
+  private pruneExpired(): boolean {
+    const now = this.nowMs()
+    let removed = false
     for (const [id, g] of this.grants.entries()) {
       if (now - g.createdAtMs > GRANT_TTL_MS) {
         this.grants.delete(id)
+        removed = true
       }
     }
+    return removed
   }
 }

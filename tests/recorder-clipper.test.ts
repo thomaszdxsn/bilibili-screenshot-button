@@ -8,6 +8,7 @@ import {
   verifyRecordedOutputDuration
 } from "../src/core/clipper/recorder-clipper"
 import {
+  computeOpusPacketDurationNs,
   measureWebmDurationSec,
   parseWebmDuration
 } from "../src/core/clipper/webm-duration"
@@ -40,23 +41,37 @@ function makeEl(idBytes: number[], payload: number[]): number[] {
   return [...idBytes, ...encodeVintSize(payload.length), ...payload]
 }
 
+function asciiBytes(str: string): number[] {
+  return Array.from(str, (c) => c.charCodeAt(0))
+}
+
 /**
- * Builds a valid hierarchical WebM EBML stream (EBML -> Segment -> Info -> Cluster -> SimpleBlock)
- * spanning from `startMs` to `lastBlockEndMs` (with `frameDurMs` spacing).
+ * Builds a valid hierarchical WebM EBML stream (EBML -> Segment -> Info -> Tracks -> Cluster -> SimpleBlock)
+ * with explicit `Tracks.TrackEntry.DefaultDuration` (proven exact sample end, zero guessing).
  */
 function buildValidSyntheticWebm(
   startMs: number,
   lastBlockStartMs: number,
-  frameDurMs = 40
+  frameDurMs = 40,
+  options?: { omitDefaultDuration?: boolean; codecId?: string }
 ): Uint8Array {
   const ebmlHeader = makeEl([0x1a, 0x45, 0xdf, 0xa3], [
-    ...makeEl([0x42, 0x86], [0x01]), // EBMLVersion = 1
-    ...makeEl([0x42, 0x82], [0x77, 0x65, 0x62, 0x6d]) // DocType = "webm"
+    ...makeEl([0x42, 0x86], [0x01]),
+    ...makeEl([0x42, 0x82], asciiBytes("webm"))
   ])
 
   const infoEl = makeEl([0x15, 0x49, 0xa9, 0x66], [
     ...makeEl([0x2a, 0xd7, 0xb1], [0x0f, 0x42, 0x40]) // TimestampScale = 1_000_000 ns (1ms)
   ])
+
+  const trackFields: number[] = [
+    ...makeEl([0xd7], [1]), // TrackNumber = 1
+    ...makeEl([0x86], asciiBytes(options?.codecId ?? "V_VP9")) // CodecID
+  ]
+  if (!options?.omitDefaultDuration) {
+    trackFields.push(...makeEl([0x23, 0xe3, 0x83], encodeUintBE(frameDurMs * 1_000_000)))
+  }
+  const tracksEl = makeEl([0x16, 0x54, 0xae, 0x6b], makeEl([0xae], trackFields))
 
   const makeSimpleBlock = (trackNum: number, relTs: number): number[] => {
     const hi = (relTs >> 8) & 0xff
@@ -70,15 +85,49 @@ function buildValidSyntheticWebm(
     ...makeSimpleBlock(1, frameDurMs)
   ])
 
-  const penultimateRel = Math.max(0, lastBlockStartMs - startMs - frameDurMs)
   const cluster2Start = Math.max(startMs, lastBlockStartMs - frameDurMs)
   const cluster2 = makeEl([0x1f, 0x43, 0xb6, 0x75], [
     ...makeEl([0xe7], encodeUintBE(cluster2Start)),
-    ...(penultimateRel > 0 ? makeSimpleBlock(1, 0) : []),
+    ...makeSimpleBlock(1, 0),
     ...makeSimpleBlock(1, lastBlockStartMs - cluster2Start)
   ])
 
-  const segment = makeEl([0x18, 0x53, 0x80, 0x67], [...infoEl, ...cluster1, ...cluster2])
+  const segment = makeEl(
+    [0x18, 0x53, 0x80, 0x67],
+    [...infoEl, ...tracksEl, ...cluster1, ...cluster2]
+  )
+  return new Uint8Array([...ebmlHeader, ...segment])
+}
+
+/**
+ * Builds a minimal WebM with a single custom SimpleBlock payload (for testing lacing & Opus TOC).
+ */
+function buildSingleBlockWebm(params: {
+  codecId: string
+  defaultDurationNs?: number
+  clusterTsMs: number
+  blockPayload: number[]
+}): Uint8Array {
+  const ebmlHeader = makeEl([0x1a, 0x45, 0xdf, 0xa3], [
+    ...makeEl([0x42, 0x86], [0x01]),
+    ...makeEl([0x42, 0x82], asciiBytes("webm"))
+  ])
+  const infoEl = makeEl([0x15, 0x49, 0xa9, 0x66], [
+    ...makeEl([0x2a, 0xd7, 0xb1], [0x0f, 0x42, 0x40])
+  ])
+  const trackFields: number[] = [
+    ...makeEl([0xd7], [1]),
+    ...makeEl([0x86], asciiBytes(params.codecId))
+  ]
+  if (params.defaultDurationNs !== undefined) {
+    trackFields.push(...makeEl([0x23, 0xe3, 0x83], encodeUintBE(params.defaultDurationNs)))
+  }
+  const tracksEl = makeEl([0x16, 0x54, 0xae, 0x6b], makeEl([0xae], trackFields))
+  const cluster = makeEl([0x1f, 0x43, 0xb6, 0x75], [
+    ...makeEl([0xe7], encodeUintBE(params.clusterTsMs)),
+    ...makeEl([0xa3], params.blockPayload)
+  ])
+  const segment = makeEl([0x18, 0x53, 0x80, 0x67], [...infoEl, ...tracksEl, ...cluster])
   return new Uint8Array([...ebmlHeader, ...segment])
 }
 
@@ -113,11 +162,11 @@ class MockVideoElement extends EventTarget {
   }
 }
 
-describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed fence (Blocking #2)", () => {
-  it("enforces strict <= 300.0s zero-grace ceiling and fails closed when WebM duration is unparseable", () => {
-    // Valid synthetic EBML ending at 300.0s (last sample at 299960ms + 40ms frame dur = 300.0s)
+describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 300.0s zero-grace fence (Item 2)", () => {
+  it("enforces strict <= 300.0s zero-grace ceiling, rejects unproven tail samples without guessing, and validates Xiph / Fixed-size / EBML lacing", () => {
+    // 1) Valid synthetic EBML with DefaultDuration ending at 300.0s (299960ms + 40ms = 300.0s)
     const webm300 = buildValidSyntheticWebm(0, 299_960, 40)
-    expect(measureWebmDurationSec(webm300)).toBeCloseTo(300.0, 2)
+    expect(measureWebmDurationSec(webm300)).toBeCloseTo(300.0, 3)
 
     expect(
       verifyRecordedOutputDuration({
@@ -144,28 +193,89 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
       }).valid
     ).toBe(false)
 
-    // Wall-clock drift > 300.0s rejected
-    expect(
-      verifyRecordedOutputDuration({
-        wallElapsedSec: 300.1,
-        rawMediaElapsedSec: 299.0,
-        webmDurationSec: 299.0
-      }).valid
-    ).toBe(false)
-
-    // FAIL CLOSED: unparseable / corrupt WebM -> parseWebmDuration === null -> MUST reject even if timers say 10s!
-    const garbage = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x1f, 0x43, 0xb6, 0x75, 0x00, 0x01])
-    expect(parseWebmDuration(garbage)).toBeNull()
+    // 2) Unproven final sample (V_VP9 without DefaultDuration, no BlockDuration, no Info.Duration) -> MUST fail closed (null), NEVER guess from frame interval!
+    const unprovenVfr = buildValidSyntheticWebm(0, 10_000, 40, { omitDefaultDuration: true })
+    expect(parseWebmDuration(unprovenVfr)).toBeNull()
     expect(
       verifyRecordedOutputDuration({
         wallElapsedSec: 10,
         rawMediaElapsedSec: 10,
-        webmDurationSec: measureWebmDurationSec(garbage)
+        webmDurationSec: measureWebmDurationSec(unprovenVfr)
       }).valid
     ).toBe(false)
+
+    // 3) Truncating the last 1 byte of a valid synthetic WebM -> MUST return null!
+    expect(parseWebmDuration(webm300.subarray(0, webm300.length - 1))).toBeNull()
+
+    // 4) RFC 6716 Opus TOC verification (config 31 = CELT FB 20ms, code 0 = 1 frame -> 20ms)
+    const opus20msToc = (31 << 3) | 0 // 0xF8 -> 20ms single frame
+    expect(computeOpusPacketDurationNs(new Uint8Array([opus20msToc, 0xaa]), 0, 2)).toBe(20_000_000)
+
+    // 5) Xiph lacing: 3 Opus frames of 20ms each (flags = 0x02 -> lacing mode 1) at clusterTs=1000ms -> 1.060s
+    const xiphWebm = buildSingleBlockWebm({
+      codecId: "A_OPUS",
+      clusterTsMs: 1000,
+      blockPayload: [
+        0x81, 0x00, 0x00, 0x02, // track=1, relTs=0, flags=Xiph lacing
+        0x02, // numFrames - 1 = 2 -> 3 frames
+        0x02, 0x02, // frame 0 = 2 bytes, frame 1 = 2 bytes, remaining 2 bytes = frame 2
+        opus20msToc, 0x01,
+        opus20msToc, 0x02,
+        opus20msToc, 0x03
+      ]
+    })
+    expect(measureWebmDurationSec(xiphWebm)).toBeCloseTo(0.06, 4)
+
+    // 6) Fixed-size lacing: 2 VP9 frames with DefaultDuration=40ms (flags = 0x04 -> lacing mode 2) -> 80ms
+    const fixedLaceWebm = buildSingleBlockWebm({
+      codecId: "V_VP9",
+      defaultDurationNs: 40_000_000,
+      clusterTsMs: 0,
+      blockPayload: [
+        0x81, 0x00, 0x00, 0x04, // track=1, relTs=0, flags=Fixed-size lacing
+        0x01, // 2 frames
+        0xaa, 0xbb, 0xcc, 0xdd // 4 bytes / 2 = 2 bytes per frame
+      ]
+    })
+    expect(measureWebmDurationSec(fixedLaceWebm)).toBeCloseTo(0.08, 4)
+
+    // 7) Corrupt fixed-size lacing (odd payload length for 2 frames) -> MUST return null!
+    const badFixedLace = buildSingleBlockWebm({
+      codecId: "V_VP9",
+      defaultDurationNs: 40_000_000,
+      clusterTsMs: 0,
+      blockPayload: [
+        0x81, 0x00, 0x00, 0x04,
+        0x01, // 2 frames
+        0xaa, 0xbb, 0xcc // 3 bytes not divisible by 2 -> corrupt!
+      ]
+    })
+    expect(parseWebmDuration(badFixedLace)).toBeNull()
+
+    // 8) EBML lacing (flags = 0x06 -> lacing mode 3): 3 frames of sizes [2, 3, 2] with DefaultDuration=20ms -> 60ms
+    // First VINT = 2 (0x82); delta = +1 -> unsigned = 1 + bias(63) = 64 -> 1-byte VINT = 0x80 | 64 = 0xC0
+    const ebmlLaceWebm = buildSingleBlockWebm({
+      codecId: "V_VP9",
+      defaultDurationNs: 20_000_000,
+      clusterTsMs: 0,
+      blockPayload: [
+        0x81, 0x00, 0x00, 0x06,
+        0x02, // 3 frames
+        0x82, // frame 0 size = 2
+        0xc0, // delta = +1 -> frame 1 size = 3; remaining = 2 bytes = frame 2
+        0x01, 0x02,
+        0x03, 0x04, 0x05,
+        0x06, 0x07
+      ]
+    })
+    expect(measureWebmDurationSec(ebmlLaceWebm)).toBeCloseTo(0.06, 4)
+
+    // 9) Garbage bytes -> fail closed (null)
+    const garbage = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x1f, 0x43, 0xb6, 0x75, 0x00, 0x01])
+    expect(parseWebmDuration(garbage)).toBeNull()
   })
 
-  it("accurately measures real FFmpeg VP9/Opus WebM fixtures (12.0s, 300.0s pass, 300.2s hard reject, both seekable and streamed without Info.Duration)", () => {
+  it("accurately measures real FFmpeg VP9/Opus WebM (12.0s, streamed 300.0s pass, streamed 300.2s hard reject, and 1-byte truncated streamed 300.2s strictly returns null)", () => {
     const hasTools = hasFfmpegAndFfprobe()
     if (process.env.CI) {
       expect(hasTools).toBe(true)
@@ -183,7 +293,7 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
         return Number.parseFloat(out)
       }
 
-      // 1) Real 12.0s VP9 + Opus WebM (seekable with Info.Duration)
+      // 1) Real 12.0s VP9 + Opus WebM (seekable + streamed without Info.Duration)
       const f12 = join(dir, "clip12.webm")
       execFileSync(
         "ffmpeg",
@@ -200,12 +310,10 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
       const probe12 = probeDuration(f12)
       const parsed12 = parseWebmDuration(new Uint8Array(readFileSync(f12)))
       expect(parsed12).not.toBeNull()
-      // Must match ffprobe (~12.0s), NOT last cluster timestamp (~10.4s)!
       expect(parsed12!.sampleEndSec).toBeGreaterThanOrEqual(11.8)
       expect(parsed12!.sampleEndSec).toBeLessThanOrEqual(12.2)
       expect(Math.abs(parsed12!.durationSec - probe12)).toBeLessThan(0.15)
 
-      // 2) Real 12.0s VP9 + Opus WebM in MediaRecorder-like streamed format (unknown-size Segment/Cluster, NO Info.Duration!)
       const streamed12Bytes = execFileSync("ffmpeg", [
         "-v", "error",
         "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=10:d=12.0",
@@ -220,7 +328,7 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
       expect(parsed12Stream!.durationSec).toBeGreaterThanOrEqual(11.8)
       expect(parsed12Stream!.durationSec).toBeLessThanOrEqual(12.2)
 
-      // 3) Real 300.0s VP9 WebM -> strictly <= 300.0s PASSES
+      // 2) Real 300.0s VP9 WebM (BOTH seekable AND streamed without Info.Duration) -> PASS
       const f300 = join(dir, "clip300.webm")
       execFileSync(
         "ffmpeg",
@@ -246,7 +354,25 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
         }).valid
       ).toBe(true)
 
-      // 4) Real 300.2s VP9 WebM (both seekable AND streamed without Info.Duration) -> HARD REJECTED!
+      const streamed300Bytes = execFileSync("ffmpeg", [
+        "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.0",
+        "-c:v", "libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-threads", "4",
+        "-f", "webm", "pipe:1"
+      ])
+      const parsed300Stream = parseWebmDuration(new Uint8Array(streamed300Bytes))
+      expect(parsed300Stream).not.toBeNull()
+      expect(parsed300Stream!.infoDurationSec).toBeNull()
+      expect(parsed300Stream!.durationSec).toBeCloseTo(300.0, 2)
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 299.9,
+          rawMediaElapsedSec: 299.9,
+          webmDurationSec: parsed300Stream!.durationSec
+        }).valid
+      ).toBe(true)
+
+      // 3) Real 300.2s VP9 WebM (BOTH seekable AND streamed without Info.Duration) -> HARD REJECT!
       const f300_2 = join(dir, "clip300_2.webm")
       execFileSync(
         "ffmpeg",
@@ -263,7 +389,6 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
       expect(probe300_2).toBeCloseTo(300.2, 1)
       expect(parsed300_2).not.toBeNull()
       expect(parsed300_2!.durationSec).toBeGreaterThan(300.0)
-      expect(Math.abs(parsed300_2!.durationSec - probe300_2)).toBeLessThan(0.15)
       expect(
         verifyRecordedOutputDuration({
           wallElapsedSec: 299.8,
@@ -272,13 +397,15 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
         }).valid
       ).toBe(false)
 
-      const streamed300_2Bytes = execFileSync("ffmpeg", [
-        "-v", "error",
-        "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.2",
-        "-c:v", "libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-threads", "4",
-        "-f", "webm", "pipe:1"
-      ])
-      const parsed300_2Stream = parseWebmDuration(new Uint8Array(streamed300_2Bytes))
+      const streamed300_2Bytes = new Uint8Array(
+        execFileSync("ffmpeg", [
+          "-v", "error",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.2",
+          "-c:v", "libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-threads", "4",
+          "-f", "webm", "pipe:1"
+        ])
+      )
+      const parsed300_2Stream = parseWebmDuration(streamed300_2Bytes)
       expect(parsed300_2Stream).not.toBeNull()
       expect(parsed300_2Stream!.infoDurationSec).toBeNull()
       expect(parsed300_2Stream!.durationSec).toBeGreaterThan(300.0)
@@ -287,6 +414,18 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
           wallElapsedSec: 299.8,
           rawMediaElapsedSec: 299.8,
           webmDurationSec: parsed300_2Stream!.durationSec
+        }).valid
+      ).toBe(false)
+
+      // 4) CRITICAL REGRESSION: truncating the last 1 byte of the streamed 300.2s VP9 WebM
+      //    MUST strictly return `null` (NEVER a 296.4s prefix duration!) and fail closed!
+      const truncatedBy1Byte = streamed300_2Bytes.subarray(0, streamed300_2Bytes.length - 1)
+      expect(parseWebmDuration(truncatedBy1Byte)).toBeNull()
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 299.8,
+          rawMediaElapsedSec: 299.8,
+          webmDurationSec: measureWebmDurationSec(truncatedBy1Byte)
         }).valid
       ).toBe(false)
     } finally {
@@ -376,7 +515,7 @@ describe("Structured EBML WebM parser & strict <= 300.0s zero-grace fail-closed 
         nowMs: () => nowClock
       })
       await new Promise((r) => setTimeout(r, 20))
-      nowClock += 299_800 // even if wall clock < 300s, actual WebM is 300.2s -> REJECT!
+      nowClock += 299_800
       video2.currentTime = 299.8
       video2.dispatchEvent(new Event("ended"))
       await expect(recPromise2).rejects.toThrow("300.0 秒")

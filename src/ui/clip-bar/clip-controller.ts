@@ -15,6 +15,7 @@ import {
   cancelPendingClipPermissions,
   checkClipPermissions,
   clipDashStreamToMp4,
+  isGrantExpiredError,
   requestClipPermissions,
   requestVerifiedPublicMedia,
   type PublicMediaGrantResponse,
@@ -25,6 +26,7 @@ import type { ClipProgress } from "../../core/clipper/types"
 
 export interface MediaIdentitySnapshot {
   videoEl: HTMLVideoElement | null
+  videoSrc?: string
   href: string
   videoKey: string
   bvid: string
@@ -37,11 +39,16 @@ export interface ClipControllerDeps {
   getOverlayRoot: () => ShadowRoot
   isDrmDetected: () => boolean
   showToast: (message: string, variant?: "success" | "info" | "error") => void
-  /** Injectable verifier for deterministic unit tests */
+  /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
     targetHeight: number
   ) => Promise<PublicMediaGrantResponse>
+  checkPermissions?: typeof checkClipPermissions
+  requestPermissions?: typeof requestClipPermissions
+  clipDash?: typeof clipDashStreamToMp4
+  recordWebm?: typeof recordVideoClipToWebm
+  downloadClip?: (blob: Blob, filename: string) => void
 }
 
 function isSameMediaSnapshot(
@@ -49,6 +56,7 @@ function isSameMediaSnapshot(
   b: MediaIdentitySnapshot
 ): boolean {
   if (!a.videoEl || a.videoEl !== b.videoEl) return false
+  if ((a.videoSrc ?? "") !== (b.videoSrc ?? "")) return false
   if (a.videoKey !== b.videoKey) return false
   if (a.routeGeneration !== b.routeGeneration) return false
   if (a.bvid.toLowerCase() !== b.bvid.toLowerCase()) return false
@@ -342,6 +350,48 @@ export class ClipBarController {
     this.render()
   }
 
+  private verifyVideoMatchesPublicGrant(
+    video: HTMLVideoElement,
+    grant: VerifiedPublicMediaGrantResponse,
+    initialSnapshot: MediaIdentitySnapshot
+  ): { ok: true } | { ok: false; reason: string } {
+    if (grant.isPublicUgc !== true) {
+      return { ok: false, reason: "当前视频未通过后台公开投稿核验，已拒绝切片" }
+    }
+    const curSnapshot = this.deps.getMediaSnapshot()
+    if (!isSameMediaSnapshot(initialSnapshot, curSnapshot)) {
+      return { ok: false, reason: "当前视频源或页面分 P 已切换，已中止片段截取" }
+    }
+    if (curSnapshot.bvid.toLowerCase() !== grant.bvid.toLowerCase()) {
+      return { ok: false, reason: "当前页面 BV 号与后台核验结果不一致，已拒绝切片" }
+    }
+    const compliance = this.getComplianceStatus()
+    if (!compliance.allowed) {
+      return { ok: false, reason: compliance.reason ?? "当前页面已不再允许切片" }
+    }
+    if (video.isConnected === false || video.readyState < 2) {
+      return { ok: false, reason: "播放器视频源未就绪或已脱离页面，无法确认公开媒体来源" }
+    }
+    if (
+      grant.authoritativeDurationSec > 0 &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0
+    ) {
+      const allowedDrift = Math.max(5, grant.authoritativeDurationSec * 0.05)
+      if (Math.abs(video.duration - grant.authoritativeDurationSec) > allowedDrift) {
+        return {
+          ok: false,
+          reason: "播放器当前视频时长与公开投稿元数据不一致（可能为贴片广告、试看或切源），已拒绝录制"
+        }
+      }
+    }
+    return { ok: true }
+  }
+
+  public async exportClip(forceRecorder = false): Promise<void> {
+    await this.startExport(forceRecorder)
+  }
+
   private async startExport(forceRecorder = false): Promise<void> {
     if (this.busy) return
 
@@ -371,6 +421,12 @@ export class ClipBarController {
       }
     }
 
+    const sourceCheck = this.verifyVideoMatchesPublicGrant(video, grant, initialSnapshot)
+    if (!sourceCheck.ok) {
+      this.deps.showToast(sourceCheck.reason, "error")
+      return
+    }
+
     const effectiveDuration =
       grant.authoritativeDurationSec > 0
         ? Math.min(
@@ -397,6 +453,12 @@ export class ClipBarController {
     const useRecorder =
       forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
 
+    const checkPerms = this.deps.checkPermissions ?? checkClipPermissions
+    const reqPerms = this.deps.requestPermissions ?? requestClipPermissions
+    const runDash = this.deps.clipDash ?? clipDashStreamToMp4
+    const runRecorder = this.deps.recordWebm ?? recordVideoClipToWebm
+    const doDownload = this.deps.downloadClip ?? downloadBlob
+
     try {
       if (!useRecorder && grant.playInfo) {
         this.progress = {
@@ -407,7 +469,7 @@ export class ClipBarController {
         this.render()
 
         this.activePermissionWaiterId = waiterId
-        let perm = await checkClipPermissions()
+        let perm = await checkPerms()
         if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
         this.activePermissionWaiterId = null
 
@@ -419,7 +481,7 @@ export class ClipBarController {
           }
           this.render()
           this.activePermissionWaiterId = waiterId
-          perm = await requestClipPermissions(waiterId)
+          perm = await reqPerms(waiterId)
           if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
           this.activePermissionWaiterId = null
         }
@@ -438,22 +500,78 @@ export class ClipBarController {
           return
         }
 
-        const result = await clipDashStreamToMp4({
-          grantId: grant.grantId,
-          playInfo: grant.playInfo,
-          videoWidth: video.videoWidth,
-          videoHeight: video.videoHeight,
-          startSec: this.startSec,
-          endSec: this.endSec,
-          signal: controller.signal,
-          onProgress: (p) => {
-            if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
-            this.progress = p
-            this.render()
-          }
-        })
+        let activeGrant: VerifiedPublicMediaGrantResponse = grant
+        let result: Awaited<ReturnType<typeof clipDashStreamToMp4>> | null = null
 
-        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+          if (!activeGrant.playInfo) {
+            throw new Error("未检测到可切片的公开 DASH 流")
+          }
+          try {
+            result = await runDash({
+              grantId: activeGrant.grantId,
+              playInfo: activeGrant.playInfo,
+              videoWidth: video.videoWidth,
+              videoHeight: video.videoHeight,
+              startSec: this.startSec,
+              endSec: this.endSec,
+              signal: controller.signal,
+              onProgress: (p) => {
+                if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+                this.progress = p
+                this.render()
+              }
+            })
+            break
+          } catch (dashErr) {
+            if (attempt === 0 && isGrantExpiredError(dashErr)) {
+              // Controlled 1x auto re-verification on MV3 SW restart / TTL expiry / LRU eviction
+              this.verifiedMedia = null
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              const retryCompliance = this.getComplianceStatus()
+              if (!retryCompliance.allowed) {
+                this.deps.showToast(retryCompliance.reason ?? "当前页面已不再允许切片", "info")
+                this.close()
+                return
+              }
+              this.progress = {
+                phase: "permission",
+                percent: 5,
+                message: "后台核验凭证已过期，正在自动重新核验公开流..."
+              }
+              this.render()
+              const refreshed = await this.verifyCurrentMediaNow()
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              if (!refreshed || !refreshed.hasDash || !refreshed.playInfo) {
+                throw new Error(
+                  this.verificationError || "自动重新核验公开 DASH 流失败，请稍后重试"
+                )
+              }
+              const postRefreshCheck = this.verifyVideoMatchesPublicGrant(
+                video,
+                refreshed,
+                initialSnapshot
+              )
+              if (!postRefreshCheck.ok) {
+                throw new Error(postRefreshCheck.reason)
+              }
+              const retryPerm = await checkPerms()
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              if (!retryPerm.granted) {
+                this.preferredEngine = "recorder"
+                this.fallbackHint =
+                  "CDN 切片权限已撤销，可切换至「本地播放录制模式 (WebM)」。"
+                return
+              }
+              activeGrant = refreshed
+              continue
+            }
+            throw dashErr
+          }
+        }
+
+        if (!result || !this.isJobOwner(myGen, controller, initialSnapshot)) return
 
         const meta = getVideoMetadata()
         const filename = buildClipFilename(
@@ -462,7 +580,7 @@ export class ClipBarController {
           result.actualEndSec,
           result.ext
         )
-        downloadBlob(result.blob, filename)
+        doDownload(result.blob, filename)
         this.deps.showToast(
           `✓ 已保存 MP4 片段 (${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
             result.actualEndSec
@@ -470,7 +588,14 @@ export class ClipBarController {
           "success"
         )
       } else {
-        const result = await recordVideoClipToWebm({
+        // Re-verify video element still matches verified public UGC grant right before WebM capture
+        const preWebmCheck = this.verifyVideoMatchesPublicGrant(video, grant, initialSnapshot)
+        if (!preWebmCheck.ok) {
+          this.deps.showToast(preWebmCheck.reason, "error")
+          return
+        }
+
+        const result = await runRecorder({
           video,
           startSec: this.startSec,
           endSec: this.endSec,
@@ -491,7 +616,7 @@ export class ClipBarController {
           result.actualEndSec,
           result.ext
         )
-        downloadBlob(result.blob, filename)
+        doDownload(result.blob, filename)
         this.deps.showToast(
           `✓ 已保存本地录制片段 (${formatDisplayTime(
             result.actualStartSec

@@ -12,6 +12,13 @@ import { isAuthorizedContentSender } from "./range-guard"
 const DNR_REFERER_RULE_ID = 9101
 const grantStore = new VerifiedMediaGrantStore()
 
+// Defensively enforce trusted-contexts-only access on chrome.storage.session
+if (chrome.storage?.session?.setAccessLevel) {
+  chrome.storage.session
+    .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
+    .catch(() => {})
+}
+
 async function hasClipPermissions(): Promise<boolean> {
   return chrome.permissions.contains({
     origins: [...OPTIONAL_CLIP_ORIGINS],
@@ -244,7 +251,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Independent Background-side public UGC verification via api.bilibili.com (uses browser-trusted sender.url!)
   if (message.type === "BILISHOT_VERIFY_PUBLIC_MEDIA") {
     if (!isAuthorizedContentSender(sender, chrome.runtime.id) || !sender.url) {
-      sendResponse({ ok: false, reason: "未授权的发送方或缺少可信页面地址" })
+      sendResponse({
+        ok: false,
+        isPublicUgc: false,
+        hasDash: false,
+        reason: "未授权的发送方或缺少可信页面地址"
+      })
       return false
     }
     const targetWidth =
@@ -261,12 +273,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       targetWidth,
       targetHeight
     })
-      .then((outcome) => {
+      .then(async (outcome) => {
         if (!outcome.ok) {
           sendResponse(outcome)
           return
         }
-        const grant = grantStore.issue({
+        const grant = await grantStore.issueAndPersist({
           sender: {
             tabId: sender.tab?.id,
             frameId: sender.frameId,
@@ -292,6 +304,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => {
         sendResponse({
           ok: false,
+          isPublicUgc: false,
+          hasDash: false,
           reason: err instanceof Error ? err.message : "公开视频核验失败"
         })
       })
@@ -402,7 +416,7 @@ chrome.runtime.onConnect.addListener((port) => {
   attachClipFetchPortHandler(port, {
     hasClipPermissions,
     resolveGrant: (grantId) =>
-      grantStore.resolveForSender(grantId, {
+      grantStore.resolveForSenderAsync(grantId, {
         tabId: port.sender?.tab?.id,
         frameId: port.sender?.frameId,
         url: port.sender?.url

@@ -60,6 +60,8 @@ export interface VerifiedPublicMediaGrantResponse {
 
 export interface FailedPublicMediaGrantResponse {
   ok: false
+  isPublicUgc: false
+  hasDash: false
   reason: string
   isComplianceBlock?: boolean
 }
@@ -67,6 +69,23 @@ export interface FailedPublicMediaGrantResponse {
 export type PublicMediaGrantResponse =
   | VerifiedPublicMediaGrantResponse
   | FailedPublicMediaGrantResponse
+
+export class ClipPortError extends Error {
+  constructor(
+    message: string,
+    public readonly code?: string
+  ) {
+    super(message)
+    this.name = "ClipPortError"
+  }
+}
+
+export function isGrantExpiredError(err: unknown): boolean {
+  return (
+    err instanceof ClipPortError &&
+    err.code === "GRANT_EXPIRED"
+  )
+}
 
 /**
  * Requests Background SW to independently verify the current tab's real URL against
@@ -87,16 +106,25 @@ export async function requestVerifiedPublicMedia(
         if (chrome.runtime.lastError) {
           resolve({
             ok: false,
+            isPublicUgc: false,
+            hasDash: false,
             reason: chrome.runtime.lastError.message || "后台公开视频核验通道异常"
           })
           return
         }
-        if (res && res.ok === true && typeof res.grantId === "string") {
+        if (
+          res &&
+          res.ok === true &&
+          res.isPublicUgc === true &&
+          typeof res.grantId === "string"
+        ) {
           resolve(res as VerifiedPublicMediaGrantResponse)
           return
         }
         resolve({
           ok: false,
+          isPublicUgc: false,
+          hasDash: false,
           reason:
             typeof res?.reason === "string"
               ? res.reason
@@ -164,6 +192,7 @@ class ClipFetchSession {
     }
   >()
   private closed = false
+  private fatalError: ClipPortError | null = null
 
   constructor(grantId: string) {
     this.jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
@@ -178,8 +207,13 @@ class ClipFetchSession {
     this.port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== "object") return
       const reqId = String(msg.requestId || "")
+      const code = typeof msg.code === "string" ? msg.code : undefined
       if (msg.type === "ERROR" && !reqId) {
-        const err = new Error(typeof msg.error === "string" ? msg.error : "切片会话启动失败")
+        const err = new ClipPortError(
+          typeof msg.error === "string" ? msg.error : "切片会话启动失败",
+          code
+        )
+        this.fatalError = err
         for (const req of this.pending.values()) {
           window.clearTimeout(req.timer)
           req.reject(err)
@@ -198,13 +232,20 @@ class ClipFetchSession {
       } else if (msg.type === "ERROR") {
         window.clearTimeout(req.timer)
         this.pending.delete(reqId)
-        req.reject(new Error(typeof msg.error === "string" ? msg.error : "CDN 分片拉取失败"))
+        req.reject(
+          new ClipPortError(
+            typeof msg.error === "string" ? msg.error : "CDN 分片拉取失败",
+            code
+          )
+        )
       }
     })
 
     this.port.onDisconnect.addListener(() => {
       this.closed = true
-      const err = new Error(chrome.runtime.lastError?.message || "后台拉取通道断开")
+      const err =
+        this.fatalError ??
+        new ClipPortError(chrome.runtime.lastError?.message || "后台拉取通道断开")
       for (const req of this.pending.values()) {
         window.clearTimeout(req.timer)
         req.reject(err)
@@ -222,6 +263,9 @@ class ClipFetchSession {
   ): Promise<Uint8Array> {
     if (signal.aborted) {
       return Promise.reject(new DOMException("已取消片段截取", "AbortError"))
+    }
+    if (this.fatalError) {
+      return Promise.reject(this.fatalError)
     }
     if (this.closed) {
       return Promise.reject(new Error("后台拉取会话已关闭"))

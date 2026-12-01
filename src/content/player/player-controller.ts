@@ -114,12 +114,14 @@ export class BiliShotPlayerController {
 
   private getMediaSnapshot(): MediaIdentitySnapshot {
     const href = window.location.href
+    const videoEl = this.findVideo()
     const bvid =
       extractBvidFromUrl(href) ||
       new URLSearchParams(window.location.search).get("bvid") ||
       ""
     return {
-      videoEl: this.findVideo(),
+      videoEl,
+      videoSrc: videoEl ? videoEl.currentSrc || videoEl.src || "" : "",
       href,
       videoKey: getVideoKeyFromUrl(href),
       bvid,
