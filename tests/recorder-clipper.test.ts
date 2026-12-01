@@ -606,12 +606,33 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
           expect(streamTypes).not.toContain("audio")
         }
 
-        // Explicitly assert every recorded stream's raw packet DTS is strictly monotonically increasing!
+        // Explicitly assert every packet has valid stream_index & dts, every expected stream has >=1 packet,
+        // and every recorded stream's raw packet DTS is strictly monotonically increasing!
+        const expectedStreamIndices = (probeJson.streams ?? [])
+          .filter((s) => s.codec_type === "video" || s.codec_type === "audio")
+          .map((s) => s.index)
+          .filter((idx): idx is number => typeof idx === "number")
+        expect(expectedStreamIndices.length).toBe(
+          key === "default_av" || key === "vp9_opus_mp4" ? 2 : 1
+        )
+
         const lastDtsByStream = new Map<number, number>()
-        for (const pkt of probeJson.packets ?? []) {
-          if (typeof pkt.stream_index !== "number" || pkt.dts === undefined) continue
+        const packetCountByStream = new Map<number, number>()
+        const packets = probeJson.packets ?? []
+        expect(packets.length).toBeGreaterThan(0)
+        for (let pIdx = 0; pIdx < packets.length; pIdx++) {
+          const pkt = packets[pIdx]
+          if (typeof pkt.stream_index !== "number" || pkt.dts === undefined) {
+            throw new Error(
+              `Packet #${pIdx} missing stream_index or dts in [${key}] (selectedMime=${rec.selectedMime}, kept=${filePath}): ${JSON.stringify(pkt)}`
+            )
+          }
           const dtsNum = Number(pkt.dts)
-          expect(Number.isFinite(dtsNum)).toBe(true)
+          if (!Number.isFinite(dtsNum)) {
+            throw new Error(
+              `Packet #${pIdx} has non-finite dts in [${key}] stream ${pkt.stream_index} (selectedMime=${rec.selectedMime}, kept=${filePath}): ${String(pkt.dts)}`
+            )
+          }
           const prev = lastDtsByStream.get(pkt.stream_index)
           if (prev !== undefined && dtsNum <= prev) {
             throw new Error(
@@ -619,8 +640,14 @@ describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & str
             )
           }
           lastDtsByStream.set(pkt.stream_index, dtsNum)
+          packetCountByStream.set(
+            pkt.stream_index,
+            (packetCountByStream.get(pkt.stream_index) ?? 0) + 1
+          )
         }
-        expect(lastDtsByStream.size).toBeGreaterThanOrEqual(1)
+        for (const sIdx of expectedStreamIndices) {
+          expect(packetCountByStream.get(sIdx) ?? 0).toBeGreaterThanOrEqual(1)
+        }
 
         const probeSec = Number.parseFloat(probeJson.format?.duration || "0")
         const parsed = parseMp4Duration(rec.bytes)

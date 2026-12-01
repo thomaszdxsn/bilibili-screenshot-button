@@ -883,8 +883,9 @@ export const OVERLAY_SHADOW_CSS = `
   position: fixed;
   transform: none;
   width: min(720px, calc(100vw - 24px));
-  max-height: calc(100vh - 24px);
+  max-height: calc(100vh - 16px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 9px 12px;
   gap: 7px;
   z-index: 2147483001;

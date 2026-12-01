@@ -365,7 +365,7 @@ export class ClipBarController {
     if (cRect.width <= 0 || cRect.height <= 0) return
 
     const barRect = this.barEl.getBoundingClientRect()
-    const barH = Math.max(120, barRect.height || 185)
+    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 185)
     const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
 
     // Keep internal top-docking ONLY when player has enough width & height so the Clip Bar stays
@@ -373,20 +373,27 @@ export class ClipBarController {
     const fitsSafelyInside =
       cRect.height >= 360 &&
       cRect.width >= 560 &&
-      12 + barH <= cRect.height * 0.62
+      12 + naturalBarH <= cRect.height * 0.62
 
     if (fitsSafelyInside) {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-compact")
       this.barEl.style.left = ""
       this.barEl.style.top = ""
+      this.barEl.style.bottom = ""
+      this.barEl.style.maxHeight = ""
       return
     }
 
     if (!isFullscreen) {
-      const spaceBelow = window.innerHeight - cRect.bottom - 10
-      const spaceAbove = cRect.top - 10
-      if (spaceBelow >= 90 || spaceAbove >= 90) {
+      const gap = 8
+      const edgeMargin = 8
+      const minExternalHeight = 72
+      const topBelow = Math.ceil(cRect.bottom + gap)
+      const availBelow = Math.floor(window.innerHeight - topBelow - edgeMargin)
+      const availAbove = Math.floor(cRect.top - gap - edgeMargin)
+
+      if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
         this.barEl.classList.remove("bs-clip-compact")
         this.barEl.classList.add("bs-clip-external")
         const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
@@ -395,12 +402,19 @@ export class ClipBarController {
           12,
           Math.max(12, window.innerWidth - barW - 12)
         )
-        const dockBelow = spaceBelow >= barH || spaceBelow >= spaceAbove
-        const top = dockBelow
-          ? clampNumber(cRect.bottom + 8, 8, Math.max(8, window.innerHeight - Math.min(barH, 160) - 8))
-          : Math.max(8, cRect.top - barH - 8)
+        const dockBelow = availBelow >= naturalBarH || availBelow >= availAbove
         this.barEl.style.left = `${Math.round(left)}px`
-        this.barEl.style.top = `${Math.round(top)}px`
+        if (dockBelow) {
+          // Strict invariant: NEVER pull top above cRect.bottom + gap; constrain maxHeight to available space below.
+          this.barEl.style.top = `${topBelow}px`
+          this.barEl.style.bottom = ""
+          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availBelow)}px`
+        } else {
+          // Strict invariant: pin bottom edge above cRect.top - gap; constrain maxHeight to available space above.
+          this.barEl.style.top = "auto"
+          this.barEl.style.bottom = `${Math.ceil(window.innerHeight - cRect.top + gap)}px`
+          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
+        }
         return
       }
     }
@@ -410,6 +424,8 @@ export class ClipBarController {
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
     this.barEl.style.top = ""
+    this.barEl.style.bottom = ""
+    this.barEl.style.maxHeight = ""
   }
 
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
