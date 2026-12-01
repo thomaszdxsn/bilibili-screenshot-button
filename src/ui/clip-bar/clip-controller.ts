@@ -1,6 +1,7 @@
 import {
   buildClipFilename,
   downloadBlob,
+  formatClipInputTime,
   formatDisplayTime,
   parseDisplayTime
 } from "../../core/exporter"
@@ -26,7 +27,14 @@ import {
   recordVideoClip
 } from "../../core/clipper/recorder-clipper"
 import type { ClipProgress } from "../../core/clipper/types"
-import { getUiLocale, t, toFriendlyClipError } from "../../shared/i18n"
+import {
+  formatComplianceReason,
+  formatRangeReason,
+  formatRecordProgress,
+  getUiLocale,
+  t,
+  toFriendlyClipError
+} from "../../shared/i18n"
 import { clampNumber } from "../../shared/settings"
 import type { ToastOptions } from "../../content/player/player-controller"
 
@@ -122,6 +130,8 @@ function isSameMediaSnapshot(
 
 interface PreviewRestoreState {
   video: HTMLVideoElement
+  snapshot: MediaIdentitySnapshot
+  previewGen: number
   currentTime: number
   paused: boolean
   muted: boolean
@@ -136,6 +146,7 @@ interface ClipBarRefs {
   trackEl: HTMLDivElement
   selectionEl: HTMLDivElement
   playheadEl: HTMLDivElement
+  moveGrip: HTMLButtonElement
   startThumb: HTMLButtonElement
   endThumb: HTMLButtonElement
   startInput: HTMLInputElement
@@ -173,6 +184,8 @@ export class ClipBarController {
   private endSec = 20
   private startDraftError: string | null = null
   private endDraftError: string | null = null
+  private startInputDirty = false
+  private endInputDirty = false
   private busy = false
   private verifyingMedia = false
   private verifyGeneration = 0
@@ -194,11 +207,14 @@ export class ClipBarController {
   private noticeDetail: string | null = null
   private preferredEngine: "dash" | "recorder" = "dash"
 
-  // Preview playback state
+  // Preview playback & live playhead state
   private previewing = false
   private loopPreview = false
+  private previewGeneration = 0
   private previewRestore: PreviewRestoreState | null = null
   private previewTimer: number | null = null
+  private playheadBoundVideo: HTMLVideoElement | null = null
+  private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
 
   constructor(private readonly deps: ClipControllerDeps) {}
 
@@ -251,12 +267,7 @@ export class ClipBarController {
     const compliance = this.getComplianceStatus()
     if (!compliance.allowed) {
       this.deps.showToast(
-        compliance.reason ??
-          t(
-            "只能保存公开投稿的片段，这条视频不支持保存",
-            "Only public videos can be clipped.",
-            locale
-          ),
+        formatComplianceReason(compliance.reasonCode, locale),
         "info"
       )
       return
@@ -275,6 +286,8 @@ export class ClipBarController {
     this.endSec = win.endSec
     this.startDraftError = null
     this.endDraftError = null
+    this.startInputDirty = false
+    this.endInputDirty = false
 
     this.noticeMessage = null
     this.noticeDetail = null
@@ -282,11 +295,29 @@ export class ClipBarController {
     this.verificationError = null
     this.verificationDetail = null
     this.open = true
+    this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
     this.ensureBarMounted()
     this.syncDom(true)
     void this.verifyCurrentMediaNow()
     void this.refreshQuickSavePermissionHint()
+  }
+
+  private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
+    this.detachPlayheadVideoListener()
+    if (!video || typeof video.addEventListener !== "function") return
+    this.playheadBoundVideo = video
+    video.addEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
+    video.addEventListener("seeked", this.onPlayheadTimeUpdateBound)
+  }
+
+  private detachPlayheadVideoListener(): void {
+    if (!this.playheadBoundVideo) return
+    if (typeof this.playheadBoundVideo.removeEventListener === "function") {
+      this.playheadBoundVideo.removeEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
+      this.playheadBoundVideo.removeEventListener("seeked", this.onPlayheadTimeUpdateBound)
+    }
+    this.playheadBoundVideo = null
   }
 
   private async refreshQuickSavePermissionHint(): Promise<void> {
@@ -336,13 +367,13 @@ export class ClipBarController {
       if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
 
       if (!res.ok) {
-        const friendly = toFriendlyClipError(res.reason, locale)
+        const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
         this.verifiedMedia = null
         this.verificationError = friendly.summary
         this.verificationDetail = friendly.detail ?? null
         if (res.isComplianceBlock) {
           this.deps.showToast(friendly.summary, "info")
-          this.close()
+          this.close({ restorePreview: false })
         }
         return null
       }
@@ -368,6 +399,7 @@ export class ClipBarController {
   }
 
   public stopPreview(restoreState = true): void {
+    this.previewGeneration++
     if (this.previewTimer !== null) {
       window.clearInterval(this.previewTimer)
       this.previewTimer = null
@@ -375,7 +407,13 @@ export class ClipBarController {
     this.previewing = false
     const snap = this.previewRestore
     this.previewRestore = null
-    if (restoreState && snap && snap.video.isConnected !== false) {
+    if (
+      restoreState &&
+      snap &&
+      snap.video.isConnected !== false &&
+      !this.deps.isDrmDetected() &&
+      isSameMediaSnapshot(snap.snapshot, this.deps.getMediaSnapshot())
+    ) {
       snap.video.playbackRate = snap.playbackRate
       snap.video.muted = snap.muted
       if (snap.paused) {
@@ -397,13 +435,17 @@ export class ClipBarController {
       this.stopPreview(true)
       return
     }
-    const video = this.deps.getVideo()
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
     if (!video) return
     const val = validateClipRange(this.startSec, this.endSec, this.getEffectiveDuration())
     if (!val.valid) return
 
+    const previewGen = ++this.previewGeneration
     this.previewRestore = {
       video,
+      snapshot,
+      previewGen,
       currentTime: video.currentTime,
       paused: video.paused,
       muted: video.muted,
@@ -414,9 +456,17 @@ export class ClipBarController {
     void video.play().catch(() => {})
 
     this.previewTimer = window.setInterval(() => {
-      if (!this.previewing) return
-      const v = this.deps.getVideo()
-      if (!v || v !== this.previewRestore?.video) {
+      if (!this.previewing || !this.previewRestore || this.previewRestore.previewGen !== previewGen) {
+        return
+      }
+      const curSnapshot = this.deps.getMediaSnapshot()
+      const v = curSnapshot.videoEl
+      if (
+        !v ||
+        v !== this.previewRestore.video ||
+        this.deps.isDrmDetected() ||
+        !isSameMediaSnapshot(this.previewRestore.snapshot, curSnapshot)
+      ) {
         this.stopPreview(false)
         return
       }
@@ -434,8 +484,9 @@ export class ClipBarController {
     this.syncDom()
   }
 
-  public close(): void {
-    this.stopPreview(true)
+  public close(options: { restorePreview?: boolean } = {}): void {
+    this.stopPreview(options.restorePreview ?? true)
+    this.detachPlayheadVideoListener()
     this.verifyGeneration++
     this.verifyingMedia = false
     this.cancelActiveJob()
@@ -459,16 +510,18 @@ export class ClipBarController {
   public onVideoRouteChanged(): void {
     this.verifiedMedia = null
     this.verifyGeneration++
+    this.stopPreview(false)
     if (this.busy || this.open) {
-      this.close()
+      this.close({ restorePreview: false })
     }
   }
 
   public onDrmOrMediaInvalidated(reason?: string): void {
     this.verifiedMedia = null
     this.verifyGeneration++
+    this.stopPreview(false)
     if (this.busy || this.open) {
-      this.close()
+      this.close({ restorePreview: false })
       if (reason) {
         this.deps.showToast(reason, "info")
       }
@@ -479,17 +532,19 @@ export class ClipBarController {
     if (this.busy) return
     const video = this.deps.getVideo()
     const dur = this.getEffectiveDuration()
-    const now =
-      video && Number.isFinite(video.currentTime) ? video.currentTime : this.anchorNowSec
     if (kind === "last15") {
-      const w = computeDefaultClipWindow(now, dur, 15)
+      const w = computeDefaultClipWindow(this.anchorNowSec, dur, 15)
       this.startSec = w.startSec
       this.endSec = w.endSec
     } else if (kind === "last30") {
-      const w = computeDefaultClipWindow(now, dur, 30)
+      const w = computeDefaultClipWindow(this.anchorNowSec, dur, 30)
       this.startSec = w.startSec
       this.endSec = w.endSec
     } else {
+      const now =
+        !this.previewing && video && Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : this.anchorNowSec
       const safeStart = Math.max(0, Math.round(now * 10) / 10)
       const safeEnd =
         dur > 0 ? Math.min(dur, safeStart + 20) : safeStart + 20
@@ -642,9 +697,7 @@ export class ClipBarController {
     if (!compliance.allowed) {
       return {
         ok: false,
-        reason:
-          compliance.reason ??
-          t("只能保存公开投稿的片段，这条视频不支持保存", "This video cannot be clipped.", locale)
+        reason: formatComplianceReason(compliance.reasonCode, locale)
       }
     }
     if (video.isConnected === false || video.readyState < 2) {
@@ -687,11 +740,10 @@ export class ClipBarController {
     const compliance = this.getComplianceStatus()
     if (!compliance.allowed) {
       this.deps.showToast(
-        compliance.reason ??
-          t("只能保存公开投稿的片段，这条视频不支持保存", "This video cannot be clipped.", locale),
+        formatComplianceReason(compliance.reasonCode, locale),
         "error"
       )
-      this.close()
+      this.close({ restorePreview: false })
       return
     }
 
@@ -729,8 +781,7 @@ export class ClipBarController {
     const validation = validateClipRange(this.startSec, this.endSec, effectiveDuration)
     if (!validation.valid) {
       this.deps.showToast(
-        validation.reason ??
-          t("请填写视频以内的时间，例如 01:25", "Enter a valid time within the video.", locale),
+        formatRangeReason(validation.reasonCode, locale),
         "error"
       )
       return
@@ -787,10 +838,10 @@ export class ClipBarController {
         const postPermCompliance = this.getComplianceStatus()
         if (!postPermCompliance.allowed) {
           this.deps.showToast(
-            postPermCompliance.reason ?? t("这条视频不支持保存片段", "This video cannot be clipped.", locale),
+            formatComplianceReason(postPermCompliance.reasonCode, locale),
             "info"
           )
-          this.close()
+          this.close({ restorePreview: false })
           return
         }
 
@@ -855,10 +906,10 @@ export class ClipBarController {
               const retryCompliance = this.getComplianceStatus()
               if (!retryCompliance.allowed) {
                 this.deps.showToast(
-                  retryCompliance.reason ?? t("这条视频不支持保存片段", "This video cannot be clipped.", locale),
+                  formatComplianceReason(retryCompliance.reasonCode, locale),
                   "info"
                 )
-                this.close()
+                this.close({ restorePreview: false })
                 return
               }
               this.progress = {
@@ -944,7 +995,10 @@ export class ClipBarController {
           signal: controller.signal,
           onProgress: (p) => {
             if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
-            this.progress = p
+            this.progress = {
+              ...p,
+              message: formatRecordProgress(p.elapsedSec, p.totalSec, p.percent, locale)
+            }
             this.syncDom()
           }
         })
@@ -1077,7 +1131,7 @@ export class ClipBarController {
     const presetFromNowBtn = makePresetBtn(t("从此开始", "From here", locale), "fromNow")
     presetRow.append(preset15Btn, preset30Btn, presetFromNowBtn)
 
-    // Visual Dual-Handle Range Slider
+    // Visual Dual-Handle Range Slider with outward non-overlapping thumbs + dedicated move grip
     const sliderWrap = document.createElement("div")
     sliderWrap.className = "bs-range-slider"
     const trackEl = document.createElement("div")
@@ -1087,24 +1141,51 @@ export class ClipBarController {
     selectionEl.title = t("拖动可整体平移选区", "Drag to shift selected range", locale)
     const playheadEl = document.createElement("div")
     playheadEl.className = "bs-range-playhead"
+    const moveGrip = document.createElement("button")
+    moveGrip.type = "button"
+    moveGrip.className = "bs-range-move-grip"
+    moveGrip.dataset.role = "clip-move-grip"
+    moveGrip.textContent = "⋮⋮"
+    moveGrip.title = t("拖动整体平移选区（方向键可微调）", "Drag to move range (or use arrow keys)", locale)
+    moveGrip.setAttribute("aria-label", t("整体平移选区把手", "Move clip range handle", locale))
     const startThumb = document.createElement("button")
     startThumb.type = "button"
-    startThumb.className = "bs-range-thumb"
+    startThumb.className = "bs-range-thumb start"
+    startThumb.dataset.role = "clip-start-thumb"
     startThumb.setAttribute("role", "slider")
     startThumb.setAttribute("aria-label", t("开始时间把手", "Start time handle", locale))
     const endThumb = document.createElement("button")
     endThumb.type = "button"
-    endThumb.className = "bs-range-thumb"
+    endThumb.className = "bs-range-thumb end"
+    endThumb.dataset.role = "clip-end-thumb"
     endThumb.setAttribute("role", "slider")
     endThumb.setAttribute("aria-label", t("结束时间把手", "End time handle", locale))
-    trackEl.append(selectionEl, playheadEl, startThumb, endThumb)
+    trackEl.append(selectionEl, playheadEl, moveGrip, startThumb, endThumb)
     sliderWrap.appendChild(trackEl)
 
     this.bindSliderPointer(startThumb, trackEl, "start")
     this.bindSliderPointer(endThumb, trackEl, "end")
     this.bindSliderPointer(selectionEl, trackEl, "move")
+    this.bindSliderPointer(moveGrip, trackEl, "move")
     this.bindThumbKeyboard(startThumb, "start")
     this.bindThumbKeyboard(endThumb, "end")
+    moveGrip.addEventListener("keydown", (e) => {
+      if (this.busy) return
+      const dur = this.getEffectiveDuration()
+      if (dur <= 0) return
+      const step = e.shiftKey ? 5 : 1
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault()
+        e.stopPropagation()
+        const delta = e.key === "ArrowLeft" ? -step : step
+        const next = clampMovedClipWindow(this.startSec, this.endSec, delta, dur)
+        this.startSec = next.startSec
+        this.endSec = next.endSec
+        this.startDraftError = null
+        this.endDraftError = null
+        this.syncDom(true)
+      }
+    })
 
     // Start & End Numeric Inputs with bound <label> + inline field error
     const points = document.createElement("div")
@@ -1123,7 +1204,16 @@ export class ClipBarController {
       input.id = inputId
       input.className = "bs-time-input"
 
-      const commitDraft = () => {
+      input.addEventListener("input", () => {
+        if (which === "start") this.startInputDirty = true
+        else this.endInputDirty = true
+      })
+
+      const commitDraft = (force = false) => {
+        const isDirty = which === "start" ? this.startInputDirty : this.endInputDirty
+        if (!force && !isDirty) {
+          return
+        }
         const parsed = parseDisplayTime(input.value)
         const dur = this.getEffectiveDuration()
         if (parsed === null || (dur > 0 && parsed > dur + 0.05)) {
@@ -1137,9 +1227,11 @@ export class ClipBarController {
         if (which === "start") {
           this.startSec = Math.round(parsed * 10) / 10
           this.startDraftError = null
+          this.startInputDirty = false
         } else {
           this.endSec = Math.round(parsed * 10) / 10
           this.endDraftError = null
+          this.endInputDirty = false
         }
         this.syncDom(true)
       }
@@ -1148,10 +1240,10 @@ export class ClipBarController {
         if (e.key === "Enter") {
           e.preventDefault()
           e.stopPropagation()
-          commitDraft()
+          commitDraft(true)
         }
       })
-      input.addEventListener("blur", commitDraft)
+      input.addEventListener("blur", () => commitDraft(false))
 
       const minusBtn = document.createElement("button")
       minusBtn.type = "button"
@@ -1323,6 +1415,7 @@ export class ClipBarController {
       trackEl,
       selectionEl,
       playheadEl,
+      moveGrip,
       startThumb,
       endThumb,
       startInput: startGrp.input,
@@ -1416,10 +1509,11 @@ export class ClipBarController {
         this.syncDom(true)
       }
 
-      const onEnd = () => {
-        handle.removeEventListener("pointermove", onMove)
-        handle.removeEventListener("pointerup", onEnd)
-        handle.removeEventListener("pointercancel", onEnd)
+      const onEnd = (endEv: PointerEvent) => {
+        if (endEv.pointerId !== pointerId) return
+        window.removeEventListener("pointermove", onMove)
+        window.removeEventListener("pointerup", onEnd)
+        window.removeEventListener("pointercancel", onEnd)
         try {
           if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId)
         } catch {
@@ -1427,9 +1521,9 @@ export class ClipBarController {
         }
       }
 
-      handle.addEventListener("pointermove", onMove)
-      handle.addEventListener("pointerup", onEnd)
-      handle.addEventListener("pointercancel", onEnd)
+      window.addEventListener("pointermove", onMove)
+      window.addEventListener("pointerup", onEnd)
+      window.addEventListener("pointercancel", onEnd)
     })
   }
 
@@ -1463,25 +1557,31 @@ export class ClipBarController {
     if (dur > 0) {
       const startPct = clampNumber((this.startSec / dur) * 100, 0, 100)
       const endPct = clampNumber((this.endSec / dur) * 100, startPct, 100)
+      const midPct = clampNumber((startPct + endPct) / 2, 3, 97)
       r.selectionEl.style.left = `${startPct}%`
-      r.selectionEl.style.width = `${Math.max(1, endPct - startPct)}%`
+      r.selectionEl.style.width = `${Math.max(0.4, endPct - startPct)}%`
+      r.moveGrip.style.left = `${midPct}%`
       r.startThumb.style.left = `${startPct}%`
       r.endThumb.style.left = `${endPct}%`
       r.startThumb.setAttribute("aria-valuemin", "0")
       r.startThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
-      r.startThumb.setAttribute("aria-valuenow", String(Math.round(this.startSec)))
+      r.startThumb.setAttribute("aria-valuenow", String(Math.round(this.startSec * 10) / 10))
+      r.startThumb.setAttribute("aria-valuetext", formatClipInputTime(this.startSec))
       r.endThumb.setAttribute("aria-valuemin", "0")
       r.endThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
-      r.endThumb.setAttribute("aria-valuenow", String(Math.round(this.endSec)))
+      r.endThumb.setAttribute("aria-valuenow", String(Math.round(this.endSec * 10) / 10))
+      r.endThumb.setAttribute("aria-valuetext", formatClipInputTime(this.endSec))
     }
     this.syncPlayheadPosition()
 
     // Inputs: update only when syncInputValues=true and input is not being actively typed with an error
     if (syncInputValues && !this.startDraftError) {
-      r.startInput.value = formatDisplayTime(this.startSec)
+      r.startInput.value = formatClipInputTime(this.startSec)
+      this.startInputDirty = false
     }
     if (syncInputValues && !this.endDraftError) {
-      r.endInput.value = formatDisplayTime(this.endSec)
+      r.endInput.value = formatClipInputTime(this.endSec)
+      this.endInputDirty = false
     }
     r.startErrEl.hidden = !this.startDraftError
     r.startErrEl.textContent = this.startDraftError || ""
@@ -1493,6 +1593,7 @@ export class ClipBarController {
       r.preset15Btn,
       r.preset30Btn,
       r.presetFromNowBtn,
+      r.moveGrip,
       r.startThumb,
       r.endThumb,
       r.startInput,
@@ -1521,15 +1622,14 @@ export class ClipBarController {
     } else if (validation.valid) {
       r.statusTextEl.className = ""
       r.statusTextEl.textContent = t(
-        `已选时长：${formatDisplayTime(validation.durationSec)}`,
-        `Selected: ${formatDisplayTime(validation.durationSec)}`,
+        `已选时长：${formatClipInputTime(validation.durationSec)}`,
+        `Selected: ${formatClipInputTime(validation.durationSec)}`,
         locale
       )
       r.retryVerifyBtn.hidden = true
     } else {
       r.statusTextEl.className = "bs-clip-err"
-      r.statusTextEl.textContent =
-        validation.reason || t("请填写视频以内的时间", "Select a valid range", locale)
+      r.statusTextEl.textContent = formatRangeReason(validation.reasonCode, locale)
       r.retryVerifyBtn.hidden = true
     }
 

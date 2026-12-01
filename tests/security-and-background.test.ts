@@ -21,6 +21,14 @@ import {
 } from "../src/background/range-guard"
 import { isAllowedCdnHttpsUrl } from "../src/core/clipper/bridge-protocol"
 import { ClipPortError } from "../src/core/clipper/dash-clipper"
+import {
+  cancelWaiterInFlight,
+  resolvePerWaiterFlightResult,
+  settleWaiterFlight,
+  type WaiterFlightState
+} from "../src/background/permission-flight"
+import { BiliShotPlayerController } from "../src/content/player/player-controller"
+import { toFriendlyClipError } from "../src/shared/i18n"
 import { ClipBarController } from "../src/ui/clip-bar/clip-controller"
 
 function createMockPort() {
@@ -1072,5 +1080,242 @@ describe("Background CDN range guard & grant-bound Port lifecycle (Blocking #1 +
     expect(mock.posted.length).toBe(beforeCancelCount)
     expect(activeLeases.size).toBe(0)
     expect(activeAborts.size).toBe(0)
+  })
+})
+
+describe("Round 8 security & lifecycle regressions (T1, T2, T3, U8)", () => {
+  it("T1: blocks untrusted synthetic clicks on ToastOptions.actions while permitting trusted user clicks", () => {
+    const origWindow = globalThis.window
+    const origDocument = globalThis.document
+    try {
+      const clickListeners = new Map<unknown, Array<(e: { isTrusted: boolean; stopPropagation: () => void }) => void>>()
+      const makeInteractiveNode = (tag = "div") => {
+        const n = createFakeDomNode(tag)
+        n.addEventListener = (type: string, cb: (e: { isTrusted: boolean; stopPropagation: () => void }) => void) => {
+          if (type === "click") {
+            const list = clickListeners.get(n) ?? []
+            list.push(cb)
+            clickListeners.set(n, list)
+          }
+        }
+        n.attachShadow = () => {
+          const sr = makeInteractiveNode("shadow-root")
+          return sr
+        }
+        return n
+      }
+
+      const body = makeInteractiveNode("body")
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          location: { href: "https://www.bilibili.com/video/BV1xx411c7mD/", search: "" },
+          getComputedStyle: () => ({ position: "relative" }),
+          requestAnimationFrame: (fn: () => void) => {
+            fn()
+            return 1
+          },
+          setTimeout: globalThis.setTimeout.bind(globalThis),
+          clearTimeout: globalThis.clearTimeout.bind(globalThis)
+        },
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          body,
+          fullscreenElement: null,
+          querySelector: () => null,
+          createElement: (tag: string) => makeInteractiveNode(tag)
+        },
+        configurable: true
+      })
+
+      const player = new BiliShotPlayerController()
+      let actionCalls = 0
+      player.showToast("Copy failed", "error", {
+        persistent: true,
+        actions: [{ label: "Retry", primary: true, onClick: () => actionCalls++ }]
+      })
+
+      // Find the action button (.bs-toast-btn) among registered click listeners
+      const actionEntry = Array.from(clickListeners.entries()).find(
+        ([node]) => String((node as { className?: string }).className).includes("bs-toast-btn")
+      )
+      expect(actionEntry).toBeDefined()
+      const [, listeners] = actionEntry!
+
+      // Untrusted synthetic click MUST be ignored
+      for (const cb of listeners) {
+        cb({ isTrusted: false, stopPropagation: () => {} })
+      }
+      expect(actionCalls).toBe(0)
+
+      // Trusted user click MUST fire action
+      for (const cb of listeners) {
+        cb({ isTrusted: true, stopPropagation: () => {} })
+      }
+      expect(actionCalls).toBe(1)
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
+    }
+  })
+
+  it("T2: same-<video> src swap or route invalidation during preview MUST NOT write old time/rate/muted/paused back to reused <video>", () => {
+    const origWindow = globalThis.window
+    const origDocument = globalThis.document
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          location: { href: "https://www.bilibili.com/video/BV1xx411c7mD/", search: "" },
+          setInterval: globalThis.setInterval.bind(globalThis),
+          clearInterval: globalThis.clearInterval.bind(globalThis)
+        },
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          createElement: (tag: string) => createFakeDomNode(tag),
+          createTextNode: (text: string) => ({ textContent: text })
+        },
+        configurable: true
+      })
+
+      const reusedVideo = {
+        readyState: 4,
+        duration: 180,
+        currentTime: 50,
+        paused: true,
+        muted: true,
+        playbackRate: 1.75,
+        videoWidth: 1920,
+        videoHeight: 1080,
+        currentSrc: "blob:https://www.bilibili.com/video-A",
+        isConnected: true,
+        addEventListener() {},
+        removeEventListener() {},
+        play: async () => {
+          reusedVideo.paused = false
+        },
+        pause: () => {
+          reusedVideo.paused = true
+        }
+      }
+
+      let currentBvid = "BV1xx411c7mD"
+      let routeGen = 0
+      const shadowRoot = createFakeDomNode("shadow-root") as unknown as ShadowRoot
+
+      const ctrl = new ClipBarController({
+        getVideo: () => reusedVideo as unknown as HTMLVideoElement,
+        getMediaSnapshot: () => ({
+          videoEl: reusedVideo as unknown as HTMLVideoElement,
+          videoSrc: reusedVideo.currentSrc,
+          href: `https://www.bilibili.com/video/${currentBvid}/`,
+          videoKey: `/video/${currentBvid}/`,
+          bvid: currentBvid,
+          routeGeneration: routeGen
+        }),
+        getOverlayRoot: () => shadowRoot,
+        isDrmDetected: () => false,
+        showToast: () => {},
+        checkPermissions: async () => ({ granted: false }),
+        verifyPublicMedia: async () => ({
+          ok: false,
+          isPublicUgc: false,
+          hasDash: false,
+          reason: "skip",
+          reasonCode: "NETWORK_ERROR"
+        })
+      })
+
+      ctrl.show()
+      ctrl.togglePreview()
+      expect(reusedVideo.currentTime).toBe(30)
+
+      // Simulate Bilibili reusing the EXACT SAME <video> element for Video B!
+      reusedVideo.currentSrc = "blob:https://www.bilibili.com/video-B"
+      reusedVideo.currentTime = 12
+      reusedVideo.paused = false
+      reusedVideo.muted = false
+      reusedVideo.playbackRate = 1.0
+      currentBvid = "BV2yyyyyyyyy"
+      routeGen = 1
+
+      // Even if close() or stopPreview(true) or onVideoRouteChanged() runs, Video B's state MUST NOT be clobbered!
+      ctrl.onVideoRouteChanged()
+      expect(reusedVideo.currentTime).toBe(12)
+      expect(reusedVideo.paused).toBe(false)
+      expect(reusedVideo.muted).toBe(false)
+      expect(reusedVideo.playbackRate).toBe(1.0)
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
+    }
+  })
+
+  it("T3: isolates preferRecorder exclusively to originatorWaiterId across concurrent tabs and clears ownership on originator cancel", () => {
+    // Case A: Tab A (originator) + Tab B (concurrent waiter) settle with preferRecorder=true
+    const resultsA: Array<{ granted: boolean; preferRecorder?: boolean }> = []
+    const resultsB: Array<{ granted: boolean; preferRecorder?: boolean }> = []
+    const flight1: WaiterFlightState = {
+      originatorWaiterId: "tabA",
+      waiters: new Map([
+        ["tabA", (res) => resultsA.push(res)],
+        ["tabB", (res) => resultsB.push(res)]
+      ])
+    }
+    expect(resolvePerWaiterFlightResult("tabA", "tabA", { granted: false, preferRecorder: true })).toEqual({
+      granted: false,
+      preferRecorder: true
+    })
+    expect(resolvePerWaiterFlightResult("tabB", "tabA", { granted: false, preferRecorder: true })).toEqual({
+      granted: false,
+      preferRecorder: false
+    })
+    settleWaiterFlight(flight1, { granted: false, preferRecorder: true })
+    expect(resultsA).toEqual([{ granted: false, preferRecorder: true }])
+    expect(resultsB).toEqual([{ granted: false, preferRecorder: false }])
+
+    // Case B: Tab A cancels before popup settles -> Tab B MUST NOT inherit originator or preferRecorder!
+    const resCancelA: Array<{ granted: boolean; preferRecorder?: boolean }> = []
+    const resCancelB: Array<{ granted: boolean; preferRecorder?: boolean }> = []
+    const flight2: WaiterFlightState = {
+      originatorWaiterId: "tabA",
+      waiters: new Map([
+        ["tabA", (res) => resCancelA.push(res)],
+        ["tabB", (res) => resCancelB.push(res)]
+      ])
+    }
+    const cancelled = cancelWaiterInFlight(flight2, "tabA")
+    expect(cancelled).toBe(true)
+    expect(flight2.waiters.size).toBe(1)
+    expect(flight2.originatorWaiterId).toBeNull()
+    expect(resCancelA[0]).toMatchObject({ granted: false, preferRecorder: false })
+
+    settleWaiterFlight(flight2, { granted: false, preferRecorder: true })
+    expect(resCancelB).toEqual([{ granted: false, preferRecorder: false }])
+  })
+
+  it("U8: HTTP 503 verification failure returns NETWORK_ERROR and maps cleanly to English retry copy with zero Chinese", async () => {
+    const http503 = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) {
+          return new Response(
+            JSON.stringify({ code: 0, data: { bvid: "BV1xx411c7mD", cid: 123, duration: 120 } }),
+            { status: 200 }
+          )
+        }
+        return new Response("Service Unavailable", { status: 503 })
+      }
+    })
+    expect(http503.ok).toBe(false)
+    if (!http503.ok) {
+      expect(http503.reasonCode).toBe("NETWORK_ERROR")
+      const friendlyEn = toFriendlyClipError(http503.reason, "en", http503.reasonCode)
+      expect(/[\u4e00-\u9fff]/.test(friendlyEn.summary)).toBe(false)
+      expect(friendlyEn.summary.toLowerCase()).toContain("try again")
+      expect(friendlyEn.summary.toLowerCase()).not.toContain("cannot be clipped")
+    }
   })
 })

@@ -1175,4 +1175,116 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       rmSync(dir, { recursive: true, force: true })
     }
   }, 25_000)
+
+  it("T4: parseMp4Duration fails closed on unsupported trun version (!= 0/1) and multiple/interleaved finite elst edits", () => {
+    const makeBox = (type: string, payload: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + payload.length)
+      const dv = new DataView(out.buffer)
+      dv.setUint32(0, out.length, false)
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+      out.set(payload, 8)
+      return out
+    }
+    const concat = (...parts: Uint8Array[]): Uint8Array => {
+      const total = parts.reduce((s, p) => s + p.length, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const p of parts) {
+        out.set(p, off)
+        off += p.length
+      }
+      return out
+    }
+    const makeFullBoxPayload = (ver: number, flags: number, body: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(4 + body.length)
+      out[0] = ver
+      out[1] = (flags >>> 16) & 0xff
+      out[2] = (flags >>> 8) & 0xff
+      out[3] = flags & 0xff
+      out.set(body, 4)
+      return out
+    }
+    const u32be = (...nums: number[]): Uint8Array => {
+      const out = new Uint8Array(nums.length * 4)
+      const dv = new DataView(out.buffer)
+      nums.forEach((n, i) => dv.setUint32(i * 4, n >>> 0, false))
+      return out
+    }
+
+    const ftyp = makeBox("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]))
+    // mvhd v0: timescale = 1000, duration = 1000 (1s)
+    const mvhd = makeBox("mvhd", makeFullBoxPayload(0, 0, u32be(0, 0, 1000, 1000)))
+    // tkhd v0: track_ID = 1
+    const tkhd = makeBox("tkhd", makeFullBoxPayload(0, 3, u32be(0, 0, 1, 0, 1000)))
+    // mdhd v0: timescale = 1000, duration = 1000
+    const mdhd = makeBox("mdhd", makeFullBoxPayload(0, 0, u32be(0, 0, 1000, 1000)))
+    const mdia = makeBox("mdia", mdhd)
+    // trex: track_ID=1, default_sample_description_index=1, default_sample_duration=500, default_sample_size=4, default_sample_flags=0
+    const trex = makeBox("trex", makeFullBoxPayload(0, 0, u32be(1, 1, 500, 4, 0)))
+    const mvex = makeBox("mvex", trex)
+
+    const buildFragment = (trunVersion: number) => {
+      // tfhd: flags = 0x020000 (default-base-is-moof), track_ID=1
+      const tfhd = makeBox("tfhd", makeFullBoxPayload(0, 0x020000, u32be(1)))
+      const tfdt = makeBox("tfdt", makeFullBoxPayload(0, 0, u32be(0)))
+      // Compute moof size first so trun data_offset points exactly to mdat payload (moof.length + 8)
+      const placeholderTrun = makeBox("trun", makeFullBoxPayload(trunVersion, 0x000001, u32be(2, 0)))
+      const moofSize = 8 + 8 + tfhd.length + tfdt.length + placeholderTrun.length
+      const trun = makeBox(
+        "trun",
+        makeFullBoxPayload(trunVersion, 0x000001, u32be(2, moofSize + 8))
+      )
+      const traf = makeBox("traf", concat(tfhd, tfdt, trun))
+      const moof = makeBox("moof", traf)
+      const mdat = makeBox("mdat", new Uint8Array(8)) // 2 samples * 4 bytes
+      return concat(moof, mdat)
+    }
+
+    // 1) Valid trun version 0 -> parses cleanly (1.0s)
+    const validTrak = makeBox("trak", concat(tkhd, mdia))
+    const validMoov = makeBox("moov", concat(mvhd, validTrak, mvex))
+    const validMp4 = concat(ftyp, validMoov, buildFragment(0))
+    expect(parseMp4Duration(validMp4)?.durationSec).toBeCloseTo(1.0, 2)
+
+    // 2) Unsupported trun version 2 -> MUST fail closed (null)
+    const badTrunMp4 = concat(ftyp, validMoov, buildFragment(2))
+    expect(parseMp4Duration(badTrunMp4)).toBeNull()
+
+    // 3) Multiple finite elst media edits -> MUST fail closed (null)
+    const multiEditElst = makeBox(
+      "elst",
+      makeFullBoxPayload(
+        0,
+        0,
+        u32be(
+          2, // entry_count = 2
+          500, 0, 0x00010000, // edit 1: 500ms at media_time 0
+          500, 500, 0x00010000 // edit 2: 500ms at media_time 500
+        )
+      )
+    )
+    const multiEdts = makeBox("edts", multiEditElst)
+    const multiEditTrak = makeBox("trak", concat(tkhd, multiEdts, mdia))
+    const multiEditMoov = makeBox("moov", concat(mvhd, multiEditTrak, mvex))
+    const multiEditMp4 = concat(ftyp, multiEditMoov, buildFragment(0))
+    expect(parseMp4Duration(multiEditMp4)).toBeNull()
+
+    // 4) Interleaved media edit followed by empty dwell edit -> MUST fail closed (null)
+    const interleavedElst = makeBox(
+      "elst",
+      makeFullBoxPayload(
+        0,
+        0,
+        u32be(
+          2,
+          500, 0, 0x00010000, // media edit
+          250, 0xffffffff, 0x00010000 // trailing empty edit
+        )
+      )
+    )
+    const interleavedTrak = makeBox("trak", concat(tkhd, makeBox("edts", interleavedElst), mdia))
+    const interleavedMoov = makeBox("moov", concat(mvhd, interleavedTrak, mvex))
+    const interleavedMp4 = concat(ftyp, interleavedMoov, buildFragment(0))
+    expect(parseMp4Duration(interleavedMp4)).toBeNull()
+  })
 })

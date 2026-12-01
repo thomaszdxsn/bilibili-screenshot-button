@@ -237,6 +237,12 @@ function mapTrackToMovieTimelineEnd(
       return null
     }
 
+    // Only a single media edit after optional leading empty edits is cleanly mapped;
+    // reject multiple finite/interleaved media edits (fail closed)
+    if (sawMediaEdit) {
+      return null
+    }
+
     // Only normal 1.0x playback rate is provably mapped; fail closed on time-stretched/dwell edits
     if (entry.mediaRateInteger !== 1 || entry.mediaRateFraction !== 0) {
       return null
@@ -255,16 +261,17 @@ function mapTrackToMovieTimelineEnd(
       maxMappedEnd = maxRational(maxMappedEnd, editEnd)
       movieCursor = editEnd
     } else {
+      // Finite segment_duration must be the final edit and cover the presented media cleanly
+      if (idx !== meta.elstEntries.length - 1) {
+        return null
+      }
       const segMovieDur = makeRational(entry.segmentDuration, mvhdTimescale)
       const editEnd = addRational(movieCursor, segMovieDur)
-      // Also account for fragmented samples that extend beyond a header-declared segment_duration
       const remMediaTicks = meta.maxEndTicks - entry.mediaTime
-      if (remMediaTicks > 0n) {
-        const mediaDrivenEnd = addRational(movieCursor, makeRational(remMediaTicks, meta.timescale))
-        maxMappedEnd = maxRational(maxMappedEnd, maxRational(editEnd, mediaDrivenEnd))
-      } else {
-        maxMappedEnd = maxRational(maxMappedEnd, editEnd)
-      }
+      if (remMediaTicks <= 0n) return null
+      // Reject uncropped excess media beyond finite segment_duration (complex trimmed edit layout)
+      const mediaDrivenEnd = addRational(movieCursor, makeRational(remMediaTicks, meta.timescale))
+      maxMappedEnd = maxRational(maxMappedEnd, maxRational(editEnd, mediaDrivenEnd))
       movieCursor = editEnd
     }
   }
@@ -583,6 +590,8 @@ export function parseMp4Duration(bytes: Uint8Array): Mp4DurationAnalysis | null 
           if (tc.type !== "trun") continue
           const fh = parseFullBoxHeader(view, tc)
           if (!fh || fh.bodyStart + 4 > tc.end) return null
+          // Strictly accept only ISO 14496-12 trun version 0 or 1 (fail closed on unknown versions)
+          if (fh.version !== 0 && fh.version !== 1) return null
           const sampleCount = view.getUint32(fh.bodyStart, false)
           let p = fh.bodyStart + 4
 

@@ -16,10 +16,16 @@ export interface ComplianceCheckInput {
   hasPlayableVideo?: boolean
 }
 
+export type ComplianceReasonCode =
+  | "UNSUPPORTED_PAGE"
+  | "PROTECTED_STREAM"
+  | "VIDEO_NOT_READY"
+
 export interface ComplianceCheckResult {
   allowed: boolean
   category: ComplianceCategory
   reason?: string
+  reasonCode?: ComplianceReasonCode
 }
 
 export const COMPLIANCE_BLOCK_MESSAGE =
@@ -67,6 +73,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "bangumi",
+      reasonCode: "UNSUPPORTED_PAGE",
       reason: COMPLIANCE_BLOCK_MESSAGE
     }
   }
@@ -75,6 +82,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "cheese",
+      reasonCode: "UNSUPPORTED_PAGE",
       reason: COMPLIANCE_BLOCK_MESSAGE
     }
   }
@@ -83,6 +91,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "drm",
+      reasonCode: "PROTECTED_STREAM",
       reason: "试看、付费或受保护的视频不能保存片段。你仍可在支持的视频上截图或做长图"
     }
   }
@@ -92,6 +101,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "unsupported",
+      reasonCode: "UNSUPPORTED_PAGE",
       reason: COMPLIANCE_BLOCK_MESSAGE
     }
   }
@@ -100,6 +110,7 @@ export function evaluateClipCompliance(
     return {
       allowed: false,
       category: "unsupported",
+      reasonCode: "VIDEO_NOT_READY",
       reason: "还没找到可保存的画面，请等视频开始播放后再试"
     }
   }
@@ -110,10 +121,21 @@ export function evaluateClipCompliance(
   }
 }
 
+export type ClipRangeReasonCode =
+  | "INVALID_TIME"
+  | "NEGATIVE_TIME"
+  | "END_BEFORE_START"
+  | "TOO_SHORT"
+  | "OVER_MAX_DURATION"
+  | "START_OVER_VIDEO"
+  | "END_OVER_VIDEO"
+  | "SNAPPED_OVER_MAX"
+
 export interface ClipRangeValidation {
   valid: boolean
   durationSec: number
   reason?: string
+  reasonCode?: ClipRangeReasonCode
 }
 
 export function validateClipRange(
@@ -122,19 +144,20 @@ export function validateClipRange(
   videoDurationSec?: number
 ): ClipRangeValidation {
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) {
-    return { valid: false, durationSec: 0, reason: "起止时间格式无效" }
+    return { valid: false, durationSec: 0, reasonCode: "INVALID_TIME", reason: "起止时间格式无效" }
   }
   if (startSec < 0 || endSec < 0) {
-    return { valid: false, durationSec: 0, reason: "起止时间不能为负数" }
+    return { valid: false, durationSec: 0, reasonCode: "NEGATIVE_TIME", reason: "起止时间不能为负数" }
   }
   if (endSec <= startSec) {
-    return { valid: false, durationSec: 0, reason: "结束要晚于开始" }
+    return { valid: false, durationSec: 0, reasonCode: "END_BEFORE_START", reason: "结束要晚于开始" }
   }
   const durationSec = endSec - startSec
   if (durationSec < MIN_CLIP_DURATION_SEC) {
     return {
       valid: false,
       durationSec,
+      reasonCode: "TOO_SHORT",
       reason: `片段时长至少需要 ${MIN_CLIP_DURATION_SEC} 秒`
     }
   }
@@ -142,6 +165,7 @@ export function validateClipRange(
     return {
       valid: false,
       durationSec,
+      reasonCode: "OVER_MAX_DURATION",
       reason: "保存的片段不能超过 5 分钟，请缩短后重试"
     }
   }
@@ -151,35 +175,42 @@ export function validateClipRange(
     videoDurationSec > 0
   ) {
     if (startSec >= videoDurationSec) {
-      return { valid: false, durationSec, reason: "开始时间超出了视频总时长" }
+      return {
+        valid: false,
+        durationSec,
+        reasonCode: "START_OVER_VIDEO",
+        reason: "开始时间超出了视频总时长"
+      }
     }
     if (endSec > videoDurationSec + DURATION_EPSILON_SEC) {
-      return { valid: false, durationSec, reason: "结束时间超出了视频总时长" }
+      return {
+        valid: false,
+        durationSec,
+        reasonCode: "END_OVER_VIDEO",
+        reason: "结束时间超出了视频总时长"
+      }
     }
   }
 
   return { valid: true, durationSec }
 }
 
-/**
- * Enforces the 300-second ceiling on the ACTUAL keyframe-aligned / segment-rounded
- * output timeline before downloading media bytes or finalizing export.
- */
 export function validateActualExportDuration(
   actualStartSec: number,
   actualEndSec: number
 ): ClipRangeValidation {
   if (!Number.isFinite(actualStartSec) || !Number.isFinite(actualEndSec)) {
-    return { valid: false, durationSec: 0, reason: "实际导出时间区间无效" }
+    return { valid: false, durationSec: 0, reasonCode: "INVALID_TIME", reason: "实际导出时间区间无效" }
   }
   const durationSec = actualEndSec - actualStartSec
   if (durationSec <= 0) {
-    return { valid: false, durationSec: 0, reason: "实际导出时长无效" }
+    return { valid: false, durationSec: 0, reasonCode: "INVALID_TIME", reason: "实际导出时长无效" }
   }
   if (durationSec > MAX_CLIP_DURATION_SEC + 1e-6) {
     return {
       valid: false,
       durationSec,
+      reasonCode: "SNAPPED_OVER_MAX",
       reason: `保存时需要多带前后一点，选中的片段超过 5 分钟（300 秒）上限，请稍微缩短`
     }
   }

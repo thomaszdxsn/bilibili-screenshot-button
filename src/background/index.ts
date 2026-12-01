@@ -4,6 +4,11 @@ import {
 } from "../shared/settings"
 import { attachClipFetchPortHandler } from "./clip-port-handler"
 import {
+  cancelWaiterInFlight,
+  settleWaiterFlight,
+  type PermissionFlightResult
+} from "./permission-flight"
+import {
   VerifiedMediaGrantStore,
   verifyPublicMediaFromBilibiliApi
 } from "./public-media-verifier"
@@ -128,15 +133,11 @@ if (chrome.permissions?.onRemoved) {
 }
 
 // ---- Per-Waiter Single-Flight Permission Consent Popup ----
-interface PermissionFlightResult {
-  granted: boolean
-  reason?: string
-  preferRecorder?: boolean
-}
-
 interface PermissionFlight {
   flightId: string
   requestId: string
+  /** Only the originating waiter may opt into local recording from the shared consent popup */
+  originatorWaiterId: string | null
   windowId?: number
   waiters: Map<string, (result: PermissionFlightResult) => void>
   cleanup: () => void
@@ -152,10 +153,7 @@ function settlePermissionFlight(
   if (!flight || flight.flightId !== expectedFlightId) return
   activePermissionFlight = null
   flight.cleanup()
-  for (const resolve of flight.waiters.values()) {
-    resolve(result)
-  }
-  flight.waiters.clear()
+  settleWaiterFlight(flight, result)
 }
 
 async function requestPermissionSingleFlight(
@@ -203,6 +201,7 @@ async function requestPermissionSingleFlight(
     const flight: PermissionFlight = {
       flightId,
       requestId,
+      originatorWaiterId: waiterId,
       waiters,
       cleanup: () => {
         chrome.windows.onRemoved.removeListener(onWindowRemoved)
@@ -238,10 +237,7 @@ async function requestPermissionSingleFlight(
 function cancelSinglePermissionWaiter(waiterId: string): void {
   const flight = activePermissionFlight
   if (!flight || !waiterId) return
-  const resolver = flight.waiters.get(waiterId)
-  if (!resolver) return
-  flight.waiters.delete(waiterId)
-  resolver({ granted: false, reason: "已取消授权请求" })
+  if (!cancelWaiterInFlight(flight, waiterId)) return
 
   if (flight.waiters.size === 0) {
     const winId = flight.windowId

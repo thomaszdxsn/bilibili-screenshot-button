@@ -12,6 +12,7 @@ import {
   getVideoMetadata
 } from "../../core/frame-capturer"
 import {
+  formatComplianceReason,
   getPlatformKeys,
   getUiLocale,
   t,
@@ -114,9 +115,20 @@ export class BiliShotPlayerController {
       getSettings: () => this.settings,
       showToast: (msg, variant, options) => this.showToast(msg, variant, options),
       onExpandPrimaryPanel: () => {
-        if (this.clipController.isOpen() && !this.clipController.isBusy()) {
+        if (this.clipController.isBusy()) {
+          this.showToast(
+            t(
+              "正在保存视频片段，请稍候或先取消保存",
+              "Saving video clip. Please wait or cancel first."
+            ),
+            "info"
+          )
+          return false
+        }
+        if (this.clipController.isOpen()) {
           this.clipController.close()
         }
+        return true
       }
     })
 
@@ -127,6 +139,9 @@ export class BiliShotPlayerController {
       isDrmDetected: () => this.drmDetectedOnCurrentMedia,
       showToast: (msg, variant, options) => this.showToast(msg, variant, options),
       onOpenStateChange: (isOpen) => {
+        if (isOpen) {
+          this.stitchController.closeWorkbenchForOtherPanel()
+        }
         this.stitchController.setCompactMode(isOpen)
       }
     })
@@ -367,6 +382,7 @@ export class BiliShotPlayerController {
         btn.className = `bs-toast-btn${act.primary ? " primary" : ""}`
         btn.textContent = act.label
         btn.addEventListener("click", (e) => {
+          if (!e.isTrusted) return
           e.stopPropagation()
           dismiss()
           act.onClick()
@@ -856,8 +872,7 @@ export class BiliShotPlayerController {
         requireTrusted: true,
         title: compliance.allowed
           ? t("保存一段公开视频片段（最长 5 分钟）", "Save a short public video clip (up to 5 min)", locale)
-          : compliance.reason ||
-            t("只能保存公开投稿的片段，这条视频不支持保存", "Only public videos can be clipped", locale)
+          : formatComplianceReason(compliance.reasonCode, locale)
       }
     )
     addDivider()

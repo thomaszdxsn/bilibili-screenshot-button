@@ -71,7 +71,7 @@ export function getVideoMetadata(doc: Document = document): VideoMetadata {
   }
 }
 
-function resolvePlayerSubtitleRoot(
+export function resolvePlayerSubtitleRoot(
   video: HTMLVideoElement,
   explicitRoot?: Document | Element
 ): Document | Element {

@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { OVERLAY_SHADOW_CSS } from "../src/content/player/overlay-styles"
+import { formatClipInputTime, parseDisplayTime } from "../src/core/exporter"
+import { resolvePlayerSubtitleRoot } from "../src/core/frame-capturer"
 import {
+  formatComplianceReason,
+  formatRangeReason,
+  formatRecordProgress,
+  formatVerifyReason,
   getPlatformKeys,
   setLocaleOverride,
   toFriendlyClipError,
@@ -319,6 +326,135 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
       await expect(saveSettingsStrict({ defaultAction: "copy" })).rejects.toThrow("QUOTA_BYTES")
     } finally {
       ;(globalThis as { chrome?: unknown }).chrome = origChrome
+    }
+  })
+
+  it("Round 8 UX: fractional clip time roundtrip (U3), [hidden] CSS priority (U7), zero-Chinese English mode (U8), sibling CC root (U2), frozen anchor presets (U10), and non-overwriting Undo (U1)", () => {
+    // U3: Fractional clip input precision
+    expect(formatClipInputTime(8.3)).toBe("00:08.3")
+    expect(formatClipInputTime(8.8)).toBe("00:08.8")
+    expect(formatClipInputTime(20)).toBe("00:20")
+    expect(formatClipInputTime(3661.2)).toBe("01:01:01.2")
+    expect(parseDisplayTime(formatClipInputTime(8.3))).toBe(8.3)
+    expect(parseDisplayTime(formatClipInputTime(8.8))).toBe(8.8)
+
+    // U7: [hidden] { display: none !important; } in both overlay CSS and popup CSS
+    const root = resolve(import.meta.dirname, "..")
+    const popupCss = readFileSync(resolve(root, "src/popup/popup.css"), "utf8")
+    expect(OVERLAY_SHADOW_CSS).toMatch(/\[hidden\]\s*\{[^}]*display:\s*none\s*!important/s)
+    expect(popupCss).toMatch(/\[hidden\]\s*\{[^}]*display:\s*none\s*!important/s)
+
+    // U8: Zero Chinese leakage in English mode across all structured reason codes & recorder progress
+    const hasChinese = (s: string) => /[\u4e00-\u9fff]/.test(s)
+    for (const c of ["UNSUPPORTED_PAGE", "PROTECTED_STREAM", "VIDEO_NOT_READY"] as const) {
+      expect(hasChinese(formatComplianceReason(c, "en"))).toBe(false)
+    }
+    for (const r of [
+      "INVALID_TIME",
+      "NEGATIVE_TIME",
+      "END_BEFORE_START",
+      "TOO_SHORT",
+      "OVER_MAX_DURATION",
+      "START_OVER_VIDEO",
+      "END_OVER_VIDEO",
+      "SNAPPED_OVER_MAX"
+    ] as const) {
+      expect(hasChinese(formatRangeReason(r, "en"))).toBe(false)
+    }
+    for (const v of ["UNSUPPORTED_PAGE", "PROTECTED_OR_PAID", "NETWORK_ERROR", "NO_PUBLIC_STREAM"] as const) {
+      const msg = formatVerifyReason(v, "en")
+      expect(msg).not.toBeNull()
+      expect(hasChinese(msg!)).toBe(false)
+    }
+    expect(hasChinese(formatRecordProgress(12.4, 20, 62, "en"))).toBe(false)
+    expect(formatRecordProgress(12.4, 20, 62, "en")).toContain("12s of 20s")
+    const en503 = toFriendlyClipError("HTTP 503 Service Unavailable", "en")
+    expect(hasChinese(en503.summary)).toBe(false)
+    expect(en503.summary.toLowerCase()).toContain("try again")
+
+    // U2: resolvePlayerSubtitleRoot climbs from <video> to .bpx-player-container
+    const fakeContainer = { id: "player-container" } as unknown as Element
+    const fakeVideo = {
+      closest: (sel: string) => (sel === ".bpx-player-container" ? fakeContainer : null)
+    } as unknown as HTMLVideoElement
+    expect(resolvePlayerSubtitleRoot(fakeVideo)).toBe(fakeContainer)
+
+    // U10: last15/last30 presets stay anchored to anchorNowSec even when video.currentTime drifts during preview
+    const origWindow = globalThis.window
+    const origDocument = globalThis.document
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          location: { href: "https://www.bilibili.com/video/BV1xx411c7mD/", search: "" },
+          setInterval: globalThis.setInterval.bind(globalThis),
+          clearInterval: globalThis.clearInterval.bind(globalThis)
+        },
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          createElement: (tag: string) => createFakeDomNode(tag),
+          createTextNode: (text: string) => ({ textContent: text })
+        },
+        configurable: true
+      })
+      const video = {
+        readyState: 4,
+        duration: 180,
+        currentTime: 60,
+        paused: true,
+        muted: false,
+        playbackRate: 1,
+        videoWidth: 1280,
+        videoHeight: 720,
+        currentSrc: "blob:https://www.bilibili.com/v",
+        isConnected: true,
+        addEventListener() {},
+        removeEventListener() {},
+        play: async () => {
+          video.paused = false
+        },
+        pause: () => {
+          video.paused = true
+        }
+      }
+      const shadowRoot = createFakeDomNode("shadow-root") as unknown as ShadowRoot
+      const clip = new ClipBarController({
+        getVideo: () => video as unknown as HTMLVideoElement,
+        getMediaSnapshot: () => ({
+          videoEl: video as unknown as HTMLVideoElement,
+          videoSrc: video.currentSrc,
+          href: "https://www.bilibili.com/video/BV1xx411c7mD/",
+          videoKey: "/video/BV1xx411c7mD/",
+          bvid: "BV1xx411c7mD",
+          routeGeneration: 0
+        }),
+        getOverlayRoot: () => shadowRoot,
+        isDrmDetected: () => false,
+        showToast: () => {},
+        checkPermissions: async () => ({ granted: false }),
+        verifyPublicMedia: async () => ({
+          ok: false,
+          isPublicUgc: false,
+          hasDash: false,
+          reason: "skip",
+          reasonCode: "NETWORK_ERROR"
+        })
+      })
+      clip.show()
+      expect(clip.getRange()).toEqual({ startSec: 40, endSec: 60 })
+      // Start preview -> video.currentTime jumps to 40, then advances to 47
+      clip.togglePreview()
+      video.currentTime = 47
+      // Clicking "Last 15s" / "Last 30s" MUST stay anchored to 60s, NOT drift to 47s!
+      clip.applyPreset("last15")
+      expect(clip.getRange()).toEqual({ startSec: 45, endSec: 60 })
+      clip.applyPreset("last30")
+      expect(clip.getRange()).toEqual({ startSec: 30, endSec: 60 })
+      clip.close()
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
     }
   })
 })

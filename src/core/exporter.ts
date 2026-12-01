@@ -48,6 +48,22 @@ export function formatDisplayTime(seconds: number): string {
   return formatMediaTime(seconds, ":")
 }
 
+/**
+ * Formats seconds for Clip Bar inputs/status with 0.1s precision whenever non-integer
+ * (e.g. `8.3` -> `"00:08.3"`, `20` -> `"00:20"`), matching `parseDisplayTime` losslessly.
+ */
+export function formatClipInputTime(seconds: number, forceTenths = false): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 10) / 10 : 0
+  const totalTenths = Math.round(safe * 10)
+  const tenths = totalTenths % 10
+  const wholeSec = Math.floor(totalTenths / 10)
+  const base = formatMediaTime(wholeSec, ":")
+  if (tenths !== 0 || forceTenths) {
+    return `${base}.${tenths}`
+  }
+  return base
+}
+
 export function parseDisplayTime(input: string): number | null {
   const trimmed = input.trim()
   if (!trimmed) return null

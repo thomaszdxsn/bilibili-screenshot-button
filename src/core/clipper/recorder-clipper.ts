@@ -438,12 +438,15 @@ export async function recordVideoClip(
         const mediaElapsedSec = Math.max(0, lastObservedMediaTime - startSec)
         const pct = Math.min(99, Math.round((mediaElapsedSec / requestedRangeSec) * 100))
 
+        const elapsed = Math.min(mediaElapsedSec, requestedRangeSec)
         onProgress?.({
           phase: "record",
           percent: pct,
-          message: `正在播放并录制：第 ${Math.round(
-            Math.min(mediaElapsedSec, requestedRangeSec)
-          )} 秒，共 ${Math.round(requestedRangeSec)} 秒`
+          elapsedSec: elapsed,
+          totalSec: requestedRangeSec,
+          message: `正在播放并录制：第 ${Math.round(elapsed)} 秒，共 ${Math.round(
+            requestedRangeSec
+          )} 秒`
         })
 
         if (

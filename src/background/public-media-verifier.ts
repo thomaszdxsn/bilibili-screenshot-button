@@ -153,11 +153,18 @@ export interface VerifiedPublicMediaResult {
   allowedUrls: string[]
 }
 
+export type PublicVerifyReasonCode =
+  | "UNSUPPORTED_PAGE"
+  | "NETWORK_ERROR"
+  | "PROTECTED_OR_PAID"
+  | "NO_PUBLIC_STREAM"
+
 export interface FailedPublicMediaResult {
   ok: false
   isPublicUgc: false
   hasDash: false
   reason: string
+  reasonCode?: PublicVerifyReasonCode
   isComplianceBlock?: boolean
 }
 
@@ -226,6 +233,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
         ok: false,
         isPublicUgc: false,
         hasDash: false,
+        reasonCode: "NETWORK_ERROR",
         reason: `公开投稿元信息核验失败 (HTTP ${viewRes.status})，无法确认该视频为公开 UGC`
       }
     }
@@ -235,6 +243,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "NETWORK_ERROR",
       reason: "无法连接 B 站公开接口核验视频合规状态，已拒绝切片"
     }
   }
@@ -244,6 +253,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "UNSUPPORTED_PAGE",
       reason: "当前视频未通过公开投稿核验（可能为私密、下架或受限内容）",
       isComplianceBlock: true
     }
@@ -255,6 +265,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "UNSUPPORTED_PAGE",
       reason: "该页面重定向至番剧/影视或课程内容，为遵守合规规范已禁用片段截取",
       isComplianceBlock: true
     }
@@ -270,6 +281,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "PROTECTED_OR_PAID",
       reason: "检测到付费/充电专属内容，为遵守平台版权与商店规范已禁用片段截取",
       isComplianceBlock: true
     }
@@ -324,6 +336,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
         ok: false,
         isPublicUgc: false,
         hasDash: false,
+        reasonCode: "NETWORK_ERROR",
         reason: `公开播放流核验失败 (HTTP ${playRes.status})，无法确认该视频不受试看或加密限制`
       }
     }
@@ -333,6 +346,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "NETWORK_ERROR",
       reason: "公开播放流核验请求失败或超时，为遵守合规规范已拒绝切片"
     }
   }
@@ -342,6 +356,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "PROTECTED_OR_PAID",
       reason: `公开播放接口拒绝访问 (code ${String(playJson?.code ?? "unknown")})，无法确认该视频可公开截取`,
       isComplianceBlock: true
     }
@@ -357,6 +372,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
+      reasonCode: "PROTECTED_OR_PAID",
       reason: "检测到试看或 DRM 加密视频流，已禁用片段截取",
       isComplianceBlock: true
     }

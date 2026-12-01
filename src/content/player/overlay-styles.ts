@@ -16,6 +16,10 @@ export const OVERLAY_SHADOW_CSS = `
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* Toast (mounted inside fullscreen/player container) */
 .bs-toast-stack {
   position: absolute;
@@ -231,18 +235,18 @@ export const OVERLAY_SHADOW_CSS = `
   margin: 5px 4px;
 }
 
-/* Floating Stitch Capsule with Live Mini-Preview (M2 Low-Click UX) */
+/* Floating Stitch Capsule with Live Mini-Preview (docked top-right to keep bottom-center subtitles & player bar clear) */
 .bs-stitch-capsule-wrap {
   position: absolute;
-  right: 16px;
-  bottom: 66px;
+  right: 14px;
+  top: 56px;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
   pointer-events: auto;
   z-index: 65;
-  max-width: calc(100% - 32px);
+  max-width: calc(100% - 28px);
 }
 
 .bs-capsule-notice {
@@ -709,6 +713,8 @@ export const OVERLAY_SHADOW_CSS = `
   height: 3px;
   background: #ef4444;
   cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
   opacity: 0.78;
   transition: opacity 0.14s ease;
   z-index: 8;
@@ -851,11 +857,11 @@ export const OVERLAY_SHADOW_CSS = `
   accent-color: #fb7299;
 }
 
-/* A-B Clip Bar above player progress bar */
+/* A-B Clip Bar docked top-center so bottom-center subtitles and bottom player controls are never covered */
 .bs-clip-bar {
   position: absolute;
   left: 50%;
-  bottom: 64px;
+  top: 12px;
   transform: translateX(-50%);
   width: min(760px, calc(100% - 28px));
   background: rgba(18, 21, 28, 0.94);
@@ -1197,15 +1203,15 @@ textarea:focus-visible {
   color: #ffffff;
 }
 
-/* M3 Visual Dual-Handle Range Slider */
+/* M3 Visual Dual-Handle Range Slider with outward non-overlapping thumbs + top move grip */
 .bs-range-slider {
   position: relative;
-  height: 28px;
+  height: 44px;
   display: flex;
   align-items: center;
   user-select: none;
   touch-action: none;
-  padding: 0 8px;
+  padding: 24px 18px 6px;
 }
 
 .bs-range-track {
@@ -1220,9 +1226,11 @@ textarea:focus-visible {
   position: absolute;
   top: 0;
   bottom: 0;
+  min-width: 6px;
   border-radius: 999px;
   background: linear-gradient(90deg, #d93b6a, #38bdf8);
   cursor: grab;
+  z-index: 1;
 }
 
 .bs-range-selection:active {
@@ -1237,14 +1245,14 @@ textarea:focus-visible {
   background: #f8fafc;
   pointer-events: none;
   border-radius: 2px;
+  z-index: 2;
 }
 
 .bs-range-thumb {
   position: absolute;
   top: 50%;
   width: 16px;
-  height: 22px;
-  margin-left: -8px;
+  height: 20px;
   transform: translateY(-50%);
   border-radius: 5px;
   border: 2px solid #ffffff;
@@ -1252,10 +1260,52 @@ textarea:focus-visible {
   cursor: ew-resize;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   padding: 0;
+  z-index: 3;
+}
+
+.bs-range-thumb.start {
+  margin-left: -16px;
+  border-radius: 5px 2px 2px 5px;
+}
+
+.bs-range-thumb.end {
+  margin-left: 0;
+  border-radius: 2px 5px 5px 2px;
+  background: #0284c7;
 }
 
 .bs-range-thumb:hover:not(:disabled) {
-  background: #fb7299;
+  filter: brightness(1.12);
+}
+
+.bs-range-move-grip {
+  position: absolute;
+  top: -22px;
+  transform: translateX(-50%);
+  min-width: 34px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  background: rgba(15, 23, 42, 0.94);
+  color: #e2e8f0;
+  font-size: 9.5px;
+  line-height: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  z-index: 4;
+  padding: 0 6px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.bs-range-move-grip:hover:not(:disabled) {
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.bs-range-move-grip:active:not(:disabled) {
+  cursor: grabbing;
 }
 
 .bs-inline-field-err {
@@ -1328,13 +1378,13 @@ textarea:focus-visible {
 
 @media (max-width: 720px) {
   .bs-clip-bar {
-    bottom: 54px;
+    top: 8px;
     padding: 9px 10px;
     gap: 7px;
   }
   .bs-stitch-capsule-wrap {
     right: 8px;
-    bottom: 56px;
+    top: 48px;
   }
   .bs-mini-preview-card-btn {
     width: 176px;

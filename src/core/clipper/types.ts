@@ -33,6 +33,8 @@ export interface ClipProgress {
   phase: "permission" | "index" | "fetch" | "mux" | "record"
   percent: number
   message: string
+  elapsedSec?: number
+  totalSec?: number
 }
 
 export interface ClipResult {

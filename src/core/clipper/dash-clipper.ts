@@ -64,6 +64,7 @@ export interface FailedPublicMediaGrantResponse {
   isPublicUgc: false
   hasDash: false
   reason: string
+  reasonCode?: string
   isComplianceBlock?: boolean
 }
 
@@ -126,6 +127,7 @@ export async function requestVerifiedPublicMedia(
           ok: false,
           isPublicUgc: false,
           hasDash: false,
+          reasonCode: typeof res?.reasonCode === "string" ? res.reasonCode : undefined,
           reason:
             typeof res?.reason === "string"
               ? res.reason
