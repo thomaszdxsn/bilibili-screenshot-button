@@ -1,10 +1,17 @@
-import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import {
-  recordVideoClipToWebm,
+  measureMp4DurationSec,
+  parseMp4Duration
+} from "../src/core/clipper/mp4-duration"
+import {
+  pickSupportedRecorderMime,
+  RECORDER_MP4_AV_MIME_CANDIDATES,
+  RECORDER_MP4_VIDEO_ONLY_MIME_CANDIDATES,
+  recordVideoClip,
   verifyRecordedOutputDuration
 } from "../src/core/clipper/recorder-clipper"
 import {
@@ -21,6 +28,118 @@ function hasFfmpegAndFfprobe(): boolean {
   } catch {
     return false
   }
+}
+
+function findChromeBinary(): string | null {
+  const candidates = [
+    process.env.CHROME_PATH,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser"
+  ].filter((p): p is string => Boolean(p))
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  for (const cmd of ["google-chrome", "chromium", "chromium-browser"]) {
+    try {
+      const resolved = execFileSync("which", [cmd], { encoding: "utf8" }).trim()
+      if (resolved && existsSync(resolved)) return resolved
+    } catch {
+      // ignore
+    }
+  }
+  return null
+}
+
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0
+  for (const p of parts) total += p.byteLength
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const p of parts) {
+    out.set(p, off)
+    off += p.byteLength
+  }
+  return out
+}
+
+function mp4Box(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.byteLength)
+  const v = new DataView(out.buffer)
+  v.setUint32(0, out.byteLength, false)
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+  out.set(payload, 8)
+  return out
+}
+
+function mp4FullBox(type: string, version: number, flags: number, body: Uint8Array): Uint8Array {
+  const payload = new Uint8Array(4 + body.byteLength)
+  const v = new DataView(payload.buffer)
+  v.setUint32(0, ((version & 0xff) << 24) | (flags & 0xffffff), false)
+  payload.set(body, 4)
+  return mp4Box(type, payload)
+}
+
+/**
+ * Builds a minimal spec-valid fragmented MP4 (ftyp + moov + moof + mdat) whose
+ * `trun` sample durations sum to `durationMs` milliseconds (timescale=1000).
+ */
+function buildValidSyntheticFmp4(durationMs: number): Uint8Array {
+  const ftypPayload = new Uint8Array(12)
+  ftypPayload.set([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d])
+  const ftyp = mp4Box("ftyp", ftypPayload)
+
+  const mvhdBody = new Uint8Array(16)
+  new DataView(mvhdBody.buffer).setUint32(8, 1000, false) // timescale = 1000
+  new DataView(mvhdBody.buffer).setUint32(12, 0, false) // empty_moov duration = 0
+  const mvhd = mp4FullBox("mvhd", 0, 0, mvhdBody)
+
+  const tkhdBody = new Uint8Array(12)
+  new DataView(tkhdBody.buffer).setUint32(8, 1, false) // trackId = 1
+  const tkhd = mp4FullBox("tkhd", 0, 0, tkhdBody)
+
+  const mdhdBody = new Uint8Array(16)
+  new DataView(mdhdBody.buffer).setUint32(8, 1000, false) // timescale = 1000
+  const mdhd = mp4FullBox("mdhd", 0, 0, mdhdBody)
+  const mdia = mp4Box("mdia", mdhd)
+  const trak = mp4Box("trak", concatBytes([tkhd, mdia]))
+
+  const trexBody = new Uint8Array(20)
+  new DataView(trexBody.buffer).setUint32(0, 1, false) // trackId = 1
+  new DataView(trexBody.buffer).setUint32(8, 0, false)
+  const trex = mp4FullBox("trex", 0, 0, trexBody)
+  const mvex = mp4Box("mvex", trex)
+
+  const moov = mp4Box("moov", concatBytes([mvhd, trak, mvex]))
+
+  const tfhdBody = new Uint8Array(4)
+  new DataView(tfhdBody.buffer).setUint32(0, 1, false) // trackId = 1
+  const tfhd = mp4FullBox("tfhd", 0, 0, tfhdBody)
+
+  const tfdtBody = new Uint8Array(4)
+  new DataView(tfdtBody.buffer).setUint32(0, 0, false) // baseMediaDecodeTime = 0
+  const tfdt = mp4FullBox("tfdt", 0, 0, tfdtBody)
+
+  // 2 samples totaling `durationMs`
+  const s1 = Math.floor(durationMs / 2)
+  const s2 = durationMs - s1
+  const trunBody = new Uint8Array(4 + 2 * 8)
+  const tv = new DataView(trunBody.buffer)
+  tv.setUint32(0, 2, false) // sample_count = 2
+  tv.setUint32(4, s1, false)
+  tv.setUint32(8, 4, false)
+  tv.setUint32(12, s2, false)
+  tv.setUint32(16, 4, false)
+  // flags: sample-duration-present (0x100) | sample-size-present (0x200)
+  const trun = mp4FullBox("trun", 0, 0x000300, trunBody)
+
+  const traf = mp4Box("traf", concatBytes([tfhd, tfdt, trun]))
+  const moof = mp4Box("moof", traf)
+  const mdat = mp4Box("mdat", new Uint8Array(8))
+
+  return concatBytes([ftyp, moov, moof, mdat])
 }
 
 function encodeVintSize(size: number): number[] {
@@ -45,10 +164,6 @@ function asciiBytes(str: string): number[] {
   return Array.from(str, (c) => c.charCodeAt(0))
 }
 
-/**
- * Builds a valid hierarchical WebM EBML stream (EBML -> Segment -> Info -> Tracks -> Cluster -> SimpleBlock)
- * with explicit `Tracks.TrackEntry.DefaultDuration` (proven exact sample end, zero guessing).
- */
 function buildValidSyntheticWebm(
   startMs: number,
   lastBlockStartMs: number,
@@ -61,12 +176,12 @@ function buildValidSyntheticWebm(
   ])
 
   const infoEl = makeEl([0x15, 0x49, 0xa9, 0x66], [
-    ...makeEl([0x2a, 0xd7, 0xb1], [0x0f, 0x42, 0x40]) // TimestampScale = 1_000_000 ns (1ms)
+    ...makeEl([0x2a, 0xd7, 0xb1], [0x0f, 0x42, 0x40])
   ])
 
   const trackFields: number[] = [
-    ...makeEl([0xd7], [1]), // TrackNumber = 1
-    ...makeEl([0x86], asciiBytes(options?.codecId ?? "V_VP9")) // CodecID
+    ...makeEl([0xd7], [1]),
+    ...makeEl([0x86], asciiBytes(options?.codecId ?? "V_VP9"))
   ]
   if (!options?.omitDefaultDuration) {
     trackFields.push(...makeEl([0x23, 0xe3, 0x83], encodeUintBE(frameDurMs * 1_000_000)))
@@ -99,9 +214,6 @@ function buildValidSyntheticWebm(
   return new Uint8Array([...ebmlHeader, ...segment])
 }
 
-/**
- * Builds a minimal WebM with a single custom SimpleBlock payload (for testing lacing & Opus TOC).
- */
 function buildSingleBlockWebm(params: {
   codecId: string
   defaultDurationNs?: number
@@ -157,14 +269,515 @@ class MockVideoElement extends EventTarget {
     }
     return {
       getTracks: () => [track],
-      getVideoTracks: () => [track]
+      getVideoTracks: () => [track],
+      getAudioTracks: () => [track]
     } as unknown as MediaStream
   }
 }
 
-describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 300.0s zero-grace fence (Item 2)", () => {
+async function runRealChromeMediaRecorderCases(
+  chromePath: string,
+  cases: Array<{ key: string; candidates: readonly string[]; withAudio: boolean }>
+): Promise<Record<string, { selectedMime: string; actualMime: string; bytes: Uint8Array }>> {
+  const userData = mkdtempSync(join(tmpdir(), "bilishot-chrome-mr-"))
+  const proc = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--remote-debugging-port=0",
+      "--autoplay-policy=no-user-gesture-required",
+      "--use-fake-ui-for-media-stream",
+      `--user-data-dir=${userData}`,
+      "about:blank"
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] }
+  )
+
+  let ws: WebSocket | null = null
+  try {
+    const wsUrl = await new Promise<string>((resolve, reject) => {
+      let buf = ""
+      const timer = setTimeout(() => reject(new Error(`Chrome CDP startup timeout: ${buf}`)), 15_000)
+      proc.stderr.on("data", (d) => {
+        buf += d.toString()
+        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/)
+        if (m) {
+          clearTimeout(timer)
+          resolve(m[1])
+        }
+      })
+      proc.once("exit", (code) => {
+        clearTimeout(timer)
+        reject(new Error(`Chrome exited early (${String(code)}): ${buf}`))
+      })
+    })
+
+    const port = new URL(wsUrl).port
+    const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{
+      type: string
+      webSocketDebuggerUrl: string
+    }>
+    const pageTarget = targets.find((t) => t.type === "page")
+    if (!pageTarget) throw new Error("No page target found in Chrome CDP")
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
+    await new Promise<void>((resolve, reject) => {
+      ws!.addEventListener("open", () => resolve(), { once: true })
+      ws!.addEventListener("error", () => reject(new Error("CDP WebSocket error")), { once: true })
+    })
+
+    let nextId = 1
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number
+        result?: unknown
+        error?: { message?: string }
+      }
+      if (msg.id && pending.has(msg.id)) {
+        const p = pending.get(msg.id)!
+        pending.delete(msg.id)
+        if (msg.error) p.reject(new Error(msg.error.message || "CDP error"))
+        else p.resolve(msg.result)
+      }
+    })
+
+    const cdp = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = nextId++
+        pending.set(id, {
+          resolve: (v) => resolve(v as Record<string, unknown>),
+          reject
+        })
+        ws!.send(JSON.stringify({ id, method, params }))
+      })
+
+    await cdp("Runtime.enable")
+    const evalOut = await cdp("Runtime.evaluate", {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: `(async () => {
+        const specs = ${JSON.stringify(cases)};
+        async function recordOne(mime, withAudio) {
+          const canvas = document.createElement("canvas");
+          canvas.width = 64;
+          canvas.height = 36;
+          const ctx = canvas.getContext("2d");
+          let frame = 0;
+          const drawTimer = setInterval(() => {
+            ctx.fillStyle = frame++ % 2 === 0 ? "#00a1d6" : "#fb7299";
+            ctx.fillRect(0, 0, 64, 36);
+          }, 40);
+
+          const vStream = canvas.captureStream(25);
+          const tracks = [...vStream.getVideoTracks()];
+          let actx = null;
+          if (withAudio) {
+            actx = new AudioContext();
+            const osc = actx.createOscillator();
+            const dest = actx.createMediaStreamDestination();
+            osc.frequency.value = 440;
+            osc.connect(dest);
+            osc.start();
+            tracks.push(...dest.stream.getAudioTracks());
+          }
+          const stream = new MediaStream(tracks);
+          const chunks = [];
+          try {
+            const mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 500_000 });
+            mr.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+            };
+            return await new Promise((resolve, reject) => {
+              mr.onstop = async () => {
+                const blob = new Blob(chunks, { type: mr.mimeType || mime });
+                const buf = new Uint8Array(await blob.arrayBuffer());
+                let bin = "";
+                for (let i = 0; i < buf.length; i += 0x8000) {
+                  bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+                }
+                resolve({ selectedMime: mime, actualMime: mr.mimeType || mime, b64: btoa(bin) });
+              };
+              mr.onerror = (ev) => reject(new Error(ev?.error?.message || "MediaRecorder error"));
+              mr.start(250);
+              setTimeout(() => mr.stop(), 850);
+            });
+          } finally {
+            clearInterval(drawTimer);
+            for (const t of tracks) t.stop();
+            if (actx) await actx.close();
+          }
+        }
+
+        const out = {};
+        for (const s of specs) {
+          const picked = s.candidates.find((c) => MediaRecorder.isTypeSupported(c));
+          if (!picked) {
+            throw new Error("No supported MIME for " + s.key + " from " + JSON.stringify(s.candidates));
+          }
+          out[s.key] = await recordOne(picked, s.withAudio);
+        }
+        return out;
+      })()`
+    })
+
+    const resultObj = (evalOut.result as { value?: Record<string, { selectedMime: string; actualMime: string; b64: string }> })
+      ?.value
+    if (!resultObj) {
+      throw new Error(`Chrome MediaRecorder evaluate failed: ${JSON.stringify(evalOut)}`)
+    }
+
+    const decoded: Record<string, { selectedMime: string; actualMime: string; bytes: Uint8Array }> = {}
+    for (const [k, v] of Object.entries(resultObj)) {
+      decoded[k] = {
+        selectedMime: v.selectedMime,
+        actualMime: v.actualMime,
+        bytes: new Uint8Array(Buffer.from(v.b64, "base64"))
+      }
+    }
+    return decoded
+  } finally {
+    ws?.close()
+    if (proc.exitCode === null) {
+      proc.kill("SIGKILL")
+      await new Promise<void>((r) => proc.once("exit", () => r()))
+    }
+    rmSync(userData, { recursive: true, force: true })
+  }
+}
+
+describe("Real Chrome MediaRecorder.start(250) MP4 end-to-end verification & strict <= 300.0s fMP4 fence", () => {
+  it("records real video-only and AV streams in Headless Chrome MediaRecorder.start(250), passes parseMp4Duration + ffprobe + ffmpeg -xerror, and rejects 1-byte truncation", async () => {
+    const chromePath = findChromeBinary()
+    const hasTools = hasFfmpegAndFfprobe()
+    if (process.env.CI) {
+      expect(chromePath).not.toBeNull()
+      expect(hasTools).toBe(true)
+    }
+    if (!chromePath || !hasTools) return
+
+    const recordings = await runRealChromeMediaRecorderCases(chromePath, [
+      { key: "default_av", candidates: RECORDER_MP4_AV_MIME_CANDIDATES, withAudio: true },
+      { key: "default_video_only", candidates: RECORDER_MP4_VIDEO_ONLY_MIME_CANDIDATES, withAudio: false },
+      { key: "vp9_opus_mp4", candidates: ["video/mp4;codecs=vp9,opus"], withAudio: true },
+      { key: "vp9_only_mp4", candidates: ["video/mp4;codecs=vp9"], withAudio: false }
+    ])
+
+    const dir = mkdtempSync(join(tmpdir(), "bilishot-chrome-check-"))
+    try {
+      for (const [key, rec] of Object.entries(recordings)) {
+        expect(rec.actualMime.toLowerCase()).toContain("mp4")
+        expect(rec.bytes.byteLength).toBeGreaterThan(200)
+
+        const filePath = join(dir, `${key}.mp4`)
+        writeFileSync(filePath, rec.bytes)
+
+        // 1) Strict FFmpeg decode with zero stderr & exit 0
+        const decodeStderr = execFileSync(
+          "ffmpeg",
+          ["-v", "error", "-xerror", "-i", filePath, "-map", "0", "-f", "null", "-"],
+          { encoding: "utf8" }
+        )
+        expect(decodeStderr.trim()).toBe("")
+
+        // 2) Exact ffprobe duration matches our pure-TS parseMp4Duration (zero guessing!)
+        const probeSec = Number.parseFloat(
+          execFileSync(
+            "ffprobe",
+            ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", filePath],
+            { encoding: "utf8" }
+          ).trim()
+        )
+        const parsed = parseMp4Duration(rec.bytes)
+        expect(parsed).not.toBeNull()
+        expect(parsed!.fragmentCount).toBeGreaterThanOrEqual(1)
+        expect(parsed!.totalSampleCount).toBeGreaterThan(0)
+        expect(parsed!.durationSec).toBeGreaterThan(0.4)
+        expect(parsed!.durationSec).toBeLessThan(3.0)
+        expect(Math.abs(parsed!.durationSec - probeSec)).toBeLessThan(0.15)
+
+        // 3) Passes verifyRecordedOutputDuration
+        expect(
+          verifyRecordedOutputDuration({
+            wallElapsedSec: 1.0,
+            rawMediaElapsedSec: 1.0,
+            mediaDurationSec: parsed!.durationSec
+          }).valid
+        ).toBe(true)
+
+        // 4) Truncating the final 1 byte MUST fail closed (null -> valid: false)
+        const trunc1 = rec.bytes.subarray(0, rec.bytes.length - 1)
+        expect(parseMp4Duration(trunc1)).toBeNull()
+        expect(
+          verifyRecordedOutputDuration({
+            wallElapsedSec: 1.0,
+            rawMediaElapsedSec: 1.0,
+            mediaDurationSec: measureMp4DurationSec(trunc1)
+          }).valid
+        ).toBe(false)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 45_000)
+
+  it("enforces strict <= 300.0s zero-grace fence and 1-byte truncation rejection on real FFmpeg 300.0s & 300.2s fMP4 fixtures", () => {
+    const hasTools = hasFfmpegAndFfprobe()
+    if (process.env.CI) {
+      expect(hasTools).toBe(true)
+    }
+    if (!hasTools) return
+
+    const dir = mkdtempSync(join(tmpdir(), "bilishot-fmp4-300-"))
+    try {
+      const f300 = join(dir, "fmp4_300.mp4")
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error", "-y",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.0",
+          "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
+          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+          f300
+        ],
+        { stdio: "ignore" }
+      )
+      const bytes300 = new Uint8Array(readFileSync(f300))
+      const parsed300 = parseMp4Duration(bytes300)
+      expect(parsed300).not.toBeNull()
+      expect(parsed300!.durationSec).toBeCloseTo(300.0, 2)
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 299.9,
+          rawMediaElapsedSec: 299.9,
+          mediaDurationSec: parsed300!.durationSec
+        }).valid
+      ).toBe(true)
+
+      const f300_2 = join(dir, "fmp4_300_2.mp4")
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error", "-y",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.2",
+          "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
+          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+          f300_2
+        ],
+        { stdio: "ignore" }
+      )
+      const bytes300_2 = new Uint8Array(readFileSync(f300_2))
+      const parsed300_2 = parseMp4Duration(bytes300_2)
+      expect(parsed300_2).not.toBeNull()
+      expect(parsed300_2!.durationSec).toBeGreaterThan(300.0)
+      expect(parsed300_2!.durationSec).toBeCloseTo(300.2, 1)
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 299.8,
+          rawMediaElapsedSec: 299.8,
+          mediaDurationSec: parsed300_2!.durationSec
+        }).valid
+      ).toBe(false)
+
+      // Truncating 1 byte off 300.2s fMP4 -> strictly null & fail-closed rejected
+      const trunc1 = bytes300_2.subarray(0, bytes300_2.length - 1)
+      expect(parseMp4Duration(trunc1)).toBeNull()
+      expect(
+        verifyRecordedOutputDuration({
+          wallElapsedSec: 299.8,
+          rawMediaElapsedSec: 299.8,
+          mediaDurationSec: measureMp4DurationSec(trunc1)
+        }).valid
+      ).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 25_000)
+
+  it("handles natural ended early stop, rejects >300s drift, corrupt MP4, unsupported browser, forward seek, and start() throw cleanup", async () => {
+    const origMR = globalThis.MediaRecorder
+
+    try {
+      let nowClock = 1000
+      let nextMockMp4Bytes: Uint8Array = buildValidSyntheticFmp4(12_000)
+      let activeRecorder: {
+        state: string
+        mimeType: string
+        ondataavailable: ((e: { data: Blob }) => void) | null
+        onstop: (() => void) | null
+        onerror: (() => void) | null
+        start: () => void
+        stop: () => void
+      } | null = null
+
+      class MockMp4MediaRecorder {
+        public static isTypeSupported(mime: string) {
+          return mime.startsWith("video/mp4")
+        }
+        public state = "inactive"
+        public mimeType = "video/mp4;codecs=avc1.42E01E,mp4a.40.2"
+        public ondataavailable: ((e: { data: Blob }) => void) | null = null
+        public onstop: (() => void) | null = null
+        public onerror: (() => void) | null = null
+        constructor() {
+          activeRecorder = this
+        }
+        public start() {
+          this.state = "recording"
+        }
+        public stop() {
+          if (this.state === "inactive") return
+          this.state = "inactive"
+          const bytes = nextMockMp4Bytes
+          const copy = bytes.slice()
+          this.ondataavailable?.({
+            data: new Blob([copy.buffer as ArrayBuffer], { type: this.mimeType })
+          })
+          this.onstop?.()
+        }
+      }
+
+      Object.defineProperty(globalThis, "MediaRecorder", {
+        value: MockMp4MediaRecorder,
+        configurable: true
+      })
+
+      expect(pickSupportedRecorderMime(true)).toBe("video/mp4;codecs=avc1.42E01E,mp4a.40.2")
+      expect(pickSupportedRecorderMime(false)).toBe("video/mp4;codecs=avc1.42E01E")
+
+      // 1) Natural `ended` early stop succeeds (ext === "mp4"), stops capture tracks, and restores playing state
+      const video1 = new MockVideoElement()
+      video1.currentTime = 10
+      video1.paused = false
+
+      const recPromise = recordVideoClip({
+        video: video1 as unknown as HTMLVideoElement,
+        startSec: 10,
+        endSec: 40,
+        nowMs: () => nowClock
+      })
+
+      await new Promise((r) => setTimeout(r, 20))
+      nowClock += 12_000
+      video1.currentTime = 22
+      video1.dispatchEvent(new Event("ended"))
+
+      const res1 = await recPromise
+      expect(res1.ext).toBe("mp4")
+      expect(res1.actualEndSec - res1.actualStartSec).toBeCloseTo(12, 1)
+      expect(video1.trackStopped).toBe(true)
+      expect(video1.play).toHaveBeenCalledTimes(2)
+
+      // 2) > 300.0s recorded MP4 (300.2s) MUST be hard rejected even when timers claim 299.8s
+      nowClock = 1000
+      nextMockMp4Bytes = buildValidSyntheticFmp4(300_200)
+      const video2 = new MockVideoElement()
+      video2.currentTime = 0
+      const recPromise2 = recordVideoClip({
+        video: video2 as unknown as HTMLVideoElement,
+        startSec: 0,
+        endSec: 300,
+        nowMs: () => nowClock
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      nowClock += 299_800
+      video2.currentTime = 299.8
+      video2.dispatchEvent(new Event("ended"))
+      await expect(recPromise2).rejects.toThrow("300.0 秒")
+      expect(video2.trackStopped).toBe(true)
+
+      // 3) Truncated / corrupt MP4 fails closed even when timers say 5s
+      nowClock = 1000
+      const full12 = buildValidSyntheticFmp4(12_000)
+      nextMockMp4Bytes = full12.subarray(0, full12.length - 1)
+      const videoCorrupt = new MockVideoElement()
+      videoCorrupt.currentTime = 10
+      const recCorrupt = recordVideoClip({
+        video: videoCorrupt as unknown as HTMLVideoElement,
+        startSec: 10,
+        endSec: 20,
+        nowMs: () => nowClock
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      nowClock += 5_000
+      videoCorrupt.currentTime = 15
+      videoCorrupt.dispatchEvent(new Event("ended"))
+      await expect(recCorrupt).rejects.toThrow("无法解析并验证")
+      expect(videoCorrupt.trackStopped).toBe(true)
+
+      // 4) Forward manual seek INSIDE [A, B] aborts immediately
+      nowClock = 1000
+      nextMockMp4Bytes = buildValidSyntheticFmp4(12_000)
+      const video3 = new MockVideoElement()
+      video3.currentTime = 10
+      const recPromise3 = recordVideoClip({
+        video: video3 as unknown as HTMLVideoElement,
+        startSec: 10,
+        endSec: 50,
+        nowMs: () => nowClock
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      video3.currentTime = 25
+      video3.dispatchEvent(new Event("seeking"))
+      await expect(recPromise3).rejects.toThrow("手动拖动")
+      expect(video3.trackStopped).toBe(true)
+
+      // 5) Synchronous throw inside `recorder.start()` cleans up tracks & timers
+      class ThrowingStartRecorder extends MockMp4MediaRecorder {
+        public override start(): void {
+          throw new Error("Hardware encoder busy")
+        }
+      }
+      Object.defineProperty(globalThis, "MediaRecorder", {
+        value: ThrowingStartRecorder,
+        configurable: true
+      })
+      const video4 = new MockVideoElement()
+      video4.currentTime = 5
+      await expect(
+        recordVideoClip({
+          video: video4 as unknown as HTMLVideoElement,
+          startSec: 5,
+          endSec: 20,
+          nowMs: () => nowClock
+        })
+      ).rejects.toThrow("Hardware encoder busy")
+      expect(video4.trackStopped).toBe(true)
+      expect(activeRecorder).not.toBeNull()
+
+      // 6) Browser with WebM-only MediaRecorder (no MP4 support) fails fast instead of recording an unverifiable WebM
+      class WebmOnlyRecorder {
+        public static isTypeSupported(mime: string) {
+          return mime.startsWith("video/webm")
+        }
+      }
+      Object.defineProperty(globalThis, "MediaRecorder", {
+        value: WebmOnlyRecorder,
+        configurable: true
+      })
+      expect(pickSupportedRecorderMime(true)).toBe("")
+      const video5 = new MockVideoElement()
+      await expect(
+        recordVideoClip({
+          video: video5 as unknown as HTMLVideoElement,
+          startSec: 5,
+          endSec: 20,
+          nowMs: () => nowClock
+        })
+      ).rejects.toThrow("Chrome 126+")
+    } finally {
+      Object.defineProperty(globalThis, "MediaRecorder", {
+        value: origMR,
+        configurable: true
+      })
+    }
+  })
+})
+
+describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 300.0s zero-grace fence", () => {
   it("enforces strict <= 300.0s zero-grace ceiling, rejects unproven tail samples without guessing, and validates Xiph / Fixed-size / EBML lacing", () => {
-    // 1) Valid synthetic EBML with DefaultDuration ending at 300.0s (299960ms + 40ms = 300.0s)
     const webm300 = buildValidSyntheticWebm(0, 299_960, 40)
     expect(measureWebmDurationSec(webm300)).toBeCloseTo(300.0, 3)
 
@@ -176,7 +789,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       }).valid
     ).toBe(true)
 
-    // ZERO GRACE: 300.01s and 300.2s MUST be hard-rejected!
     expect(
       verifyRecordedOutputDuration({
         wallElapsedSec: 299.5,
@@ -193,7 +805,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       }).valid
     ).toBe(false)
 
-    // 2) Unproven final sample (V_VP9 without DefaultDuration, no BlockDuration, no Info.Duration) -> MUST fail closed (null), NEVER guess from frame interval!
     const unprovenVfr = buildValidSyntheticWebm(0, 10_000, 40, { omitDefaultDuration: true })
     expect(parseWebmDuration(unprovenVfr)).toBeNull()
     expect(
@@ -204,21 +815,18 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       }).valid
     ).toBe(false)
 
-    // 3) Truncating the last 1 byte of a valid synthetic WebM -> MUST return null!
     expect(parseWebmDuration(webm300.subarray(0, webm300.length - 1))).toBeNull()
 
-    // 4) RFC 6716 Opus TOC verification (config 31 = CELT FB 20ms, code 0 = 1 frame -> 20ms)
-    const opus20msToc = (31 << 3) | 0 // 0xF8 -> 20ms single frame
+    const opus20msToc = (31 << 3) | 0
     expect(computeOpusPacketDurationNs(new Uint8Array([opus20msToc, 0xaa]), 0, 2)).toBe(20_000_000)
 
-    // 5) Xiph lacing: 3 Opus frames of 20ms each (flags = 0x02 -> lacing mode 1) at clusterTs=1000ms -> 1.060s
     const xiphWebm = buildSingleBlockWebm({
       codecId: "A_OPUS",
       clusterTsMs: 1000,
       blockPayload: [
-        0x81, 0x00, 0x00, 0x02, // track=1, relTs=0, flags=Xiph lacing
-        0x02, // numFrames - 1 = 2 -> 3 frames
-        0x02, 0x02, // frame 0 = 2 bytes, frame 1 = 2 bytes, remaining 2 bytes = frame 2
+        0x81, 0x00, 0x00, 0x02,
+        0x02,
+        0x02, 0x02,
         opus20msToc, 0x01,
         opus20msToc, 0x02,
         opus20msToc, 0x03
@@ -226,43 +834,31 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
     })
     expect(measureWebmDurationSec(xiphWebm)).toBeCloseTo(0.06, 4)
 
-    // 6) Fixed-size lacing: 2 VP9 frames with DefaultDuration=40ms (flags = 0x04 -> lacing mode 2) -> 80ms
     const fixedLaceWebm = buildSingleBlockWebm({
       codecId: "V_VP9",
       defaultDurationNs: 40_000_000,
       clusterTsMs: 0,
-      blockPayload: [
-        0x81, 0x00, 0x00, 0x04, // track=1, relTs=0, flags=Fixed-size lacing
-        0x01, // 2 frames
-        0xaa, 0xbb, 0xcc, 0xdd // 4 bytes / 2 = 2 bytes per frame
-      ]
+      blockPayload: [0x81, 0x00, 0x00, 0x04, 0x01, 0xaa, 0xbb, 0xcc, 0xdd]
     })
     expect(measureWebmDurationSec(fixedLaceWebm)).toBeCloseTo(0.08, 4)
 
-    // 7) Corrupt fixed-size lacing (odd payload length for 2 frames) -> MUST return null!
     const badFixedLace = buildSingleBlockWebm({
       codecId: "V_VP9",
       defaultDurationNs: 40_000_000,
       clusterTsMs: 0,
-      blockPayload: [
-        0x81, 0x00, 0x00, 0x04,
-        0x01, // 2 frames
-        0xaa, 0xbb, 0xcc // 3 bytes not divisible by 2 -> corrupt!
-      ]
+      blockPayload: [0x81, 0x00, 0x00, 0x04, 0x01, 0xaa, 0xbb, 0xcc]
     })
     expect(parseWebmDuration(badFixedLace)).toBeNull()
 
-    // 8) EBML lacing (flags = 0x06 -> lacing mode 3): 3 frames of sizes [2, 3, 2] with DefaultDuration=20ms -> 60ms
-    // First VINT = 2 (0x82); delta = +1 -> unsigned = 1 + bias(63) = 64 -> 1-byte VINT = 0x80 | 64 = 0xC0
     const ebmlLaceWebm = buildSingleBlockWebm({
       codecId: "V_VP9",
       defaultDurationNs: 20_000_000,
       clusterTsMs: 0,
       blockPayload: [
         0x81, 0x00, 0x00, 0x06,
-        0x02, // 3 frames
-        0x82, // frame 0 size = 2
-        0xc0, // delta = +1 -> frame 1 size = 3; remaining = 2 bytes = frame 2
+        0x02,
+        0x82,
+        0xc0,
         0x01, 0x02,
         0x03, 0x04, 0x05,
         0x06, 0x07
@@ -270,7 +866,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
     })
     expect(measureWebmDurationSec(ebmlLaceWebm)).toBeCloseTo(0.06, 4)
 
-    // 9) Garbage bytes -> fail closed (null)
     const garbage = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x1f, 0x43, 0xb6, 0x75, 0x00, 0x01])
     expect(parseWebmDuration(garbage)).toBeNull()
   })
@@ -293,7 +888,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
         return Number.parseFloat(out)
       }
 
-      // 1) Real 12.0s VP9 + Opus WebM (seekable + streamed without Info.Duration)
       const f12 = join(dir, "clip12.webm")
       execFileSync(
         "ffmpeg",
@@ -328,32 +922,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       expect(parsed12Stream!.durationSec).toBeGreaterThanOrEqual(11.8)
       expect(parsed12Stream!.durationSec).toBeLessThanOrEqual(12.2)
 
-      // 2) Real 300.0s VP9 WebM (BOTH seekable AND streamed without Info.Duration) -> PASS
-      const f300 = join(dir, "clip300.webm")
-      execFileSync(
-        "ffmpeg",
-        [
-          "-v", "error", "-y",
-          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.0",
-          "-c:v", "libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-threads", "4",
-          f300
-        ],
-        { stdio: "ignore" }
-      )
-      const probe300 = probeDuration(f300)
-      const parsed300 = parseWebmDuration(new Uint8Array(readFileSync(f300)))
-      expect(probe300).toBeLessThanOrEqual(300.0)
-      expect(parsed300).not.toBeNull()
-      expect(parsed300!.durationSec).toBeLessThanOrEqual(300.0)
-      expect(parsed300!.durationSec).toBeGreaterThanOrEqual(299.5)
-      expect(
-        verifyRecordedOutputDuration({
-          wallElapsedSec: 299.9,
-          rawMediaElapsedSec: 299.9,
-          webmDurationSec: parsed300!.durationSec
-        }).valid
-      ).toBe(true)
-
       const streamed300Bytes = execFileSync("ffmpeg", [
         "-v", "error",
         "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.0",
@@ -371,31 +939,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
           webmDurationSec: parsed300Stream!.durationSec
         }).valid
       ).toBe(true)
-
-      // 3) Real 300.2s VP9 WebM (BOTH seekable AND streamed without Info.Duration) -> HARD REJECT!
-      const f300_2 = join(dir, "clip300_2.webm")
-      execFileSync(
-        "ffmpeg",
-        [
-          "-v", "error", "-y",
-          "-f", "lavfi", "-i", "color=c=blue:s=64x36:r=5:d=300.2",
-          "-c:v", "libvpx-vp9", "-cpu-used", "8", "-deadline", "realtime", "-threads", "4",
-          f300_2
-        ],
-        { stdio: "ignore" }
-      )
-      const probe300_2 = probeDuration(f300_2)
-      const parsed300_2 = parseWebmDuration(new Uint8Array(readFileSync(f300_2)))
-      expect(probe300_2).toBeCloseTo(300.2, 1)
-      expect(parsed300_2).not.toBeNull()
-      expect(parsed300_2!.durationSec).toBeGreaterThan(300.0)
-      expect(
-        verifyRecordedOutputDuration({
-          wallElapsedSec: 299.8,
-          rawMediaElapsedSec: 299.8,
-          webmDurationSec: parsed300_2!.durationSec
-        }).valid
-      ).toBe(false)
 
       const streamed300_2Bytes = new Uint8Array(
         execFileSync("ffmpeg", [
@@ -417,8 +960,6 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
         }).valid
       ).toBe(false)
 
-      // 4) CRITICAL REGRESSION: truncating the last 1 byte of the streamed 300.2s VP9 WebM
-      //    MUST strictly return `null` (NEVER a 296.4s prefix duration!) and fail closed!
       const truncatedBy1Byte = streamed300_2Bytes.subarray(0, streamed300_2Bytes.length - 1)
       expect(parseWebmDuration(truncatedBy1Byte)).toBeNull()
       expect(
@@ -432,157 +973,4 @@ describe("Strict EBML WebM parser, lacing/Opus proof, truncation rejection & <= 
       rmSync(dir, { recursive: true, force: true })
     }
   }, 25_000)
-
-  it("handles natural ended early stop, rejects >300s drift & corrupt WebM, aborts on forward seek, and cleans up on start() throw", async () => {
-    const origMR = globalThis.MediaRecorder
-
-    try {
-      let nowClock = 1000
-      let nextMockWebmBytes: Uint8Array = buildValidSyntheticWebm(0, 11_960, 40)
-      let activeRecorder: {
-        state: string
-        mimeType: string
-        ondataavailable: ((e: { data: Blob }) => void) | null
-        onstop: (() => void) | null
-        onerror: (() => void) | null
-        start: () => void
-        stop: () => void
-      } | null = null
-
-      class MockMediaRecorder {
-        public static isTypeSupported(mime: string) {
-          return mime.includes("webm")
-        }
-        public state = "inactive"
-        public mimeType = "video/webm;codecs=vp9,opus"
-        public ondataavailable: ((e: { data: Blob }) => void) | null = null
-        public onstop: (() => void) | null = null
-        public onerror: (() => void) | null = null
-        constructor() {
-          activeRecorder = this
-        }
-        public start() {
-          this.state = "recording"
-        }
-        public stop() {
-          if (this.state === "inactive") return
-          this.state = "inactive"
-          const bytes = nextMockWebmBytes
-          this.ondataavailable?.({
-            data: new Blob([bytes.buffer as ArrayBuffer], { type: this.mimeType })
-          })
-          this.onstop?.()
-        }
-      }
-
-      Object.defineProperty(globalThis, "MediaRecorder", {
-        value: MockMediaRecorder,
-        configurable: true
-      })
-
-      // 1) Natural `ended` early stop succeeds, stops capture tracks, and restores playing state
-      const video1 = new MockVideoElement()
-      video1.currentTime = 10
-      video1.paused = false
-
-      const recPromise = recordVideoClipToWebm({
-        video: video1 as unknown as HTMLVideoElement,
-        startSec: 10,
-        endSec: 40,
-        nowMs: () => nowClock
-      })
-
-      await new Promise((r) => setTimeout(r, 20))
-      nowClock += 12_000
-      video1.currentTime = 22
-      video1.dispatchEvent(new Event("ended"))
-
-      const res1 = await recPromise
-      expect(res1.ext).toBe("webm")
-      expect(res1.actualEndSec - res1.actualStartSec).toBeCloseTo(12, 1)
-      expect(video1.trackStopped).toBe(true)
-      expect(video1.play).toHaveBeenCalledTimes(2)
-
-      // 2) Background timer drift > 300.0s MUST reject even when requested [0, 300]
-      nowClock = 1000
-      nextMockWebmBytes = buildValidSyntheticWebm(0, 300_160, 40) // 300.2s WebM
-      const video2 = new MockVideoElement()
-      video2.currentTime = 0
-      const recPromise2 = recordVideoClipToWebm({
-        video: video2 as unknown as HTMLVideoElement,
-        startSec: 0,
-        endSec: 300,
-        nowMs: () => nowClock
-      })
-      await new Promise((r) => setTimeout(r, 20))
-      nowClock += 299_800
-      video2.currentTime = 299.8
-      video2.dispatchEvent(new Event("ended"))
-      await expect(recPromise2).rejects.toThrow("300.0 秒")
-      expect(video2.trackStopped).toBe(true)
-
-      // 3) Corrupt / unparseable WebM fails closed even when timers say 5s
-      nowClock = 1000
-      nextMockWebmBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
-      const videoCorrupt = new MockVideoElement()
-      videoCorrupt.currentTime = 10
-      const recCorrupt = recordVideoClipToWebm({
-        video: videoCorrupt as unknown as HTMLVideoElement,
-        startSec: 10,
-        endSec: 20,
-        nowMs: () => nowClock
-      })
-      await new Promise((r) => setTimeout(r, 20))
-      nowClock += 5_000
-      videoCorrupt.currentTime = 15
-      videoCorrupt.dispatchEvent(new Event("ended"))
-      await expect(recCorrupt).rejects.toThrow("无法解析并验证")
-      expect(videoCorrupt.trackStopped).toBe(true)
-
-      // 4) Forward manual seek INSIDE [A, B] aborts immediately
-      nowClock = 1000
-      nextMockWebmBytes = buildValidSyntheticWebm(0, 11_960, 40)
-      const video3 = new MockVideoElement()
-      video3.currentTime = 10
-      const recPromise3 = recordVideoClipToWebm({
-        video: video3 as unknown as HTMLVideoElement,
-        startSec: 10,
-        endSec: 50,
-        nowMs: () => nowClock
-      })
-      await new Promise((r) => setTimeout(r, 20))
-      video3.currentTime = 25
-      video3.dispatchEvent(new Event("seeking"))
-      await expect(recPromise3).rejects.toThrow("手动拖动")
-      expect(video3.trackStopped).toBe(true)
-
-      // 5) Synchronous throw inside `recorder.start()` still cleans up all tracks & timers via unified finally
-      class ThrowingStartRecorder extends MockMediaRecorder {
-        public override start(): void {
-          throw new Error("Hardware encoder busy")
-        }
-      }
-      Object.defineProperty(globalThis, "MediaRecorder", {
-        value: ThrowingStartRecorder,
-        configurable: true
-      })
-      const video4 = new MockVideoElement()
-      video4.currentTime = 5
-      await expect(
-        recordVideoClipToWebm({
-          video: video4 as unknown as HTMLVideoElement,
-          startSec: 5,
-          endSec: 20,
-          nowMs: () => nowClock
-        })
-      ).rejects.toThrow("Hardware encoder busy")
-      expect(video4.trackStopped).toBe(true)
-      expect(activeRecorder).not.toBeNull()
-    } finally {
-      Object.defineProperty(globalThis, "MediaRecorder", {
-        value: origMR,
-        configurable: true
-      })
-    }
-  })
 })

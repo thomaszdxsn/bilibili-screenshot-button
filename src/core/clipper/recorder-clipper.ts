@@ -1,9 +1,27 @@
 import { MAX_CLIP_DURATION_SEC, validateClipRange } from "./compliance"
+import { measureMp4DurationSec } from "./mp4-duration"
 import type { ClipProgress, ClipResult } from "./types"
-import { measureWebmDurationSec } from "./webm-duration"
 
 // Stop slightly ahead of the hard 300.0s ceiling so MediaRecorder flush latency never overshoots 300.0s
 const RECORDER_STOP_LEAD_SEC = 0.15
+
+export const RECORDER_MP4_AV_MIME_CANDIDATES = [
+  "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+  "video/mp4;codecs=avc1,mp4a.40.2",
+  "video/mp4;codecs=vp9,opus",
+  "video/mp4;codecs=avc1",
+  "video/mp4;codecs=vp9",
+  "video/mp4"
+] as const
+
+export const RECORDER_MP4_VIDEO_ONLY_MIME_CANDIDATES = [
+  "video/mp4;codecs=avc1.42E01E",
+  "video/mp4;codecs=avc1",
+  "video/mp4;codecs=vp9",
+  "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+  "video/mp4;codecs=vp9,opus",
+  "video/mp4"
+] as const
 
 export interface RecorderClipParams {
   video: HTMLVideoElement
@@ -15,16 +33,18 @@ export interface RecorderClipParams {
   nowMs?: () => number
 }
 
-function pickSupportedWebmMime(): string {
-  const candidates = [
-    "video/webm;codecs=vp9,opus",
-    "video/webm;codecs=vp8,opus",
-    "video/webm;codecs=vp9",
-    "video/webm;codecs=vp8",
-    "video/webm"
-  ]
+/**
+ * Selects a Chrome-native fragmented MP4 MediaRecorder MIME type whose ISO BMFF
+ * `moof`/`trun`/`tfhd` samples natively carry exact, independently provable sample durations.
+ * Never selects Chrome streaming WebM (which omits Info.Duration, DefaultDuration, and BlockDuration).
+ */
+export function pickSupportedRecorderMime(hasAudio = true): string {
+  if (typeof MediaRecorder === "undefined") return ""
+  const candidates = hasAudio
+    ? RECORDER_MP4_AV_MIME_CANDIDATES
+    : RECORDER_MP4_VIDEO_ONLY_MIME_CANDIDATES
   for (const mime of candidates) {
-    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(mime)) {
+    if (MediaRecorder.isTypeSupported(mime)) {
       return mime
     }
   }
@@ -136,26 +156,31 @@ export interface RecordedDurationVerification {
 }
 
 /**
- * Strict <= 300.0s ZERO-GRACE, FAIL-CLOSED compliance gate on actual WebM output:
- * 1. Requires structured EBML duration proof (`webmDurationSec !== null`); unparseable or
- *    corrupt WebM blobs are rejected (never fall back to external timers).
- * 2. Rejects if ANY of actual EBML sample-end duration, wall-clock elapsed duration, or
+ * Strict <= 300.0s ZERO-GRACE, FAIL-CLOSED compliance gate on actual recorded media output:
+ * 1. Requires structured container duration proof (`mediaDurationSec !== null`); unparseable,
+ *    truncated, or corrupt blobs are rejected (never fall back to external timers).
+ * 2. Rejects if ANY of actual container sample-end duration, wall-clock elapsed duration, or
  *    unclamped media elapsed duration exceeds strictly 300.0 seconds.
  */
 export function verifyRecordedOutputDuration(params: {
   wallElapsedSec: number
   rawMediaElapsedSec: number
-  webmDurationSec: number | null
+  mediaDurationSec?: number | null
+  /** Legacy alias for WebM duration tests */
+  webmDurationSec?: number | null
 }): RecordedDurationVerification {
+  const parsedDurationSec =
+    params.mediaDurationSec !== undefined ? params.mediaDurationSec : (params.webmDurationSec ?? null)
+
   if (
-    params.webmDurationSec === null ||
-    !Number.isFinite(params.webmDurationSec) ||
-    params.webmDurationSec <= 0
+    parsedDurationSec === null ||
+    !Number.isFinite(parsedDurationSec) ||
+    parsedDurationSec <= 0
   ) {
     return {
       valid: false,
       effectiveDurationSec: 0,
-      reason: "无法解析并验证录制产物的真实 WebM 时长，为满足合规上限已拒绝导出"
+      reason: "无法解析并验证录制产物的真实媒体时长，为满足合规上限已拒绝导出"
     }
   }
 
@@ -163,9 +188,9 @@ export function verifyRecordedOutputDuration(params: {
   const media = Number.isFinite(params.rawMediaElapsedSec)
     ? Math.max(0, params.rawMediaElapsedSec)
     : 0
-  const webm = params.webmDurationSec
+  const containerDur = parsedDurationSec
 
-  const effectiveDurationSec = Math.max(wall, media, webm)
+  const effectiveDurationSec = Math.max(wall, media, containerDur)
   // STRICT <= 300.0s with ZERO grace period!
   if (effectiveDurationSec > MAX_CLIP_DURATION_SEC) {
     return {
@@ -180,7 +205,7 @@ export function verifyRecordedOutputDuration(params: {
   return { valid: true, effectiveDurationSec }
 }
 
-export async function recordVideoClipToWebm(
+export async function recordVideoClip(
   params: RecorderClipParams
 ): Promise<ClipResult> {
   const { video, startSec, endSec, signal, onProgress } = params
@@ -195,9 +220,11 @@ export async function recordVideoClipToWebm(
     throw new Error("当前浏览器不支持 MediaRecorder 本地录制")
   }
 
-  const mimeType = pickSupportedWebmMime()
-  if (!mimeType) {
-    throw new Error("当前浏览器不支持 WebM MediaRecorder 编码，无法执行本地录制")
+  // Fast-fail before seeking if browser lacks MP4 MediaRecorder entirely
+  if (!pickSupportedRecorderMime(true) && !pickSupportedRecorderMime(false)) {
+    throw new Error(
+      "当前浏览器不支持可验证精确时长的 MP4 本地录制（请升级至 Chrome 126+ 或使用 DASH 切片模式）"
+    )
   }
 
   const wasPaused = video.paused
@@ -243,6 +270,16 @@ export async function recordVideoClipToWebm(
       .filter((t) => t.readyState === "live")
     if (liveVideoTracks.length === 0) {
       throw new Error("未捕获到有效的视频轨道，无法启动本地录制")
+    }
+
+    const hasLiveAudio =
+      typeof resources.stream.getAudioTracks === "function" &&
+      resources.stream.getAudioTracks().some((t) => t.readyState === "live")
+    const mimeType = pickSupportedRecorderMime(hasLiveAudio)
+    if (!mimeType) {
+      throw new Error(
+        "当前浏览器不支持可验证精确时长的 MP4 本地录制（请升级至 Chrome 126+ 或使用 DASH 切片模式）"
+      )
     }
 
     const result = await new Promise<ClipResult>((resolve, reject) => {
@@ -343,8 +380,8 @@ export async function recordVideoClipToWebm(
         void (async () => {
           try {
             const actualMime = activeRecorder.mimeType || mimeType
-            if (!actualMime.toLowerCase().includes("webm")) {
-              reject(new Error(`录制器输出了非 WebM 格式 (${actualMime})`))
+            if (!actualMime.toLowerCase().includes("mp4")) {
+              reject(new Error(`录制器输出了非 MP4 格式 (${actualMime})，无法完成严格样本时长核验`))
               return
             }
             const blob = new Blob(chunks, { type: actualMime })
@@ -360,12 +397,12 @@ export async function recordVideoClipToWebm(
             )
 
             const rawBytes = new Uint8Array(await blob.arrayBuffer())
-            const webmDurationSec = measureWebmDurationSec(rawBytes)
+            const mediaDurationSec = measureMp4DurationSec(rawBytes)
 
             const check = verifyRecordedOutputDuration({
               wallElapsedSec,
               rawMediaElapsedSec,
-              webmDurationSec
+              mediaDurationSec
             })
             if (!check.valid) {
               reject(new Error(check.reason || "录制时长超出单次 5 分钟合规上限"))
@@ -379,7 +416,7 @@ export async function recordVideoClipToWebm(
             })
             resolve({
               blob,
-              ext: "webm",
+              ext: "mp4",
               actualStartSec: startSec,
               actualEndSec: startSec + check.effectiveDurationSec,
               engine: "media-recorder"
@@ -458,3 +495,5 @@ export async function recordVideoClipToWebm(
     }
   }
 }
+
+export const recordVideoClipToWebm = recordVideoClip

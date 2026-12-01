@@ -294,7 +294,7 @@ export class ClipBarController {
       return "未完成公开视频核验"
     }
     if (this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo) {
-      return "已核验公开投稿 · 本地录制 (WebM)"
+      return "已核验公开投稿 · 本地录制 (MP4)"
     }
     const track = grant.playInfo.dash?.video[0]
     const h = track?.height ?? this.deps.getVideo()?.videoHeight
@@ -496,7 +496,7 @@ export class ClipBarController {
         if (!perm.granted) {
           this.preferredEngine = "recorder"
           this.fallbackHint =
-            "未授予 CDN 切片权限。您仍可正常使用截屏与字幕叠图，或点击下方切换至「本地播放录制模式 (WebM)」。"
+            "未授予 CDN 切片权限。您仍可正常使用截屏与字幕叠图，或点击下方切换至「本地播放录制模式 (MP4)」。"
           return
         }
 
@@ -561,7 +561,7 @@ export class ClipBarController {
               if (!retryPerm.granted) {
                 this.preferredEngine = "recorder"
                 this.fallbackHint =
-                  "CDN 切片权限已撤销，可切换至「本地播放录制模式 (WebM)」。"
+                  "CDN 切片权限已撤销，可切换至「本地播放录制模式 (MP4)」。"
                 return
               }
               activeGrant = refreshed
@@ -632,7 +632,7 @@ export class ClipBarController {
         const msg = err instanceof Error ? err.message : "片段截取失败"
         if (!useRecorder) {
           this.preferredEngine = "recorder"
-          this.fallbackHint = `DASH 无损切片遇到问题（${msg}）。可切换「本地播放录制模式 (WebM)」继续截取。`
+          this.fallbackHint = `DASH 无损切片遇到问题（${msg}）。可切换「本地播放录制模式 (MP4)」继续截取。`
         } else {
           this.deps.showToast(msg, "error")
         }
@@ -841,7 +841,7 @@ export class ClipBarController {
       const toggleEngineBtn = document.createElement("button")
       toggleEngineBtn.type = "button"
       toggleEngineBtn.className = "bs-link-btn"
-      toggleEngineBtn.textContent = isRecorder ? "切回 DASH MP4" : "切换本地录制 (WebM)"
+      toggleEngineBtn.textContent = isRecorder ? "切回 DASH MP4" : "切换本地录制 (MP4)"
       toggleEngineBtn.addEventListener("click", (e) => {
         e.stopPropagation()
         this.preferredEngine = isRecorder ? "dash" : "recorder"
@@ -872,7 +872,7 @@ export class ClipBarController {
       exportBtn.textContent = this.verifyingMedia
         ? "核验中..."
         : isRecorder
-          ? "💾 本地录制保存 (WebM)"
+          ? "💾 本地录制保存 (MP4)"
           : "💾 保存片段 (MP4)"
       exportBtn.disabled =
         this.verifyingMedia || !validation.valid || Boolean(this.verificationError) || !grant
@@ -913,7 +913,7 @@ export class ClipBarController {
       const fbBtn = document.createElement("button")
       fbBtn.type = "button"
       fbBtn.className = "bs-step-btn accent"
-      fbBtn.textContent = "使用本地录制 (WebM)"
+      fbBtn.textContent = "使用本地录制 (MP4)"
       fbBtn.addEventListener("click", (e) => {
         if (!e.isTrusted) return
         e.stopPropagation()
