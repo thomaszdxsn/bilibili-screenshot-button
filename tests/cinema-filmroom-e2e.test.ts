@@ -1724,7 +1724,27 @@ w.__checkGripAndClipSubtitleDock = async () => {
   const compactMoveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
   const compactStartThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
   const compactDurationClearOfFlags = compactMoveGripRect.bottom <= compactStartThumbRect.top + 1;
-  clip.close();
+
+  // === P2-R4-3a: 295x420 narrow player with 15s/330s default range -> A & B flags MUST NOT horizontally overlap! ===
+  player.style.width = "295px";
+  player.style.height = "420px";
+  await new Promise((r) => setTimeout(r, 100));
+  const narrowStartRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
+  const narrowEndRect = shadow.querySelector('[data-role="clip-end-thumb"]')!.getBoundingClientRect();
+  const narrowMoveRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
+  const narrowFlagsOverlapX = narrowStartRect.right > narrowEndRect.left + 0.5;
+  const narrowDurationClearOfFlags =
+    narrowMoveRect.bottom <= narrowStartRect.top + 1 && narrowMoveRect.bottom <= narrowEndRect.top + 1;
+
+  // === P2-R4-3b: Ultra-short 930x235 viewport (shrink while open AND direct open!) MUST NOT overlap bottom subtitle! ===
+  w.__activeClip = clip;
+  w.__activeCc = newCc;
+  player.style.width = "930px";
+  player.style.height = "180px";
+  player.style.marginTop = "20px";
+  newWrap.style.bottom = "50px";
+  newCc.style.display = "block";
+  newCc.textContent = "极矮视口底部可见字幕测试";
 
   return {
     framesAfterGripActions,
@@ -1739,7 +1759,41 @@ w.__checkGripAndClipSubtitleDock = async () => {
     dockEdgeAfterSubRootReplacedEmpty,
     compactOverlapsSub,
     compactOverlapsProg,
-    compactDurationClearOfFlags
+    compactDurationClearOfFlags,
+    narrowFlagsOverlapX,
+    narrowDurationClearOfFlags
+  };
+};
+
+w.__checkUltraShort930x235 = async () => {
+  const clip = w.__activeClip as { close: () => void; show: () => void };
+  const cc = w.__activeCc as HTMLElement;
+  const shadow = w.__shadow as ShadowRoot;
+  window.dispatchEvent(new Event("resize"));
+  await new Promise((r) => setTimeout(r, 100));
+  const bar1 = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const sub1 = cc.getBoundingClientRect();
+  const prog1 = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
+  const shrinkOverlapsSub = !(bar1.bottom <= sub1.top || bar1.top >= sub1.bottom);
+  const shrinkOverlapsProg = !(bar1.bottom <= prog1.top || bar1.top >= prog1.bottom);
+
+  // Path 2: Close & re-open directly inside 930x235 with visible bottom subtitle!
+  clip.close();
+  await new Promise((r) => setTimeout(r, 40));
+  clip.show();
+  await new Promise((r) => setTimeout(r, 100));
+  const bar2 = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const sub2 = cc.getBoundingClientRect();
+  const prog2 = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
+  const reopenOverlapsSub = !(bar2.bottom <= sub2.top || bar2.top >= sub2.bottom);
+  const reopenOverlapsProg = !(bar2.bottom <= prog2.top || bar2.top >= prog2.bottom);
+  clip.close();
+
+  return {
+    shrinkOverlapsSub,
+    shrinkOverlapsProg,
+    reopenOverlapsSub,
+    reopenOverlapsProg
   };
 };
 `,
@@ -1869,9 +1923,25 @@ w.__checkGripAndClipSubtitleDock = async () => {
           compactOverlapsSub: boolean
           compactOverlapsProg: boolean
           compactDurationClearOfFlags: boolean
+          narrowFlagsOverlapX: boolean
+          narrowDurationClearOfFlags: boolean
         }>("window.__checkGripAndClipSubtitleDock()")
 
-        return { step1, step2, step3 }
+        // Shrink real Chromium viewport to 930x235 to verify P2-R4-3 ultra-short subtitle safety!
+        await cdp("Emulation.setDeviceMetricsOverride", {
+          width: 930,
+          height: 235,
+          deviceScaleFactor: 1,
+          mobile: false
+        })
+        const step4 = await evalInPage<{
+          shrinkOverlapsSub: boolean
+          shrinkOverlapsProg: boolean
+          reopenOverlapsSub: boolean
+          reopenOverlapsProg: boolean
+        }>("window.__checkUltraShort930x235()")
+
+        return { step1, step2, step3, step4 }
       })
 
       expect(res.step1.focusRetainedAfterEviction).toBe(true)
@@ -1894,6 +1964,12 @@ w.__checkGripAndClipSubtitleDock = async () => {
       expect(res.step3.compactOverlapsSub).toBe(false)
       expect(res.step3.compactOverlapsProg).toBe(false)
       expect(res.step3.compactDurationClearOfFlags).toBe(true)
+      expect(res.step3.narrowFlagsOverlapX).toBe(false)
+      expect(res.step3.narrowDurationClearOfFlags).toBe(true)
+      expect(res.step4.shrinkOverlapsSub).toBe(false)
+      expect(res.step4.shrinkOverlapsProg).toBe(false)
+      expect(res.step4.reopenOverlapsSub).toBe(false)
+      expect(res.step4.reopenOverlapsProg).toBe(false)
     } finally {
       server.close()
     }
@@ -2267,21 +2343,34 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(permRes.before).toBe("light")
       expect(permRes.after).toBe("light")
 
-      // 4) P2-R3-3: 420ms late storage arrival MUST NOT flip already-revealed window theme (0 post-reveal jump),
-      //    silently updates future cache, and unrelated partial edit (shortcutsEnabled) preserves authoritative themeMode:"dark"!
+      // 4) P2-R4-2: 420ms late storage arrival with REAL storage set() + REAL chrome.storage.onChanged({oldValue,newValue}):
+      //    - MUST NOT flip already-revealed window theme (0 post-reveal jump)
+      //    - Toggling unrelated shortcutsEnabled MUST persist shortcutsEnabled while preserving ALL 6 other stored prefs
+      //      AND MUST NOT break this window's locked light theme via onChanged echo!
       const late420Res = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
         return evalInPage<{
           themeAt280: string | null
           themeAt480: string | null
+          themeAfterUnrelatedSave: string | null
+          lightAriaAfterUnrelatedSave: string | null
           ariaReadyAt280: boolean
           cacheAfter480: string | null
-          persistedThemeAfterUnrelatedEdit: string | null
+          storedAfter: Record<string, unknown>
         }>(`(async () => {
           localStorage.setItem("bilishot_theme_mode_v1", "light");
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
-          let stored = { themeMode: "dark", shortcutsEnabled: true };
+          const listeners = [];
+          let stored = {
+            themeMode: "dark",
+            shortcutsEnabled: true,
+            defaultFormat: "jpeg",
+            jpegQuality: 73,
+            includeExternalSubtitle: true,
+            filenameTemplate: "{bvid}_{time}",
+            defaultAction: "copy"
+          };
           let getCalls = 0;
           window.chrome = {
             storage: {
@@ -2289,15 +2378,22 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
                 get: () => {
                   getCalls++;
                   if (getCalls === 1) {
-                    return new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: stored }), 420));
+                    return new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: { ...stored } }), 420));
                   }
-                  return Promise.resolve({ bilishot_settings_v1: stored });
+                  return Promise.resolve({ bilishot_settings_v1: { ...stored } });
                 },
                 set: async (obj) => {
-                  stored = obj.bilishot_settings_v1;
+                  const oldValue = { ...stored };
+                  stored = { ...obj.bilishot_settings_v1 };
+                  for (const fn of listeners) {
+                    fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                  }
                 }
               },
-              onChanged: { addListener: () => {}, removeListener: () => {} }
+              onChanged: {
+                addListener: (fn) => listeners.push(fn),
+                removeListener: () => {}
+              }
             }
           };
           ${themeInitCode}
@@ -2310,17 +2406,20 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           await new Promise((r) => setTimeout(r, 200));
           const themeAt480 = document.documentElement.dataset.theme || null;
           const cacheAfter480 = localStorage.getItem("bilishot_theme_mode_v1");
-          // Toggle unrelated shortcutsEnabled -> persisted themeMode MUST remain authoritative "dark"!
+          // Toggle unrelated shortcutsEnabled with REAL onChanged -> stored themeMode MUST stay "dark",
+          // AND this window MUST stay locked to "light" (never flash dark on unrelated save!)
           const toggle = document.getElementById("shortcutsEnabled");
           toggle.checked = false;
           toggle.dispatchEvent(new Event("change"));
-          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => setTimeout(r, 80));
           return {
             themeAt280,
             themeAt480,
+            themeAfterUnrelatedSave: document.documentElement.dataset.theme || null,
+            lightAriaAfterUnrelatedSave: document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") || null,
             ariaReadyAt280,
             cacheAfter480,
-            persistedThemeAfterUnrelatedEdit: stored.themeMode
+            storedAfter: stored
           };
         })()`)
       })
@@ -2328,58 +2427,177 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(late420Res.ariaReadyAt280).toBe(true)
       expect(late420Res.themeAt480).toBe("light")
       expect(late420Res.cacheAfter480).toBe("dark")
-      expect(late420Res.persistedThemeAfterUnrelatedEdit).toBe("dark")
+      expect(late420Res.themeAfterUnrelatedSave).toBe("light")
+      expect(late420Res.lightAriaAfterUnrelatedSave).toBe("true")
+      expect(late420Res.storedAfter.themeMode).toBe("dark")
+      expect(late420Res.storedAfter.shortcutsEnabled).toBe(false)
+      expect(late420Res.storedAfter.defaultFormat).toBe("jpeg")
+      expect(late420Res.storedAfter.jpegQuality).toBe(73)
+      expect(late420Res.storedAfter.includeExternalSubtitle).toBe(true)
+      expect(late420Res.storedAfter.filenameTemplate).toBe("{bvid}_{time}")
+      expect(late420Res.storedAfter.defaultAction).toBe("copy")
 
-      // 5) P2-R3-3: Never-settling storage Promise MUST reveal & initialize popup controls at 240ms so user can click!
-      const hangRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
-        return evalInPage<{
-          visAt300: string
-          ariaInitReady: boolean
-          themeAfterUserClickDark: string | null
-          darkAriaChecked: string | null
-          disabledStripOpacity: string
-        }>(`(async () => {
-          localStorage.setItem("bilishot_theme_mode_v1", "light");
+      // 5) P1-R4-1 & P2-R4-2: When storage.get REJECTS or HANGS while storage.set() is REAL,
+      //    clicking "Follow system" OR toggling shortcuts MUST write 0 bytes (preserving all 6 unrelated prefs!),
+      //    show explicit error pill, AND roll back controls to pre-click state (no fake optimistic state!)
+      for (const failMode of ["reject", "hang"] as const) {
+        const atomicRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+          return evalInPage<{
+            visAfterBoot: string
+            ariaInitReady: boolean
+            setCalls: number
+            storedAfter: Record<string, unknown>
+            themeAfterFailedClick: string | null
+            lightAriaAfterFailedClick: string | null
+            shortcutsCheckedAfterFail: boolean
+            pillHasError: boolean
+            disabledStripOpacity: string
+          }>(`(async () => {
+            localStorage.setItem("bilishot_theme_mode_v1", "light");
+            document.body.innerHTML = ${JSON.stringify(
+              popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
+            )};
+            const listeners = [];
+            let setCalls = 0;
+            let stored = {
+              themeMode: "dark",
+              shortcutsEnabled: false,
+              defaultFormat: "jpeg",
+              jpegQuality: 73,
+              includeExternalSubtitle: true,
+              filenameTemplate: "{bvid}_{time}",
+              defaultAction: "copy"
+            };
+            window.chrome = {
+              storage: {
+                local: {
+                  get: () => ${failMode === "reject" ? 'Promise.reject(new Error("read failed"))' : 'new Promise(() => {})'},
+                  set: async (obj) => {
+                    setCalls++;
+                    const oldValue = { ...stored };
+                    stored = { ...obj.bilishot_settings_v1 };
+                    for (const fn of listeners) {
+                      fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                    }
+                  }
+                },
+                onChanged: {
+                  addListener: (fn) => listeners.push(fn),
+                  removeListener: () => {}
+                }
+              }
+            };
+            ${themeInitCode}
+            const s = document.createElement("script");
+            s.src = "/popup.js";
+            document.body.appendChild(s);
+            await new Promise((r) => setTimeout(r, 310));
+            const visAfterBoot = document.documentElement.style.visibility;
+            const ariaInitReady = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
+
+            // Click "Follow system" -> MUST fail atomically, write 0 bytes, and roll back to "light"!
+            document.querySelector('button[data-theme-mode="system"]').click();
+            await new Promise((r) => setTimeout(r, 300));
+            const themeAfterFailedClick = document.documentElement.dataset.theme || null;
+            const lightAriaAfterFailedClick = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") || null;
+
+            // Toggle shortcuts checkbox (starts true in default display) -> MUST fail & roll back to true!
+            const toggle = document.getElementById("shortcutsEnabled");
+            toggle.checked = false;
+            toggle.dispatchEvent(new Event("change"));
+            await new Promise((r) => setTimeout(r, 300));
+
+            const pill = document.getElementById("saved-pill");
+            const strip = document.getElementById("shortcutsGrid");
+            strip.classList.add("is-disabled");
+            return {
+              visAfterBoot,
+              ariaInitReady,
+              setCalls,
+              storedAfter: stored,
+              themeAfterFailedClick,
+              lightAriaAfterFailedClick,
+              shortcutsCheckedAfterFail: toggle.checked,
+              pillHasError: pill.classList.contains("error"),
+              disabledStripOpacity: getComputedStyle(strip).opacity
+            };
+          })()`)
+        })
+        expect(atomicRes.visAfterBoot).toBe("")
+        expect(atomicRes.ariaInitReady).toBe(true)
+        expect(atomicRes.setCalls).toBe(0)
+        expect(atomicRes.storedAfter.themeMode).toBe("dark")
+        expect(atomicRes.storedAfter.shortcutsEnabled).toBe(false)
+        expect(atomicRes.storedAfter.defaultFormat).toBe("jpeg")
+        expect(atomicRes.storedAfter.jpegQuality).toBe(73)
+        expect(atomicRes.storedAfter.includeExternalSubtitle).toBe(true)
+        expect(atomicRes.storedAfter.filenameTemplate).toBe("{bvid}_{time}")
+        expect(atomicRes.storedAfter.defaultAction).toBe("copy")
+        expect(atomicRes.themeAfterFailedClick).toBe("light")
+        expect(atomicRes.lightAriaAfterFailedClick).toBe("true")
+        expect(atomicRes.shortcutsCheckedAfterFail).toBe(true)
+        expect(atomicRes.pillHasError).toBe(true)
+        expect(atomicRes.disabledStripOpacity).toBe("1")
+      }
+
+      // 6) P1-R4-1: Rapid consecutive edits to 3 distinct settings under normal storage MUST serialize cleanly (0 lost writes!)
+      const rapidRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+        return evalInPage<{ storedAfter: Record<string, unknown> }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "dark");
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
+          const listeners = [];
+          let stored = {
+            themeMode: "dark",
+            shortcutsEnabled: true,
+            defaultFormat: "png",
+            jpegQuality: 90,
+            includeExternalSubtitle: false,
+            filenameTemplate: "{title}_{time}",
+            defaultAction: "save"
+          };
           window.chrome = {
             storage: {
               local: {
-                get: () => new Promise(() => {}),
-                set: () => new Promise(() => {})
+                get: () => new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: { ...stored } }), 12)),
+                set: (obj) => new Promise((resolve) => setTimeout(() => {
+                  const oldValue = { ...stored };
+                  stored = { ...obj.bilishot_settings_v1 };
+                  for (const fn of listeners) {
+                    fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                  }
+                  resolve();
+                }, 12))
               },
-              onChanged: { addListener: () => {}, removeListener: () => {} }
+              onChanged: {
+                addListener: (fn) => listeners.push(fn),
+                removeListener: () => {}
+              }
             }
           };
           ${themeInitCode}
           const s = document.createElement("script");
           s.src = "/popup.js";
           document.body.appendChild(s);
-          await new Promise((r) => setTimeout(r, 310));
-          const visAt300 = document.documentElement.style.visibility;
-          const ariaInitReady = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
-          const darkBtn = document.querySelector('button[data-theme-mode="dark"]');
-          darkBtn.click();
-          await new Promise((r) => setTimeout(r, 20));
-          const strip = document.getElementById("shortcutsGrid");
-          strip.classList.add("is-disabled");
-          return {
-            visAt300,
-            ariaInitReady,
-            themeAfterUserClickDark: document.documentElement.dataset.theme || null,
-            darkAriaChecked: darkBtn.getAttribute("aria-checked"),
-            disabledStripOpacity: getComputedStyle(strip).opacity
-          };
+          await new Promise((r) => setTimeout(r, 80));
+          const fmt = document.getElementById("defaultFormat");
+          fmt.value = "jpeg";
+          fmt.dispatchEvent(new Event("change"));
+          const toggle = document.getElementById("shortcutsEnabled");
+          toggle.checked = false;
+          toggle.dispatchEvent(new Event("change"));
+          document.getElementById("actCopyBtn").click();
+          await new Promise((r) => setTimeout(r, 180));
+          return { storedAfter: stored };
         })()`)
       })
-      expect(hangRes.visAt300).toBe("")
-      expect(hangRes.ariaInitReady).toBe(true)
-      expect(hangRes.themeAfterUserClickDark).toBe("dark")
-      expect(hangRes.darkAriaChecked).toBe("true")
-      expect(hangRes.disabledStripOpacity).toBe("1")
+      expect(rapidRes.storedAfter.defaultFormat).toBe("jpeg")
+      expect(rapidRes.storedAfter.shortcutsEnabled).toBe(false)
+      expect(rapidRes.storedAfter.defaultAction).toBe("copy")
+      expect(rapidRes.storedAfter.themeMode).toBe("dark")
     } finally {
       server.close()
     }
-  }, 45_000)
+  }, 60_000)
 })

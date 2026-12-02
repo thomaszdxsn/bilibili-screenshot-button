@@ -201,17 +201,17 @@ async function initPopup(): Promise<void> {
   const bootstrap = (window as unknown as { __bilishotBootstrap?: BoundedBootstrapHandle })
     .__bilishotBootstrap
   let settings: BiliShotSettings
-  let bootstrappedFromFallback = false
+  let windowThemeLocked = false
   if (bootstrap) {
     const boot = await bootstrap.ready
     settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
-    bootstrappedFromFallback = boot.source === "timeout" || boot.source === "cache-fallback"
+    windowThemeLocked = boot.source === "timeout" || boot.source === "cache-fallback"
   } else {
     const loaded = await loadSettingsWithStatus(240)
     settings = loaded.fromStorage
       ? loaded.settings
       : { ...loaded.settings, themeMode: readCachedThemeMode() }
-    bootstrappedFromFallback = !loaded.fromStorage
+    windowThemeLocked = !loaded.fromStorage
   }
 
   const applyTheme = (mode: ThemeMode, persistCache = true) => {
@@ -219,7 +219,7 @@ async function initPopup(): Promise<void> {
     applyDocumentTheme(mode, document)
   }
 
-  applyTheme(settings.themeMode, !bootstrappedFromFallback)
+  applyTheme(settings.themeMode, !windowThemeLocked)
   watchSystemThemeChange(() => {
     if (settings.themeMode === "system") {
       applyDocumentTheme("system", document)
@@ -257,54 +257,103 @@ async function initPopup(): Promise<void> {
     updateDynamicPreview(s)
   }
 
-  applyToDom(settings, !bootstrappedFromFallback)
+  applyToDom(settings, !windowThemeLocked)
 
-  // Live updates ONLY from genuine new writes via chrome.storage.onChanged (never late initial get!)
-  subscribeSettings((live) => {
+  // P2-R4-2: Field-diff subscription — when this window revealed under fallback theme lock,
+  // an unrelated write (e.g. shortcutsEnabled) MUST only update the changed field(s) and NEVER
+  // break the window theme lock or flip unrelated controls!
+  subscribeSettings((live, changedKeys) => {
+    if (windowThemeLocked) {
+      if (changedKeys.length === 0) return
+      const next = { ...settings }
+      let changedTheme = false
+      for (const k of changedKeys) {
+        if (k === "themeMode") {
+          changedTheme = true
+        }
+        ;(next as Record<string, unknown>)[k] = live[k]
+      }
+      settings = next
+      if (changedTheme) {
+        windowThemeLocked = false
+        if (bootstrap) {
+          bootstrap.lockedThemeMode = live.themeMode
+        }
+      }
+      applyToDom(settings, changedTheme)
+      return
+    }
     settings = live
-    bootstrappedFromFallback = false
     applyToDom(settings, true)
   })
 
+  // Track per-field write sequence so failed writes accurately roll back only stale pending values
+  const fieldWriteSeq: Partial<Record<keyof BiliShotSettings, number>> = {}
+  let nextWriteSeq = 1
+
   const persist = async (patch: Partial<BiliShotSettings>) => {
     const locale = getUiLocale()
-    if (patch.themeMode !== undefined && bootstrap) {
-      bootstrap.userTouchedTheme = true
-      bootstrap.lockedThemeMode = patch.themeMode
+    const keys = Object.keys(patch) as Array<keyof BiliShotSettings>
+    const seq = nextWriteSeq++
+    const prevSnapshot: Partial<BiliShotSettings> = {}
+    for (const k of keys) {
+      ;(prevSnapshot as Record<string, unknown>)[k] = settings[k]
+      fieldWriteSeq[k] = seq
     }
-    // Optimistically reflect user's direct click immediately so UI stays responsive even if storage lags
-    const optimistic = { ...settings, ...patch }
-    settings = optimistic
-    applyToDom(settings, patch.themeMode !== undefined)
+
+    // Immediate visual feedback while strict RMW runs, WITHOUT writing localStorage cache yet
+    settings = { ...settings, ...patch }
+    applyToDom(settings, false)
 
     try {
-      // Partial patch safety: if we initialized on timeout/fallback and user edited an UNRELATED
-      // field (e.g. shortcutsEnabled), ONLY use authoritative storage or lateSettings as base
-      // so we NEVER overwrite authoritative storage `themeMode` with stale cached theme!
-      const safeBase =
-        !bootstrappedFromFallback
-          ? settings
-          : bootstrap?.lateSettings
-            ? bootstrap.lateSettings
-            : patch.themeMode !== undefined
-              ? settings
-              : undefined
+      // P1-R4-1: Strict bounded Read-Modify-Write — NEVER pass display fallback as write base!
+      // If storage read fails or hangs, saveSettingsStrict throws and modifies 0 bytes in storage.
       const saved = await saveSettingsStrict(patch, {
         readTimeoutMs: 240,
-        baseSettings: safeBase
+        writeTimeoutMs: 1200
       })
-      // Keep window's locked visible theme intact if user only edited an unrelated field on timeout!
-      const displayedTheme =
-        bootstrappedFromFallback && patch.themeMode === undefined
-          ? settings.themeMode
-          : saved.themeMode
-      settings = { ...saved, themeMode: displayedTheme }
+
       if (patch.themeMode !== undefined) {
-        bootstrappedFromFallback = false
+        windowThemeLocked = false
+        if (bootstrap) {
+          bootstrap.userTouchedTheme = true
+          bootstrap.lockedThemeMode = saved.themeMode
+        }
+        writeCachedThemeMode(saved.themeMode)
       }
-      applyToDom(settings, patch.themeMode !== undefined)
+
+      if (windowThemeLocked) {
+        // Unrelated field persisted cleanly while window theme remains locked -> apply only patched keys!
+        const next = { ...settings }
+        for (const k of keys) {
+          if (fieldWriteSeq[k] === seq) {
+            ;(next as Record<string, unknown>)[k] = saved[k]
+          }
+        }
+        settings = next
+        applyToDom(settings, false)
+      } else {
+        const next = { ...saved }
+        // Preserve any newer in-flight optimistic edits to other fields
+        for (const k of Object.keys(fieldWriteSeq) as Array<keyof BiliShotSettings>) {
+          if ((fieldWriteSeq[k] ?? 0) > seq) {
+            ;(next as Record<string, unknown>)[k] = settings[k]
+          }
+        }
+        settings = next
+        applyToDom(settings, patch.themeMode !== undefined)
+      }
       setStatusPill(t("已保存", "Saved", locale), false, true)
     } catch {
+      // P1-R4-1 & P2-R4-2: Roll back failed optimistic controls so UI never lies about unsaved state!
+      const rolled = { ...settings }
+      for (const k of keys) {
+        if (fieldWriteSeq[k] === seq) {
+          ;(rolled as Record<string, unknown>)[k] = prevSnapshot[k]
+        }
+      }
+      settings = rolled
+      applyToDom(settings, false)
       setStatusPill(t("保存失败，请重试", "Could not save", locale), true, true)
     }
   }
@@ -312,7 +361,6 @@ async function initPopup(): Promise<void> {
   for (const btn of themeBtns) {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.themeMode as ThemeMode
-      applyTheme(mode)
       void persist({ themeMode: mode })
     })
   }

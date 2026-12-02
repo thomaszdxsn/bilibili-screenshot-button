@@ -143,6 +143,54 @@ function getLocalStorageArea(): chrome.storage.StorageArea | null {
   return chrome.storage.local
 }
 
+const ALL_SETTING_KEYS: ReadonlyArray<keyof BiliShotSettings> = [
+  "defaultAction",
+  "defaultFormat",
+  "jpegQuality",
+  "filenameTemplate",
+  "shortcutsEnabled",
+  "includeExternalSubtitle",
+  "subtitleRenderStyle",
+  "stitchSubtitleHeightPct",
+  "stitchBottomOffsetPct",
+  "onboardingTipSeen",
+  "themeMode"
+]
+
+// P1-R4-1: Module-level write queue serializes Read-Modify-Write operations so rapid consecutive
+// edits to different settings never race or overwrite each other with a stale base.
+let settingsWriteQueue: Promise<unknown> = Promise.resolve()
+
+function enqueueSettingsWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = settingsWriteQueue.then(task, task)
+  settingsWriteQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+async function withOptionalTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number | undefined,
+  timeoutMessage: string
+): Promise<T> {
+  if (typeof timeoutMs !== "number" || timeoutMs <= 0) {
+    return promise
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
 export async function loadSettingsWithStatus(timeoutMs?: number): Promise<{
   settings: BiliShotSettings
   fromStorage: boolean
@@ -151,31 +199,19 @@ export async function loadSettingsWithStatus(timeoutMs?: number): Promise<{
   const area = getLocalStorageArea()
   if (!area) return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
   try {
-    const readPromise = area.get(SETTINGS_STORAGE_KEY).then((result) => ({
+    const result = await withOptionalTimeout(
+      area.get(SETTINGS_STORAGE_KEY),
+      timeoutMs,
+      "Storage read timed out"
+    )
+    return {
       settings: normalizeSettings(result[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>),
-      fromStorage: true as const,
+      fromStorage: true,
       timedOut: false
-    }))
-    if (typeof timeoutMs === "number" && timeoutMs > 0) {
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const timeoutPromise = new Promise<{
-        settings: BiliShotSettings
-        fromStorage: false
-        timedOut: true
-      }>((resolve) => {
-        timer = setTimeout(() => {
-          resolve({ settings: { ...DEFAULT_SETTINGS }, fromStorage: false, timedOut: true })
-        }, timeoutMs)
-      })
-      try {
-        return await Promise.race([readPromise, timeoutPromise])
-      } finally {
-        if (timer !== null) clearTimeout(timer)
-      }
     }
-    return await readPromise
-  } catch {
-    return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
+  } catch (err) {
+    const timedOut = err instanceof Error && err.message === "Storage read timed out"
+    return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false, timedOut }
   }
 }
 
@@ -184,24 +220,42 @@ export async function loadSettings(): Promise<BiliShotSettings> {
   return settings
 }
 
+/**
+ * P1-R4-1: Strict serialized Read-Modify-Write persistence.
+ * - NEVER accepts a UI display fallback as write base (display fallback != write authorization).
+ * - Before writing, performs an authoritative bounded `get(SETTINGS_STORAGE_KEY)`.
+ * - If `get()` rejects or times out, aborts immediately (0 bytes written to chrome.storage.local)
+ *   so existing unrelated preferences can NEVER be overwritten with defaults!
+ * - Only initializes from `DEFAULT_SETTINGS + patch` when `get()` explicitly succeeds and returns
+ *   no stored record (fresh install).
+ */
 export async function saveSettingsStrict(
   patch: Partial<BiliShotSettings>,
-  options?: { baseSettings?: BiliShotSettings; readTimeoutMs?: number }
+  options?: { readTimeoutMs?: number; writeTimeoutMs?: number }
 ): Promise<BiliShotSettings> {
-  const area = getLocalStorageArea()
-  if (!area) {
-    throw new Error("Storage unavailable")
-  }
-  // Read authoritative current storage first (bounded if requested) so a partial patch like
-  // `{ shortcutsEnabled: false }` NEVER clobbers authoritative `themeMode` with stale fallback cache!
-  const loaded = await loadSettingsWithStatus(options?.readTimeoutMs)
-  if (!loaded.fromStorage && !options?.baseSettings) {
-    throw new Error("Storage read unavailable")
-  }
-  const base = loaded.fromStorage ? loaded.settings : options!.baseSettings!
-  const next = normalizeSettings({ ...base, ...patch })
-  await area.set({ [SETTINGS_STORAGE_KEY]: next })
-  return next
+  return enqueueSettingsWrite(async () => {
+    const area = getLocalStorageArea()
+    if (!area) {
+      throw new Error("Storage unavailable")
+    }
+    const rawResult = await withOptionalTimeout(
+      area.get(SETTINGS_STORAGE_KEY),
+      options?.readTimeoutMs,
+      "Storage read unavailable"
+    )
+    const rawStored = rawResult?.[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings> | undefined
+    const base =
+      rawStored && typeof rawStored === "object"
+        ? normalizeSettings(rawStored)
+        : { ...DEFAULT_SETTINGS }
+    const next = normalizeSettings({ ...base, ...patch })
+    await withOptionalTimeout(
+      area.set({ [SETTINGS_STORAGE_KEY]: next }),
+      options?.writeTimeoutMs,
+      "Storage write timed out"
+    )
+    return next
+  })
 }
 
 export async function saveSettings(
@@ -216,7 +270,10 @@ export async function saveSettings(
 }
 
 export function subscribeSettings(
-  listener: (settings: BiliShotSettings) => void
+  listener: (
+    settings: BiliShotSettings,
+    changedKeys: Array<keyof BiliShotSettings>
+  ) => void
 ): () => void {
   if (typeof chrome === "undefined" || !chrome.storage?.onChanged) {
     return () => {}
@@ -228,7 +285,15 @@ export function subscribeSettings(
     if (areaName !== "local") return
     const change = changes[SETTINGS_STORAGE_KEY]
     if (!change?.newValue) return
-    listener(normalizeSettings(change.newValue as Partial<BiliShotSettings>))
+    const next = normalizeSettings(change.newValue as Partial<BiliShotSettings>)
+    let changedKeys: Array<keyof BiliShotSettings>
+    if (change.oldValue && typeof change.oldValue === "object") {
+      const prev = normalizeSettings(change.oldValue as Partial<BiliShotSettings>)
+      changedKeys = ALL_SETTING_KEYS.filter((k) => prev[k] !== next[k])
+    } else {
+      changedKeys = [...ALL_SETTING_KEYS]
+    }
+    listener(next, changedKeys)
   }
   chrome.storage.onChanged.addListener(handler)
   return () => chrome.storage.onChanged.removeListener(handler)

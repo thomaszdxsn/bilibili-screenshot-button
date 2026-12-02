@@ -1985,6 +1985,28 @@ textarea:focus-visible,
   padding: 3px 4px;
 }
 
+/* P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles) — stays strictly
+   within vertical safe band above subtitles without clipping/burying them! */
+.bs-clip-bar.bs-clip-micro {
+  padding: 4px 10px;
+  gap: 3px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.bs-clip-bar.bs-clip-micro .bs-film-well {
+  padding: 2px 10px 2px;
+}
+
+.bs-clip-bar.bs-clip-micro .bs-range-slider {
+  height: 40px;
+  padding: 24px 6px 2px;
+}
+
+.bs-clip-bar.bs-clip-micro .bs-film-ticks {
+  display: none;
+}
+
 .bs-clip-head {
   display: flex;
   align-items: center;
@@ -2083,7 +2105,7 @@ textarea:focus-visible,
   top: 50%;
   width: 17px;
   height: 24px;
-  transform: translate(-50%, -62%);
+  transform: translate(calc(-50% + var(--bs-thumb-dx, 0px)), -62%);
   border: none;
   background: transparent;
   cursor: ew-resize;

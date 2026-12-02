@@ -569,11 +569,22 @@ export class ClipBarController {
     }
 
     const isCompactViewport = cRect.width < 560 || cRect.height < 420
+    const subRect = this.measureVisibleSubtitleRect(container)
+    const bottomLimit = cRect.bottom - bottomOffsetPx
+    const topMargin = isCompactViewport || cRect.height < 300 ? 6 : 12
+    const topBarTop = cRect.top + topMargin
+    const rawAvailAboveSub = subRect
+      ? Math.floor(subRect.top - topBarTop - 6)
+      : Math.floor(bottomLimit - topBarTop - 6)
+    const rawAvailBelowSub = subRect
+      ? Math.floor(bottomLimit - subRect.bottom - 6)
+      : Math.floor(bottomLimit - topBarTop - 6)
     const canDockInternally = cRect.height >= 300 && cRect.width >= 260
 
     // Measure natural bar height after applying/removing compact styling when docking internally
     if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
+      this.barEl.classList.remove("bs-clip-micro")
       this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
       this.barEl.style.left = ""
       this.barEl.style.maxHeight = ""
@@ -582,20 +593,14 @@ export class ClipBarController {
         110,
         this.barEl.scrollHeight || this.barEl.getBoundingClientRect().height || barRect.height || 175
       )
-      const subRect = this.measureVisibleSubtitleRect(container)
-      const bottomLimit = cRect.bottom - bottomOffsetPx
-      const maxBottomH = Math.max(110, Math.floor(bottomLimit - cRect.top - 12))
+      const maxBottomH = Math.max(48, Math.floor(bottomLimit - cRect.top - 12))
       const effectiveBottomH = Math.min(measuredH, maxBottomH)
       const bottomBarTop = bottomLimit - effectiveBottomH
       const bottomOccludesSub = Boolean(
         subRect && !(bottomLimit <= subRect.top - 2 || bottomBarTop >= subRect.bottom + 2)
       )
 
-      const topMargin = isCompactViewport ? 8 : 12
-      const topBarTop = cRect.top + topMargin
-      const maxTopH = subRect
-        ? Math.max(110, Math.floor(subRect.top - topBarTop - 8))
-        : Math.max(110, Math.floor(bottomLimit - topBarTop - 8))
+      const maxTopH = Math.max(48, rawAvailAboveSub)
       const effectiveTopH = Math.min(measuredH, maxTopH)
       const topBarBottom = topBarTop + effectiveTopH
       const topOccludesSub = Boolean(
@@ -617,15 +622,22 @@ export class ClipBarController {
       this.currentDockEdge = dockEdge
       this.barEl.dataset.dockEdge = dockEdge
       if (dockEdge === "top") {
+        if (maxTopH < 105) {
+          this.barEl.classList.add("bs-clip-micro")
+        }
         this.barEl.style.top = `${topMargin}px`
         this.barEl.style.bottom = "auto"
         this.barEl.style.maxHeight = `${maxTopH}px`
       } else {
+        if (maxBottomH < 105) {
+          this.barEl.classList.add("bs-clip-micro")
+        }
         this.barEl.style.top = "auto"
         this.barEl.style.bottom = `${bottomOffsetPx}px`
         this.barEl.style.maxHeight = `${maxBottomH}px`
       }
       this.syncDockToggleLabel()
+      this.syncThumbSplay()
       return
     }
 
@@ -634,13 +646,14 @@ export class ClipBarController {
     if (!isFullscreen) {
       const gap = 8
       const edgeMargin = 8
-      const minExternalHeight = 72
+      const minExternalHeight = 56
       const topBelow = Math.ceil(cRect.bottom + gap)
       const availBelow = Math.floor(window.innerHeight - topBelow - edgeMargin)
       const availAbove = Math.floor(cRect.top - gap - edgeMargin)
 
       if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
         this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.remove("bs-clip-micro")
         this.barEl.classList.add("bs-clip-external")
         const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
         const left = clampNumber(
@@ -661,17 +674,72 @@ export class ClipBarController {
           this.barEl.style.bottom = `${Math.ceil(window.innerHeight - cRect.top + gap)}px`
           this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
         }
+        this.syncThumbSplay()
         return
       }
     }
 
-    // Ultra-short fullscreen fallback: compact scrollable bar strictly above native progress bar
+    // P2-R4-3: Ultra-short viewport fallback (e.g. 930x235) — strictly respect BOTH visible subtitle
+    // rect AND native progress bar with ZERO forced minimum height pushing into subtitles!
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
-    this.barEl.style.top = "8px"
-    this.barEl.style.bottom = "auto"
-    this.barEl.style.maxHeight = `${Math.max(96, Math.floor(cRect.height - bottomOffsetPx - 16))}px`
+
+    const useBottomBand = rawAvailBelowSub > rawAvailAboveSub && rawAvailBelowSub >= 40
+    const strictMaxH = Math.max(
+      34,
+      useBottomBand ? rawAvailBelowSub : rawAvailAboveSub
+    )
+    this.barEl.classList.toggle("bs-clip-micro", strictMaxH < 110)
+
+    if (useBottomBand) {
+      this.currentDockEdge = "bottom"
+      this.barEl.dataset.dockEdge = "bottom"
+      this.barEl.style.top = "auto"
+      this.barEl.style.bottom = `${bottomOffsetPx}px`
+      this.barEl.style.maxHeight = `${strictMaxH}px`
+    } else {
+      this.currentDockEdge = "top"
+      this.barEl.dataset.dockEdge = "top"
+      this.barEl.style.top = `${topMargin}px`
+      this.barEl.style.bottom = "auto"
+      this.barEl.style.maxHeight = `${strictMaxH}px`
+    }
+    this.syncDockToggleLabel()
+    this.syncThumbSplay()
+  }
+
+  /**
+   * P2-R4-3: On narrow players (e.g. 295px) with short selections (e.g. 15s / 330s), splay the A
+   * and B flag heads symmetrically outward when their center gap < 20px so A, B, and 00:15 NEVER overlap.
+   */
+  private syncThumbSplay(): void {
+    const r = this.refs
+    if (!r) return
+    if (
+      typeof r.startThumb.style?.setProperty !== "function" ||
+      typeof r.endThumb.style?.setProperty !== "function"
+    ) {
+      return
+    }
+    const trackW =
+      typeof r.trackEl.getBoundingClientRect === "function"
+        ? r.trackEl.getBoundingClientRect().width
+        : 0
+    const startPct = parseFloat(r.startThumb.style.left || "0")
+    const endPct = parseFloat(r.endThumb.style.left || "0")
+    if (trackW > 0 && Number.isFinite(startPct) && Number.isFinite(endPct)) {
+      const gapPx = (Math.max(0, endPct - startPct) / 100) * trackW
+      const minCenterGapPx = 20
+      if (gapPx < minCenterGapPx) {
+        const splayPx = Math.min(10, Math.ceil((minCenterGapPx - gapPx) / 2))
+        r.startThumb.style.setProperty("--bs-thumb-dx", `-${splayPx}px`)
+        r.endThumb.style.setProperty("--bs-thumb-dx", `${splayPx}px`)
+        return
+      }
+    }
+    r.startThumb.style.setProperty("--bs-thumb-dx", "0px")
+    r.endThumb.style.setProperty("--bs-thumb-dx", "0px")
   }
 
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
@@ -2017,6 +2085,7 @@ export class ClipBarController {
       r.moveGrip.style.left = `${midPct}%`
       r.startThumb.style.left = `${startPct}%`
       r.endThumb.style.left = `${endPct}%`
+      this.syncThumbSplay()
       r.startThumb.setAttribute("aria-valuemin", "0")
       r.startThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
       r.startThumb.setAttribute("aria-valuenow", String(Math.round(this.startSec * 10) / 10))
