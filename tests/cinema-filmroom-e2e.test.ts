@@ -1157,4 +1157,846 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
       server.close()
     }
   }, 30_000)
+
+  it("P2-D: closed bilingual error details never leak CID, DASH, sidx, 分片, or DRM-restricted stream across all reason codes & p=99", async () => {
+    const forbidden = /\b(cid|dash|sidx|ebml|fmp4|byte-range|cdn|referer|grantid|moof|traf)\b|分片|DRM-restricted stream/i
+
+    // 1. Real verifier missing part p=99 MUST return PAGE_NOT_FOUND without jargon
+    const p99Res = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD/?p=99",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            code: 0,
+            data: { cid: 1001, duration: 120, pages: [{ page: 1, cid: 1001, duration: 120 }] }
+          }),
+          { status: 200 }
+        )
+    })
+    expect(p99Res.ok).toBe(false)
+    if (!p99Res.ok) {
+      expect(p99Res.reasonCode).toBe("PAGE_NOT_FOUND")
+      expect(p99Res.reason).not.toMatch(forbidden)
+      for (const locale of ["zh", "en"] as const) {
+        const f = toFriendlyClipError(p99Res.reason, locale, p99Res.reasonCode)
+        expect(f.summary).not.toMatch(forbidden)
+        expect(f.detail || "").not.toMatch(forbidden)
+        if (locale === "en") {
+          expect(/[\u4e00-\u9fff]/.test(f.summary)).toBe(false)
+          expect(/[\u4e00-\u9fff]/.test(f.detail || "")).toBe(false)
+        }
+      }
+    }
+
+    // 2. Exhaustive reason codes + hostile unknown raw technical errors in both locales
+    const codes = [
+      "NETWORK_ERROR",
+      "PROTECTED_OR_PAID",
+      "PAGE_NOT_FOUND",
+      "UNSUPPORTED_PAGE",
+      "NO_PUBLIC_STREAM",
+      "UNKNOWN_CODE_XYZ",
+      undefined
+    ] as const
+    const hostileRaws = [
+      "未能解析出公开视频的权威 CID",
+      "未找到分 P (99) 对应的公开视频分片信息",
+      "公开播放流未包含合法的 B 站 CDN 视频轨",
+      "sidx 分片引用表截断不完整 (fMP4 moof/traf)",
+      "DRM-restricted stream: missing byte-range Referer grantId",
+      "Unexpected raw backend failure: DASH EBML CID=999"
+    ]
+
+    for (const locale of ["zh", "en"] as const) {
+      for (const code of codes) {
+        for (const raw of hostileRaws) {
+          const info = toFriendlyClipError(raw, locale, code)
+          expect(info.summary).not.toMatch(forbidden)
+          expect(info.detail || "").not.toMatch(forbidden)
+          if (locale === "en") {
+            expect(/[\u4e00-\u9fff]/.test(info.summary)).toBe(false)
+            expect(/[\u4e00-\u9fff]/.test(info.detail || "")).toBe(false)
+          }
+        }
+      }
+    }
+  })
+
+  it("P1-A: real native HTMLVideoElement (FFmpeg WebM, real async media events) verifies playing retro, 0.5s near-target user seek abort & slow toBlob atomic drop", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    // Generate a real 50s 320x180 VP8 WebM so Chromium drives 100% genuine native async pause/seeking/seeked/play/emptied events!
+    const tmpDir = mkdtempSync(join(tmpdir(), "bilishot-native-retro-"))
+    const webmPath = join(tmpDir, "real-50s.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=4:duration=50",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "4",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+        "-b:v",
+        "120k",
+        "-an",
+        webmPath
+      ],
+      { stdio: "pipe" }
+    )
+    const webmBuf = readFileSync(webmPath)
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+(window as unknown as { __runNativeRetro: () => Promise<unknown> }).__runNativeRetro = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    stitchController: {
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      retroCaptureAt: (t: number) => Promise<boolean>;
+      getFrameCount: () => number;
+    };
+  };
+  const video = document.querySelector("video") as HTMLVideoElement;
+  video.muted = true;
+  if (video.readyState < 2) {
+    await new Promise<void>((resolve) => video.addEventListener("canplay", () => resolve(), { once: true }));
+  }
+
+  await ctrl.init();
+  const seekTo = (sec: number) =>
+    new Promise<void>((resolve) => {
+      if (Math.abs(video.currentTime - sec) < 0.05) return resolve();
+      video.addEventListener("seeked", () => resolve(), { once: true });
+      video.currentTime = sec;
+    });
+
+  // Seed 1 initial frame at 42s
+  await seekTo(42.0);
+  await priv.stitchController.addCurrentFrame({ silent: true });
+
+  // === Scenario 1: NORMAL PLAYING retro capture (native async pause MUST NOT self-cancel!) ===
+  await video.play();
+  await new Promise((r) => setTimeout(r, 80));
+  const wasPlayingBefore = !video.paused;
+  const okPlayingRetro = await priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 120));
+  const playingRetroCount = priv.stitchController.getFrameCount();
+  const playingRetroResumed = !video.paused;
+  const playingRetroTime = video.currentTime;
+  video.pause();
+  await new Promise((r) => setTimeout(r, 60));
+
+  // === Scenario 2: User active seek within 0.5s of target (37.0 -> user seeks 37.5) MUST cancel & NEVER jump back to 42! ===
+  await seekTo(42.0);
+  const countBeforeNear = priv.stitchController.getFrameCount();
+  let firedNearSeek = false;
+  const onFirstSeeking = () => {
+    if (firedNearSeek) return;
+    firedNearSeek = true;
+    video.currentTime = 37.5;
+  };
+  video.addEventListener("seeking", onFirstSeeking);
+  const okNearSeek = await priv.stitchController.retroCaptureAt(37.0);
+  video.removeEventListener("seeking", onFirstSeeking);
+  await new Promise((r) => setTimeout(r, 180));
+  const nearSeekTime = video.currentTime;
+  const nearSeekCount = priv.stitchController.getFrameCount();
+
+  // === Scenario 3: Slow toBlob (260ms) cancelled mid-encode by (a) manual seek to 46s & (b) src swap MUST NOT commit late frame! ===
+  const origToBlob = HTMLCanvasElement.prototype.toBlob;
+  let delayBlobMs = 0;
+  let onBlobStarted: (() => void) | null = null;
+  HTMLCanvasElement.prototype.toBlob = function (cb: BlobCallback, type?: string, quality?: unknown) {
+    if (delayBlobMs > 0) {
+      const fn = onBlobStarted;
+      onBlobStarted = null;
+      fn?.();
+      setTimeout(() => origToBlob.call(this, cb, type, quality), delayBlobMs);
+      return;
+    }
+    return origToBlob.call(this, cb, type, quality);
+  };
+
+  // 3a: Manual seek to 46s during slow toBlob
+  await seekTo(42.0);
+  const countBeforeBlobSeek = priv.stitchController.getFrameCount();
+  delayBlobMs = 260;
+  onBlobStarted = () => {
+    setTimeout(() => {
+      video.currentTime = 46.0;
+    }, 30);
+  };
+  const okBlobSeek = await priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 340));
+  const afterBlobSeekCount = priv.stitchController.getFrameCount();
+  const afterBlobSeekTime = video.currentTime;
+
+  // 3b: Source swap during slow toBlob
+  await seekTo(42.0);
+  const countBeforeBlobSwap = priv.stitchController.getFrameCount();
+  delayBlobMs = 260;
+  onBlobStarted = () => {
+    setTimeout(() => {
+      video.src = "/video.webm?v=2";
+      video.load();
+    }, 30);
+  };
+  const okBlobSwap = await priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 360));
+  const afterBlobSwapCount = priv.stitchController.getFrameCount();
+  HTMLCanvasElement.prototype.toBlob = origToBlob;
+
+  return {
+    wasPlayingBefore,
+    okPlayingRetro,
+    playingRetroCount,
+    playingRetroResumed,
+    playingRetroTime,
+    countBeforeNear,
+    okNearSeek,
+    nearSeekTime,
+    nearSeekCount,
+    countBeforeBlobSeek,
+    okBlobSeek,
+    afterBlobSeekCount,
+    afterBlobSeekTime,
+    countBeforeBlobSwap,
+    okBlobSwap,
+    afterBlobSwapCount
+  };
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+      <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:900px;height:565px;background:#000">
+        <div class="bpx-player-video-wrap"><video src="/video.webm" muted preload="auto" style="width:100%;height:520px"></video></div>
+        <div class="bpx-player-control-bottom" style="position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;justify-content:flex-end">
+          <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center;height:35px">
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/video.webm")) {
+        const range = req.headers.range
+        if (range) {
+          const m = /bytes=(\d+)-(\d*)/.exec(range)
+          const start = m ? Number(m[1]) : 0
+          const end = m && m[2] ? Math.min(Number(m[2]), webmBuf.length - 1) : webmBuf.length - 1
+          res.writeHead(206, {
+            "Content-Type": "video/webm",
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${webmBuf.length}`,
+            "Content-Length": String(end - start + 1)
+          })
+          res.end(webmBuf.subarray(start, end + 1))
+          return
+        }
+        res.writeHead(200, {
+          "Content-Type": "video/webm",
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(webmBuf.length)
+        })
+        res.end(webmBuf)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const url = `http://127.0.0.1:${addr.port}/video/BV1xx411c7mD/`
+
+    try {
+      const r = await runChromeHarness(chromePath, url, async (evalInPage) => {
+        await evalInPage(`${iife.outputFiles[0].text}; true`)
+        return evalInPage<Record<string, unknown>>("window.__runNativeRetro()")
+      })
+
+      expect(r.wasPlayingBefore).toBe(true)
+      expect(r.okPlayingRetro).toBe(true)
+      expect(r.playingRetroCount).toBe(2)
+      expect(r.playingRetroResumed).toBe(true)
+      expect(Number(r.playingRetroTime)).toBeGreaterThanOrEqual(41.4)
+
+      expect(r.okNearSeek).toBe(false)
+      expect(r.nearSeekCount).toBe(r.countBeforeNear)
+      expect(Math.abs(Number(r.nearSeekTime) - 37.5)).toBeLessThan(0.6)
+
+      expect(r.okBlobSeek).toBe(false)
+      expect(r.afterBlobSeekCount).toBe(r.countBeforeBlobSeek)
+      expect(Math.abs(Number(r.afterBlobSeekTime) - 46.0)).toBeLessThan(0.8)
+
+      expect(r.okBlobSwap).toBe(false)
+      expect(r.afterBlobSwapCount).toBe(r.countBeforeBlobSwap)
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }, 45_000)
+
+  it("P1-B/P1-C/P2-A/P2-B: real CDP clicks on 295x365 stacked-toast Stop button, visible crop grip center, CC 7th-row eviction focus & subtitle-aware A-B clip dock", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { ClipBarController } from "./src/ui/clip-bar/clip-controller.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+const w = window as unknown as Record<string, unknown>;
+
+w.__setupR2Ui = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    showToast: (m: string, v?: "success" | "info" | "error", o?: unknown) => void;
+    stitchController: {
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      toggleAutoCapture: () => void;
+      isAutoCaptureArmed: () => boolean;
+      collapseCapsule: () => void;
+      openOrStart: () => void;
+      openWorkbench: () => void;
+      closeWorkbench: () => void;
+      getFrameCount: () => number;
+      clearQueue: (o?: unknown) => void;
+    };
+  };
+  w.__priv = priv;
+
+  const video = document.querySelector("video") as HTMLVideoElement;
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = 320;
+  srcCanvas.height = 180;
+  const sctx = srcCanvas.getContext("2d")!;
+  sctx.fillStyle = "#221a20";
+  sctx.fillRect(0, 0, 320, 180);
+
+  let fakeTime = 42.0;
+  Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+  Object.defineProperty(video, "videoWidth", { get: () => 320, configurable: true });
+  Object.defineProperty(video, "videoHeight", { get: () => 180, configurable: true });
+  Object.defineProperty(video, "duration", { get: () => 330, configurable: true });
+  Object.defineProperty(video, "paused", { get: () => false, configurable: true });
+  Object.defineProperty(video, "ended", { get: () => false, configurable: true });
+  Object.defineProperty(video, "currentSrc", { get: () => "blob:https://www.bilibili.com/r2", configurable: true });
+  Object.defineProperty(video, "currentTime", { get: () => fakeTime, set: (v: number) => { fakeTime = v; }, configurable: true });
+  const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (img: CanvasImageSource, ...rest: number[]) {
+    if (img === video) return (origDrawImage as (...args: unknown[]) => void).apply(this, [srcCanvas, ...rest]);
+    return (origDrawImage as (...args: unknown[]) => void).apply(this, [img, ...rest]);
+  };
+
+  await ctrl.init();
+  await priv.stitchController.addCurrentFrame({ silent: true });
+  const host = document.getElementById("bilishot-overlay-host")!;
+  const shadow = host.shadowRoot!;
+  w.__shadow = shadow;
+  w.__video = video;
+
+  // === P2-A: 7th CC evicting focused 1st row MUST keep focus inside panel (never null!) ===
+  const ccEl = document.querySelector(".bpx-player-subtitle-panel-text") as HTMLElement;
+  ccEl.style.display = "block";
+  ccEl.textContent = "第1句";
+  await new Promise((r) => setTimeout(r, 380));
+  (shadow.querySelector('[data-role="stitch-capture-mode-btn"]') as HTMLButtonElement).click();
+  const row1 = shadow.querySelector(".bs-cc-row") as HTMLButtonElement;
+  row1.focus();
+  const initialFocusKey = row1.dataset.ccKey || null;
+  for (let i = 2; i <= 7; i++) {
+    fakeTime += 1;
+    ccEl.textContent = "第" + i + "句";
+    await new Promise((r) => setTimeout(r, 380));
+  }
+  const activeAfterEvict = shadow.activeElement as HTMLElement | null;
+  const focusRetainedAfterEviction = Boolean(activeAfterEvict && activeAfterEvict.classList.contains("bs-cc-row"));
+  const focusKeyChanged = Boolean(activeAfterEvict?.dataset?.ccKey && activeAfterEvict.dataset.ccKey !== initialFocusKey);
+
+  // === P1-B: Prep 295x365 narrow player + auto badge + 6 rapid interactive toasts ===
+  priv.stitchController.toggleAutoCapture();
+  priv.stitchController.collapseCapsule();
+  const player = document.getElementById("bilibili-player")!;
+  player.style.width = "295px";
+  player.style.height = "365px";
+  for (let i = 1; i <= 6; i++) {
+    priv.showToast("已保存原画截图 #" + i, "success", { detail: "1920x1080 PNG" });
+  }
+  const toastCountNarrow = shadow.querySelectorAll(".bs-toast").length;
+  const stopBtn = shadow.querySelector('[data-role="compact-stop-btn"]') as HTMLButtonElement;
+  const stopRect = stopBtn.getBoundingClientRect();
+  const toastStackRect = shadow.querySelector(".bs-toast-stack")!.getBoundingClientRect();
+  const narrowToastOverlapsStop = !(
+    toastStackRect.right <= stopRect.left ||
+    toastStackRect.left >= stopRect.right ||
+    toastStackRect.bottom <= stopRect.top ||
+    toastStackRect.top >= stopRect.bottom
+  );
+
+  return {
+    focusRetainedAfterEviction,
+    focusKeyChanged,
+    toastCountNarrow,
+    narrowToastOverlapsStop,
+    stopX: stopRect.left + stopRect.width / 2,
+    stopY: stopRect.top + stopRect.height / 2
+  };
+};
+
+w.__afterStopClickAndPrepWorkbench = async () => {
+  const priv = w.__priv as {
+    stitchController: {
+      isAutoCaptureArmed: () => boolean;
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      openWorkbench: () => void;
+    };
+  };
+  const shadow = w.__shadow as ShadowRoot;
+  const stoppedOnFirstClick = !priv.stitchController.isAutoCaptureArmed();
+
+  // Restore 900x565 & open workbench with 2 frames to test P1-C visible crop grip click + drag!
+  const player = document.getElementById("bilibili-player")!;
+  player.style.width = "900px";
+  player.style.height = "565px";
+  await priv.stitchController.addCurrentFrame({ silent: true });
+  priv.stitchController.openWorkbench();
+  await new Promise((r) => setTimeout(r, 80));
+
+  const grip = shadow.querySelector('[data-role="seam-top-grip"]') as HTMLElement;
+  const ruler = shadow.querySelector('[data-role="seam-px-ruler"]') as HTMLElement;
+  const gripRect = grip.getBoundingClientRect();
+  const pxBefore = parseInt(ruler.textContent || "0", 10);
+  return {
+    stoppedOnFirstClick,
+    gripX: gripRect.left + gripRect.width / 2,
+    gripY: gripRect.top + gripRect.height / 2,
+    pxBefore
+  };
+};
+
+w.__checkGripAndClipSubtitleDock = async () => {
+  const priv = w.__priv as {
+    stitchController: {
+      getFrameCount: () => number;
+      closeWorkbench: () => void;
+      clearQueue: (o?: unknown) => void;
+    };
+  };
+  const shadow = w.__shadow as ShadowRoot;
+  const video = w.__video as HTMLVideoElement;
+  const framesAfterGripActions = priv.stitchController.getFrameCount();
+  const ruler = shadow.querySelector('[data-role="seam-px-ruler"]') as HTMLElement;
+  const pxAfterDrag = parseInt(ruler.textContent || "0", 10);
+  priv.stitchController.closeWorkbench();
+  priv.stitchController.clearQueue({ allowUndo: false, silent: true });
+
+  // === P2-B: Subtitle-aware A-B Clip Bar docking ===
+  const ccEl = document.querySelector(".bpx-player-subtitle-panel-text") as HTMLElement;
+  ccEl.style.display = "none";
+  ccEl.textContent = "";
+
+  const clip = new ClipBarController({
+    getVideo: () => video,
+    getMediaSnapshot: () => ({
+      videoEl: video,
+      videoSrc: "blob:https://www.bilibili.com/r2",
+      href: "https://www.bilibili.com/video/BV1xx411c7mD/",
+      videoKey: "/video/BV1xx411c7mD/",
+      bvid: "BV1xx411c7mD",
+      routeGeneration: 0
+    }),
+    getOverlayRoot: () => shadow,
+    isDrmDetected: () => false,
+    showToast: () => {},
+    checkPermissions: async () => ({ granted: false }),
+    verifyPublicMedia: async () => ({
+      ok: true,
+      grantId: "g2",
+      bvid: "BV1xx411c7mD",
+      cid: 1,
+      authoritativeDurationSec: 330,
+      isPublicUgc: true,
+      hasDash: false,
+      rawHadAudio: true,
+      playInfo: null
+    })
+  });
+  clip.getComplianceStatus = () => ({ allowed: true });
+  clip.show();
+  const barEl = shadow.querySelector(".bs-clip-bar") as HTMLElement;
+  const dockEdgeWithoutCc = barEl.dataset.dockEdge;
+
+  // Show bottom visible subtitle [bottom:50px, height:28px] -> bar MUST auto-relocate clear of subtitle!
+  ccEl.style.display = "block";
+  ccEl.textContent = "这是一句正在试看的底部对白字幕";
+  await new Promise((r) => setTimeout(r, 80));
+  const dockEdgeWithCc = barEl.dataset.dockEdge;
+  const barRectWithCc = barEl.getBoundingClientRect();
+  const subRect = ccEl.getBoundingClientRect();
+  const ctrlRect = document.querySelector(".bpx-player-control-bottom")!.getBoundingClientRect();
+  const overlapsSubtitle = !(
+    barRectWithCc.bottom <= subRect.top ||
+    barRectWithCc.top >= subRect.bottom
+  );
+  const overlapsCtrl = !(
+    barRectWithCc.bottom <= ctrlRect.top ||
+    barRectWithCc.top >= ctrlRect.bottom
+  );
+  const moveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
+  const startThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
+  const endThumbRect = shadow.querySelector('[data-role="clip-end-thumb"]')!.getBoundingClientRect();
+  const durationClearOfFlags =
+    moveGripRect.bottom <= startThumbRect.top + 1 && moveGripRect.bottom <= endThumbRect.top + 1;
+
+  // Manual dock toggle button works
+  (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
+  const dockEdgeAfterToggle = barEl.dataset.dockEdge;
+  clip.close();
+
+  return {
+    framesAfterGripActions,
+    pxAfterDrag,
+    dockEdgeWithoutCc,
+    dockEdgeWithCc,
+    overlapsSubtitle,
+    overlapsCtrl,
+    durationClearOfFlags,
+    dockEdgeAfterToggle
+  };
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+      <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:900px;height:565px;background:#000">
+        <div class="bpx-player-video-wrap"><video style="width:100%;height:520px"></video></div>
+        <div class="bpx-player-subtitle-wrap" style="position:absolute;left:0;right:0;bottom:50px;display:flex;justify-content:center;pointer-events:none">
+          <div class="bpx-player-subtitle-panel-text" style="display:none;width:320px;height:28px;line-height:28px;text-align:center;color:#fff"></div>
+        </div>
+        <div class="bpx-player-control-bottom" style="position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;justify-content:flex-end">
+          <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center;height:35px">
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const url = `http://127.0.0.1:${addr.port}/video/BV1xx411c7mD/`
+
+    try {
+      const res = await runChromeHarness(chromePath, url, async (evalInPage, cdp) => {
+        await evalInPage(`${iife.outputFiles[0].text}; true`)
+        const step1 = await evalInPage<{
+          focusRetainedAfterEviction: boolean
+          focusKeyChanged: boolean
+          toastCountNarrow: number
+          narrowToastOverlapsStop: boolean
+          stopX: number
+          stopY: number
+        }>("window.__setupR2Ui()")
+
+        // Real CDP click #1 on compact badge Stop button center!
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: step1.stopX,
+          y: step1.stopY,
+          button: "left",
+          clickCount: 1
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: step1.stopX,
+          y: step1.stopY,
+          button: "left",
+          clickCount: 1
+        })
+
+        const step2 = await evalInPage<{
+          stoppedOnFirstClick: boolean
+          gripX: number
+          gripY: number
+          pxBefore: number
+        }>("window.__afterStopClickAndPrepWorkbench()")
+
+        // P1-C #1: Real CDP click directly at visible crop grip center (MUST NOT delete frame!)
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: step2.gripX,
+          y: step2.gripY
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: step2.gripX,
+          y: step2.gripY,
+          button: "left",
+          clickCount: 1
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: step2.gripX,
+          y: step2.gripY,
+          button: "left",
+          clickCount: 1
+        })
+
+        // P1-C #2: Real CDP drag from visible crop grip center upward by 22px (MUST resize crop height cleanly!)
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: step2.gripX,
+          y: step2.gripY,
+          button: "left",
+          clickCount: 1
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: step2.gripX,
+          y: step2.gripY - 22,
+          button: "left",
+          buttons: 1
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: step2.gripX,
+          y: step2.gripY - 22,
+          button: "left",
+          clickCount: 1
+        })
+
+        const step3 = await evalInPage<{
+          framesAfterGripActions: number
+          pxAfterDrag: number
+          dockEdgeWithoutCc: string
+          dockEdgeWithCc: string
+          overlapsSubtitle: boolean
+          overlapsCtrl: boolean
+          durationClearOfFlags: boolean
+          dockEdgeAfterToggle: string
+        }>("window.__checkGripAndClipSubtitleDock()")
+
+        return { step1, step2, step3 }
+      })
+
+      expect(res.step1.focusRetainedAfterEviction).toBe(true)
+      expect(res.step1.focusKeyChanged).toBe(true)
+      expect(res.step1.toastCountNarrow).toBe(1)
+      expect(res.step1.narrowToastOverlapsStop).toBe(false)
+
+      expect(res.step2.stoppedOnFirstClick).toBe(true)
+
+      expect(res.step3.framesAfterGripActions).toBe(2)
+      expect(res.step3.pxAfterDrag).toBeGreaterThan(res.step2.pxBefore)
+      expect(res.step3.dockEdgeWithoutCc).toBe("bottom")
+      expect(res.step3.dockEdgeWithCc).toBe("top")
+      expect(res.step3.overlapsSubtitle).toBe(false)
+      expect(res.step3.overlapsCtrl).toBe(false)
+      expect(res.step3.durationClearOfFlags).toBe(true)
+      expect(res.step3.dockEdgeAfterToggle).toBe("bottom")
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("P2-C: permission.html ?theme=light resists unrelated setting writes; theme-init.js avoids two-stage flash on 160ms slow storage & matches popup fallback on reject", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
+    const themeInitCode = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/theme-init.js"), "utf8")
+    const permissionHtml = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/permission.html"), "utf8")
+    const permissionJs = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/permission.js"), "utf8")
+    const popupHtml = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.html"), "utf8")
+    const popupCss = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.css"), "utf8")
+    const popupJs = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.js"), "utf8")
+
+    const server = createServer((req, res) => {
+      const path = (req.url || "/").split("?")[0]
+      if (path === "/permission.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        res.end(permissionHtml)
+        return
+      }
+      if (path === "/popup.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        res.end(popupHtml)
+        return
+      }
+      if (path === "/popup.css") {
+        res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" })
+        res.end(popupCss)
+        return
+      }
+      if (path === "/theme-init.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(themeInitCode)
+        return
+      }
+      if (path === "/permission.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(permissionJs)
+        return
+      }
+      if (path === "/popup.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(popupJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><style>${popupCss}</style></head><body><main class="popup">Test</main></body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const base = `http://127.0.0.1:${addr.port}`
+
+    try {
+      // 1) Slow 160ms storage -> zero visible stale light frame before dark settles
+      const slowRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+        return evalInPage<{ visibleWrongFrames: number; finalTheme: string | null; vis: string }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "light");
+          let visibleWrongFrames = 0;
+          window.chrome = {
+            storage: {
+              local: {
+                get: () => new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: { themeMode: "dark" } }), 160))
+              }
+            }
+          };
+          ${themeInitCode}
+          const t0 = performance.now();
+          while (performance.now() - t0 < 230) {
+            if (document.documentElement.style.visibility !== "hidden" && document.documentElement.dataset.theme === "light") {
+              visibleWrongFrames++;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          return {
+            visibleWrongFrames,
+            finalTheme: document.documentElement.dataset.theme || null,
+            vis: document.documentElement.style.visibility
+          };
+        })()`)
+      })
+      expect(slowRes.visibleWrongFrames).toBe(0)
+      expect(slowRes.finalTheme).toBe("dark")
+      expect(slowRes.vis).toBe("")
+
+      // 2) Storage reject -> theme-init & popup.js agree deterministically on cached theme ("light"), never flipping to "system"
+      const rejectRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+        return evalInPage<{ afterBootstrap: string | null; afterPopup: string | null }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "light");
+          document.body.innerHTML = ${JSON.stringify(
+            popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
+          )};
+          window.chrome = {
+            storage: {
+              local: {
+                get: () => Promise.reject(new Error("storage unavailable")),
+                set: () => Promise.reject(new Error("storage unavailable"))
+              }
+            }
+          };
+          ${themeInitCode}
+          await new Promise((r) => setTimeout(r, 30));
+          const afterBootstrap = document.documentElement.dataset.theme || null;
+          const s = document.createElement("script");
+          s.src = "/popup.js";
+          document.body.appendChild(s);
+          await new Promise((r) => setTimeout(r, 80));
+          const afterPopup = document.documentElement.dataset.theme || null;
+          return { afterBootstrap, afterPopup };
+        })()`)
+      })
+      expect(rejectRes.afterBootstrap).toBe("light")
+      expect(rejectRes.afterPopup).toBe("light")
+
+      // 3) Permission page with explicit ?theme=light stays light even when unrelated setting (shortcutsEnabled) writes to storage with themeMode:"dark"
+      const permRes = await runChromeHarness(
+        chromePath,
+        `${base}/permission.html?req=r2&canRecord=1&theme=light`,
+        async (evalInPage) => {
+          return evalInPage<{ before: string | null; after: string | null }>(`(async () => {
+            const listeners = [];
+            window.chrome = {
+              storage: {
+                local: {
+                  get: async () => ({ bilishot_settings_v1: { themeMode: "dark", shortcutsEnabled: true } })
+                },
+                onChanged: {
+                  addListener: (fn) => listeners.push(fn),
+                  removeListener: () => {}
+                }
+              }
+            };
+            const s = document.createElement("script");
+            s.src = "/permission.js";
+            document.body.appendChild(s);
+            await new Promise((r) => setTimeout(r, 40));
+            const before = document.documentElement.dataset.theme || null;
+            for (const fn of listeners) {
+              fn(
+                {
+                  bilishot_settings_v1: {
+                    newValue: { themeMode: "dark", shortcutsEnabled: false }
+                  }
+                },
+                "local"
+              );
+            }
+            await new Promise((r) => setTimeout(r, 20));
+            const after = document.documentElement.dataset.theme || null;
+            return { before, after };
+          })()`)
+        }
+      )
+      expect(permRes.before).toBe("light")
+      expect(permRes.after).toBe("light")
+    } finally {
+      server.close()
+    }
+  }, 45_000)
 })

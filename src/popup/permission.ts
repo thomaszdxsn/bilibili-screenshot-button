@@ -22,8 +22,9 @@ const locale = getUiLocale()
 document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
 document.title = t("开启公开片段快速保存", "Enable Quick Save for public clips", locale)
 
-// P2-5: Respect explicit `?theme=` param (already resolved from live settings by Background SW),
-// while still syncing from chrome.storage.local when opened without `?theme=` or on live setting changes.
+// P2-C: When opened with explicit `?theme=dark|light`, lock this popup session to that explicit
+// appearance so unrelated setting writes (e.g. shortcutsEnabled) can never clobber it!
+// Only sync from chrome.storage.local when opened without an explicit `?theme=` query parameter.
 if (typeof chrome !== "undefined" && chrome.storage?.local) {
   let activeMode: "system" | "light" | "dark" = explicitTheme ?? "system"
   if (!explicitTheme) {
@@ -32,17 +33,18 @@ if (typeof chrome !== "undefined" && chrome.storage?.local) {
       writeCachedThemeMode(s.themeMode)
       applyDocumentTheme(s.themeMode, document)
     })
+    subscribeSettings((s) => {
+      if (s.themeMode === activeMode) return
+      activeMode = s.themeMode
+      writeCachedThemeMode(s.themeMode)
+      applyDocumentTheme(s.themeMode, document)
+    })
+    watchSystemThemeChange(() => {
+      if (activeMode === "system") {
+        applyDocumentTheme("system", document)
+      }
+    })
   }
-  subscribeSettings((s) => {
-    activeMode = s.themeMode
-    writeCachedThemeMode(s.themeMode)
-    applyDocumentTheme(s.themeMode, document)
-  })
-  watchSystemThemeChange(() => {
-    if (activeMode === "system") {
-      applyDocumentTheme("system", document)
-    }
-  })
 }
 
 const shieldBadge = document.getElementById("shieldBadge")

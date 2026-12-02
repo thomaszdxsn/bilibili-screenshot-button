@@ -132,9 +132,11 @@ textarea:focus-visible,
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
-  z-index: 95;
+  z-index: 62;
   pointer-events: none;
   max-width: min(360px, calc(50% - 20px));
+  max-height: calc(100% - 80px);
+  overflow: hidden;
 }
 
 :host([data-narrow="1"]) .bs-toast-stack {
@@ -143,6 +145,8 @@ textarea:focus-visible,
   left: 8px;
   right: 8px;
   max-width: none;
+  max-height: min(148px, calc(100% - 140px));
+  overflow: hidden;
   align-items: stretch;
 }
 
@@ -411,7 +415,7 @@ textarea:focus-visible,
   align-items: flex-end;
   gap: 8px;
   pointer-events: auto;
-  z-index: 65;
+  z-index: 80;
   max-width: calc(100% - 28px);
 }
 
@@ -1104,7 +1108,7 @@ textarea:focus-visible,
   right: 16px;
   top: 52px;
   pointer-events: auto;
-  z-index: 66;
+  z-index: 85;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1544,6 +1548,17 @@ textarea:focus-visible,
   pointer-events: none;
 }
 
+/* P1-C: Physically separate subtitle slice hover action bar below top crop seam pill (y+4..y+23) */
+.bs-wysiwyg-slice:not(.is-main) .bs-slice-hover-bar {
+  top: 28px;
+}
+
+.bs-wysiwyg-stage.is-dragging-seam .bs-slice-hover-bar,
+.bs-wysiwyg-stage.is-dragging-seam .bs-slice-btns {
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+
 .bs-wysiwyg-slice.is-main .bs-slice-hover-bar {
   opacity: 1;
 }
@@ -1630,7 +1645,7 @@ textarea:focus-visible,
   user-select: none;
   opacity: 0.85;
   transition: opacity 0.14s ease;
-  z-index: 9;
+  z-index: 14;
 }
 
 .bs-seam-handle::before {
@@ -1669,7 +1684,10 @@ textarea:focus-visible,
   padding: 1px 7px;
   border-radius: 5px;
   line-height: 17px;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
@@ -1684,7 +1702,10 @@ textarea:focus-visible,
   padding: 1px 8px;
   border-radius: 5px;
   line-height: 17px;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
 }
 
@@ -1920,13 +1941,13 @@ textarea:focus-visible,
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--bs-border-float);
   border-radius: 14px;
-  padding: 9px 13px;
+  padding: 7px 12px;
   box-shadow: var(--bs-shadow-panel);
   pointer-events: auto;
   z-index: 70;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .bs-clip-bar.bs-clip-external {
@@ -1990,21 +2011,21 @@ textarea:focus-visible,
   background: var(--bs-inset);
   border: 1px solid var(--bs-border);
   border-radius: 10px;
-  padding: 6px 14px 5px;
+  padding: 4px 12px 4px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   box-shadow: var(--bs-shadow-inset);
 }
 
 .bs-range-slider {
   position: relative;
-  height: 54px;
+  height: 48px;
   display: flex;
   align-items: center;
   user-select: none;
   touch-action: none;
-  padding: 32px 6px 4px;
+  padding: 28px 6px 2px;
 }
 
 .bs-range-track {

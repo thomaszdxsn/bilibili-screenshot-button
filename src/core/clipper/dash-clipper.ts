@@ -469,7 +469,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
     onProgress?.({
       phase: "index",
       percent: 8,
-      message: "正在解析音视频 sidx 关键帧索引..."
+      message: "正在定位所选区间..."
     })
 
     const [videoHeader, audioHeader] = await raceFailFast(

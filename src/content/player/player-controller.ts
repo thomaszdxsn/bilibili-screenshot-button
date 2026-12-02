@@ -521,12 +521,30 @@ export class BiliShotPlayerController {
     this.ensureOverlayRoot()
     if (!this.toastStack) return
 
-    const hasInteractive = Boolean(
-      (options?.actions && options.actions.length > 0) || options?.detail || options?.persistent
-    )
+    const hasActions = Boolean(options?.actions && options.actions.length > 0)
+    const hasInteractive = Boolean(hasActions || options?.detail || options?.persistent)
+
+    // P1-B: Enforce strict toast stack capacity (1 on narrow <560px players, 2 on wide)
+    // so rapid captures can NEVER stack upward over the compact auto-capture Stop button!
+    const containerW = this.findPlayerContainer()?.getBoundingClientRect?.().width ?? 0
+    const isNarrow = containerW > 0 && containerW < 560
+    if (this.overlayHost && typeof this.overlayHost.setAttribute === "function") {
+      this.overlayHost.setAttribute("data-narrow", isNarrow ? "1" : "0")
+    }
+    const maxVisibleToasts = isNarrow ? 1 : 2
+    while (this.toastStack.children.length >= maxVisibleToasts) {
+      const existing = Array.from(this.toastStack.children) as HTMLElement[]
+      const evictTarget =
+        existing.find((el) => el.dataset.hasActions !== "1") ?? existing[0]
+      if (!evictTarget) break
+      evictTarget.remove()
+    }
 
     const toast = document.createElement("div")
     toast.className = `bs-toast ${variant}${hasInteractive ? " interactive" : ""}`
+    if (hasActions) {
+      toast.dataset.hasActions = "1"
+    }
 
     const dismiss = () => {
       toast.classList.remove("visible")

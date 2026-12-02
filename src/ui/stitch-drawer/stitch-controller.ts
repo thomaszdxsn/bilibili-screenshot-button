@@ -83,6 +83,10 @@ interface RetroCaptureTransaction {
   cancelled: boolean
   abortCtrl: AbortController
   activeSeekTarget: number | null
+  expectedOwnPauses: number
+  expectedOwnPlays: number
+  awaitingOwnSeeking: boolean
+  pendingOwnSeekTarget: number | null
 }
 
 interface ClearedUndoSnapshot {
@@ -166,7 +170,8 @@ export function insertRetroFrameChronologically<
 function seekVideoAndWait(
   video: HTMLVideoElement,
   targetTime: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onBeforeSeek?: (clampedTarget: number) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -249,6 +254,7 @@ function seekVideoAndWait(
       cleanup()
       reject(new Error("Seek timed out"))
     }, 2200)
+    onBeforeSeek?.(safeTarget)
     video.currentTime = safeTarget
   })
 }
@@ -620,19 +626,22 @@ export class StitchWorkbenchController {
       silent?: boolean
       expectedAutoGen?: number
       insertChronologically?: boolean
-      fromRetroTx?: boolean
+      retroTx?: RetroCaptureTransaction
     } = {}
   ): Promise<boolean> {
     const locale = getUiLocale()
     if (this.destroyed) return false
-    // P1-1: Uniform mutual exclusion — block Shift+S, micro-menu, and manual clicks while retro back-capture is seeking!
-    if (this.retroInFlight && !options.fromRetroTx) {
+    // P1-A: Uniform mutual exclusion — block Shift+S, micro-menu, and manual clicks while retro back-capture is active!
+    if (this.retroInFlight && (!options.retroTx || this.activeRetroTx !== options.retroTx)) {
       if (!options.silent) {
         this.deps.showToast(
           t("正在补截画面，请稍候", "Back-capture in progress, please wait.", locale),
           "info"
         )
       }
+      return false
+    }
+    if (options.retroTx && !this.isRetroTxValid(options.retroTx)) {
       return false
     }
     const video = this.deps.getVideo()
@@ -693,6 +702,7 @@ export class StitchWorkbenchController {
     }
 
     const gen = this.queueGeneration
+    const preSrc = video.currentSrc || video.src || ""
     this.reservedSlots++
     let createdUrl: string | null = null
 
@@ -700,6 +710,9 @@ export class StitchWorkbenchController {
       const captured = captureVideoFrame(video, { overlaySubtitle: false })
       const blob = await canvasToBlob(captured.canvas, "png")
 
+      // P1-A: Atomic commit validation after async PNG encoding — drop late frame if cancelled, destroyed, or source changed!
+      if (this.destroyed) return false
+      if (options.retroTx && !this.isRetroTxValid(options.retroTx)) return false
       if (gen !== this.queueGeneration) return false
       if (
         options.expectedAutoGen !== undefined &&
@@ -707,6 +720,10 @@ export class StitchWorkbenchController {
       ) {
         return false
       }
+      const curVideo = this.deps.getVideo()
+      if (!curVideo || curVideo !== video) return false
+      const curSrc = curVideo.currentSrc || curVideo.src || ""
+      if (preSrc && curSrc !== preSrc) return false
       const postMeta = getVideoMetadata()
       if (
         this.frames.length > 0 &&
@@ -870,16 +887,16 @@ export class StitchWorkbenchController {
       wasPaused,
       cancelled: false,
       abortCtrl: new AbortController(),
-      activeSeekTarget: null
+      activeSeekTarget: null,
+      expectedOwnPauses: 0,
+      expectedOwnPlays: 0,
+      awaitingOwnSeeking: false,
+      pendingOwnSeekTarget: null
     }
 
     this.activeRetroTx = tx
     this.retroInFlight = true
     this.failedReturnTimeSec = null
-
-    let initiatingOwnSeek = false
-    let initiatingOwnPause = false
-    let initiatingOwnPlay = false
 
     const cancelTx = () => {
       if (this.activeRetroTx === tx) {
@@ -891,20 +908,32 @@ export class StitchWorkbenchController {
     }
 
     const onSeeking = () => {
-      if (initiatingOwnSeek) return
-      // If user manually dragged to a different spot away from our active seek target, immediately abort!
+      // P1-A: Consume exactly ONE async `seeking` event belonging to our own `video.currentTime = target` write.
+      // Any second `seeking` or any `seeking` away from our exact target (even 0.5s away) is a user seek -> abort immediately!
       if (
-        tx.activeSeekTarget === null ||
-        Math.abs(video.currentTime - tx.activeSeekTarget) >= 0.6
+        tx.awaitingOwnSeeking &&
+        tx.pendingOwnSeekTarget !== null &&
+        Math.abs(video.currentTime - tx.pendingOwnSeekTarget) < 0.05
       ) {
-        cancelTx()
+        tx.awaitingOwnSeeking = false
+        return
       }
+      cancelTx()
     }
     const onPause = () => {
-      if (!initiatingOwnPause) cancelTx()
+      // HTMLMediaElement dispatches `pause` asynchronously in a queued task after `video.pause()`.
+      if (tx.expectedOwnPauses > 0) {
+        tx.expectedOwnPauses--
+        return
+      }
+      cancelTx()
     }
     const onPlay = () => {
-      if (!initiatingOwnPlay) cancelTx()
+      if (tx.expectedOwnPlays > 0) {
+        tx.expectedOwnPlays--
+        return
+      }
+      cancelTx()
     }
     const onSourceReset = () => {
       cancelTx()
@@ -921,28 +950,27 @@ export class StitchWorkbenchController {
     let forwardFailed = false
 
     try {
-      if (!wasPaused) {
-        initiatingOwnPause = true
-        try {
-          video.pause()
-        } finally {
-          initiatingOwnPause = false
-        }
+      if (!wasPaused && !video.paused) {
+        tx.expectedOwnPauses++
+        video.pause()
       }
 
       if (!this.isRetroTxValid(tx)) return false
 
-      tx.activeSeekTarget = safeTarget
-      initiatingOwnSeek = true
-      const forwardPromise = seekVideoAndWait(video, safeTarget, tx.abortCtrl.signal)
-      initiatingOwnSeek = false
-      await forwardPromise
+      await seekVideoAndWait(video, safeTarget, tx.abortCtrl.signal, (clamped) => {
+        tx.activeSeekTarget = clamped
+        tx.pendingOwnSeekTarget = clamped
+        tx.awaitingOwnSeeking = true
+      })
+      tx.activeSeekTarget = null
+      tx.pendingOwnSeekTarget = null
+      tx.awaitingOwnSeeking = false
 
       if (this.isRetroTxValid(tx) && Math.abs(video.currentTime - safeTarget) < 0.6) {
         capturedOk = await this.addCurrentFrame({
           silent: false,
           insertChronologically: true,
-          fromRetroTx: true
+          retroTx: tx
         })
       }
     } catch (err) {
@@ -957,20 +985,19 @@ export class StitchWorkbenchController {
     } finally {
       // ONLY attempt return-trip if this transaction is STILL valid (not superseded by user seek/pause/play/src swap/clear/destroy!)
       if (this.isRetroTxValid(tx)) {
-        tx.activeSeekTarget = originTime
-        initiatingOwnSeek = true
-        const returnPromise = seekVideoAndWait(video, originTime, tx.abortCtrl.signal)
-        initiatingOwnSeek = false
         try {
-          await returnPromise
+          await seekVideoAndWait(video, originTime, tx.abortCtrl.signal, (clamped) => {
+            tx.activeSeekTarget = clamped
+            tx.pendingOwnSeekTarget = clamped
+            tx.awaitingOwnSeeking = true
+          })
+          tx.activeSeekTarget = null
+          tx.pendingOwnSeekTarget = null
+          tx.awaitingOwnSeeking = false
           if (this.isRetroTxValid(tx)) {
             if (!wasPaused) {
-              initiatingOwnPlay = true
-              try {
-                void video.play().catch(() => {})
-              } finally {
-                initiatingOwnPlay = false
-              }
+              tx.expectedOwnPlays++
+              void video.play().catch(() => {})
             }
             this.failedReturnTimeSec = null
           }
@@ -2188,14 +2215,20 @@ export class StitchWorkbenchController {
     atLimit: boolean
   ): void {
     const activeEl = this.deps.getOverlayRoot().activeElement as HTMLElement | null
-    const focusedCcKey =
-      activeEl && ccSlot.contains(activeEl) ? activeEl.dataset.ccKey ?? null : null
+    const wasFocusedInsideSlot = Boolean(activeEl && ccSlot.contains(activeEl))
+    const focusedCcKey = wasFocusedInsideSlot ? activeEl?.dataset.ccKey ?? null : null
+    let focusedCcIndex = -1
+    if (wasFocusedInsideSlot && activeEl) {
+      const oldRows = Array.from(ccSlot.querySelectorAll<HTMLElement>(".bs-cc-row"))
+      focusedCcIndex = oldRows.indexOf(activeEl)
+    }
     ccSlot.replaceChildren()
 
     if (this.recentCcEntries.length > 0) {
       const ccList = document.createElement("div")
       ccList.className = "bs-cc-list"
       ccList.dataset.role = "recent-cc-list"
+      const newRows: HTMLButtonElement[] = []
       for (const entry of [...this.recentCcEntries].reverse().slice(0, MAX_RECENT_CC_ENTRIES)) {
         const row = document.createElement("button")
         row.type = "button"
@@ -2218,12 +2251,29 @@ export class StitchWorkbenchController {
           void this.retroCaptureAt(entry.timestampSec)
         })
         ccList.appendChild(row)
+        newRows.push(row)
       }
       ccSlot.appendChild(ccList)
-      if (focusedCcKey) {
-        const match = ccList.querySelector<HTMLElement>(`[data-cc-key="${focusedCcKey}"]`)
-        if (match && !match.hasAttribute("disabled")) {
+      if (wasFocusedInsideSlot) {
+        // P2-A: Restore focus to same CC key, or seamlessly hand off to adjacent row / back5 button when evicted!
+        const match = focusedCcKey
+          ? ccList.querySelector<HTMLButtonElement>(`[data-cc-key="${focusedCcKey}"]`)
+          : null
+        const enabledRows = newRows.filter((r) => !r.disabled)
+        if (match && !match.disabled) {
           match.focus({ preventScroll: true })
+        } else if (enabledRows.length > 0) {
+          const fallbackIdx =
+            focusedCcIndex >= 0
+              ? Math.min(focusedCcIndex, enabledRows.length - 1)
+              : 0
+          enabledRows[fallbackIdx].focus({ preventScroll: true })
+        } else {
+          const panel = ccSlot.closest<HTMLElement>('[data-role="stitch-capture-panel"]')
+          const fallbackBtn =
+            panel?.querySelector<HTMLButtonElement>('[data-role="retro-back5-btn"]:not(:disabled)') ??
+            panel?.querySelector<HTMLButtonElement>('[data-role="capture-panel-close-btn"]')
+          fallbackBtn?.focus({ preventScroll: true })
         }
       }
     } else {
@@ -2244,6 +2294,13 @@ export class StitchWorkbenchController {
       )
       emptyBox.append(emptyTitle, emptySub)
       ccSlot.appendChild(emptyBox)
+      if (wasFocusedInsideSlot) {
+        const panel = ccSlot.closest<HTMLElement>('[data-role="stitch-capture-panel"]')
+        const fallbackBtn =
+          panel?.querySelector<HTMLButtonElement>('[data-role="retro-back5-btn"]:not(:disabled)') ??
+          panel?.querySelector<HTMLButtonElement>('[data-role="capture-panel-close-btn"]')
+        fallbackBtn?.focus({ preventScroll: true })
+      }
     }
   }
 
@@ -2361,6 +2418,10 @@ export class StitchWorkbenchController {
       prevActive && this.capsuleEl.contains(prevActive) ? prevActive.dataset.role ?? null : null
     const restoreFocusCcKey =
       prevActive && this.capsuleEl.contains(prevActive) ? prevActive.dataset.ccKey ?? null : null
+    const restoreFocusCcIndex =
+      prevActive && restoreFocusCcKey && this.capsuleEl.contains(prevActive)
+        ? Array.from(this.capsuleEl.querySelectorAll<HTMLElement>(".bs-cc-row")).indexOf(prevActive)
+        : -1
 
     const restoreCapsuleFocus = () => {
       if (!this.capsuleEl) return
@@ -2368,6 +2429,24 @@ export class StitchWorkbenchController {
         const ccMatch = this.capsuleEl.querySelector<HTMLElement>(`[data-cc-key="${restoreFocusCcKey}"]`)
         if (ccMatch && !ccMatch.hasAttribute("disabled")) {
           ccMatch.focus({ preventScroll: true })
+          return
+        }
+        const enabledCcRows = Array.from(
+          this.capsuleEl.querySelectorAll<HTMLButtonElement>(".bs-cc-row:not(:disabled)")
+        )
+        if (enabledCcRows.length > 0) {
+          const idx =
+            restoreFocusCcIndex >= 0
+              ? Math.min(restoreFocusCcIndex, enabledCcRows.length - 1)
+              : 0
+          enabledCcRows[idx].focus({ preventScroll: true })
+          return
+        }
+        const back5 = this.capsuleEl.querySelector<HTMLButtonElement>(
+          '[data-role="retro-back5-btn"]:not(:disabled)'
+        )
+        if (back5) {
+          back5.focus({ preventScroll: true })
           return
         }
       }
@@ -3590,6 +3669,10 @@ export class StitchWorkbenchController {
             e.preventDefault()
             e.stopPropagation()
           })
+          seam.addEventListener("click", (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+          })
           seam.addEventListener("dragstart", (e) => {
             e.preventDefault()
             e.stopPropagation()
@@ -3607,6 +3690,7 @@ export class StitchWorkbenchController {
           }
           const grip = document.createElement("span")
           grip.className = "bs-seam-grip"
+          grip.dataset.role = edge === "top" ? "seam-top-grip" : "seam-bottom-grip"
           grip.textContent =
             edge === "top"
               ? t("↕ 拖动裁切", "↕ Drag crop", locale)
@@ -3630,6 +3714,7 @@ export class StitchWorkbenchController {
             startEvent.stopPropagation()
             this.cleanupActivePointer()
             sliceEl.draggable = false
+            stage.classList.add("is-dragging-seam")
 
             const pointerId = startEvent.pointerId
             const startY = startEvent.clientY
@@ -3720,6 +3805,7 @@ export class StitchWorkbenchController {
             window.addEventListener("pointercancel", onCancel)
 
             this.activePointerCleanup = () => {
+              stage.classList.remove("is-dragging-seam")
               dragRenderCtrl.abort()
               window.removeEventListener("pointermove", onMove)
               window.removeEventListener("pointerup", onCommit)

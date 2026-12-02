@@ -168,6 +168,7 @@ interface ClipBarRefs {
   statusTextEl: HTMLSpanElement
   retryVerifyBtn: HTMLButtonElement
   toggleEngineBtn: HTMLButtonElement
+  dockToggleBtn: HTMLButtonElement
   preNoticeEl: HTMLSpanElement
   exportBtn: HTMLButtonElement
   cancelBtn: HTMLButtonElement
@@ -223,7 +224,11 @@ export class ClipBarController {
   private playheadBoundVideo: HTMLVideoElement | null = null
   private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
   private layoutResizeObserver: ResizeObserver | null = null
-  private readonly onViewportLayoutBound = () => this.updateBarDockingLayout()
+  private subtitleMutationObserver: MutationObserver | null = null
+  private dockLayoutRafId: number | null = null
+  private dockPreference: "auto" | "top" | "bottom" = "auto"
+  private currentDockEdge: "top" | "bottom" = "bottom"
+  private readonly onViewportLayoutBound = () => this.scheduleDockLayoutUpdate()
 
   constructor(private readonly deps: ClipControllerDeps) {}
 
@@ -303,6 +308,7 @@ export class ClipBarController {
     this.progress = null
     this.verificationError = null
     this.verificationDetail = null
+    this.dockPreference = "auto"
     this.open = true
     this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
@@ -398,18 +404,97 @@ export class ClipBarController {
     return null
   }
 
+  private syncDockToggleLabel(): void {
+    if (!this.refs?.dockToggleBtn) return
+    const locale = getUiLocale()
+    this.refs.dockToggleBtn.textContent =
+      this.currentDockEdge === "bottom"
+        ? t("移至顶部", "Dock top", locale)
+        : t("移至底部", "Dock bottom", locale)
+  }
+
+  private scheduleDockLayoutUpdate(): void {
+    if (!this.open || !this.barEl) return
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      if (this.dockLayoutRafId !== null) return
+      this.dockLayoutRafId = window.requestAnimationFrame(() => {
+        this.dockLayoutRafId = null
+        this.updateBarDockingLayout()
+      })
+    } else {
+      this.updateBarDockingLayout()
+    }
+  }
+
+  private measureVisibleSubtitleRect(container: HTMLElement): {
+    top: number
+    bottom: number
+    left: number
+    right: number
+  } | null {
+    if (typeof container.querySelectorAll !== "function") return null
+    const selectors = [
+      ".bpx-player-subtitle-panel-text",
+      ".bili-subtitle-x-subtitle-panel-text",
+      ".bili-subtitle-x-subtitle-panel-major-group",
+      ".bpx-player-subtitle-panel-major-group",
+      ".bilibili-player-video-subtitle",
+      '[data-testid="cc"]'
+    ].join(", ")
+    const nodes = container.querySelectorAll<HTMLElement>(selectors)
+    let minTop = Infinity
+    let maxBottom = -Infinity
+    let minLeft = Infinity
+    let maxRight = -Infinity
+    let found = false
+    for (const el of Array.from(nodes)) {
+      if (!el.textContent || !el.textContent.trim()) continue
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const cs = window.getComputedStyle(el)
+        if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) {
+          continue
+        }
+      }
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      found = true
+      if (r.top < minTop) minTop = r.top
+      if (r.bottom > maxBottom) maxBottom = r.bottom
+      if (r.left < minLeft) minLeft = r.left
+      if (r.right > maxRight) maxRight = r.right
+    }
+    if (!found) return null
+    return { top: minTop, bottom: maxBottom, left: minLeft, right: maxRight }
+  }
+
   private attachLayoutObservers(): void {
     this.detachLayoutObservers()
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", this.onViewportLayoutBound, { passive: true })
       window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
     }
+    const container = this.resolvePlayerContainerElement()
     if (typeof ResizeObserver === "function") {
-      const ro = new ResizeObserver(() => this.updateBarDockingLayout())
-      const container = this.resolvePlayerContainerElement()
+      const ro = new ResizeObserver(() => this.scheduleDockLayoutUpdate())
       if (container) ro.observe(container)
       if (this.barEl) ro.observe(this.barEl)
       this.layoutResizeObserver = ro
+    }
+    // P2-B: Observe subtitle DOM changes so A-B bar dynamically avoids live subtitles during preview!
+    if (container && typeof MutationObserver === "function") {
+      const target =
+        container.querySelector<HTMLElement>(".bpx-player-subtitle-wrap") ||
+        container.querySelector<HTMLElement>(".bili-subtitle-x-subtitle-panel") ||
+        container
+      const mo = new MutationObserver(() => this.scheduleDockLayoutUpdate())
+      mo.observe(target, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["style", "class", "hidden"]
+      })
+      this.subtitleMutationObserver = mo
     }
   }
 
@@ -418,9 +503,17 @@ export class ClipBarController {
       window.removeEventListener("resize", this.onViewportLayoutBound)
       window.removeEventListener("scroll", this.onViewportLayoutBound, true)
     }
+    if (this.dockLayoutRafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.dockLayoutRafId)
+      this.dockLayoutRafId = null
+    }
     if (this.layoutResizeObserver) {
       this.layoutResizeObserver.disconnect()
       this.layoutResizeObserver = null
+    }
+    if (this.subtitleMutationObserver) {
+      this.subtitleMutationObserver.disconnect()
+      this.subtitleMutationObserver = null
     }
   }
 
@@ -458,8 +551,9 @@ export class ClipBarController {
       }
     }
 
-    // Keep internal bottom-docking right above the progress bar when player has enough room
-    // without obscuring the upper/middle video subject.
+    // Keep internal docking inside player when player has enough room.
+    // P2-B: Default to bottom-docked right above progress bar (04a/04c), but when visible player
+    // subtitles would be occluded by the bottom dock, automatically move to top safe-zone (or honor manual toggle)!
     const fitsSafelyInside =
       cRect.height >= 360 &&
       cRect.width >= 560 &&
@@ -469,9 +563,39 @@ export class ClipBarController {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-compact")
       this.barEl.style.left = ""
-      this.barEl.style.top = "auto"
-      this.barEl.style.bottom = `${bottomOffsetPx}px`
       this.barEl.style.maxHeight = ""
+
+      const subRect = this.measureVisibleSubtitleRect(container)
+      const bottomBarBottom = cRect.bottom - bottomOffsetPx
+      const bottomBarTop = bottomBarBottom - naturalBarH
+      const bottomOccludesSub = Boolean(
+        subRect && !(bottomBarBottom <= subRect.top + 1 || bottomBarTop >= subRect.bottom - 1)
+      )
+      const topBarTop = cRect.top + 12
+      const topBarBottom = topBarTop + naturalBarH
+      const topOccludesSub = Boolean(
+        subRect && !(topBarBottom <= subRect.top + 1 || topBarTop >= subRect.bottom - 1)
+      )
+
+      let dockEdge: "top" | "bottom" = "bottom"
+      if (this.dockPreference === "top") {
+        dockEdge = "top"
+      } else if (this.dockPreference === "bottom") {
+        dockEdge = "bottom"
+      } else if (bottomOccludesSub && !topOccludesSub) {
+        dockEdge = "top"
+      }
+
+      this.currentDockEdge = dockEdge
+      this.barEl.dataset.dockEdge = dockEdge
+      if (dockEdge === "top") {
+        this.barEl.style.top = "12px"
+        this.barEl.style.bottom = "auto"
+      } else {
+        this.barEl.style.top = "auto"
+        this.barEl.style.bottom = `${bottomOffsetPx}px`
+      }
+      this.syncDockToggleLabel()
       return
     }
 
@@ -582,8 +706,8 @@ export class ClipBarController {
       if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
 
       if (!res.ok) {
-        if (locale === "en" && res.reason && /[\u4e00-\u9fff]/.test(res.reason)) {
-          console.warn("[BiliShot] Public media verification failed:", res.reason)
+        if (res.reason) {
+          console.debug("[BiliShot] Public media verification failed:", res.reasonCode, res.reason)
         }
         const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
         this.verifiedMedia = null
@@ -1346,6 +1470,17 @@ export class ClipBarController {
       this.syncDom()
     })
 
+    const dockToggleBtn = document.createElement("button")
+    dockToggleBtn.type = "button"
+    dockToggleBtn.className = "bs-link-btn"
+    dockToggleBtn.dataset.role = "clip-dock-toggle-btn"
+    dockToggleBtn.textContent = t("移至顶部", "Move top", locale)
+    dockToggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.dockPreference = this.currentDockEdge === "bottom" ? "top" : "bottom"
+      this.updateBarDockingLayout()
+    })
+
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
@@ -1356,7 +1491,7 @@ export class ClipBarController {
       e.stopPropagation()
       this.close()
     })
-    headRight.append(streamBadge, toggleEngineBtn, closeBtn)
+    headRight.append(streamBadge, toggleEngineBtn, dockToggleBtn, closeBtn)
     head.append(titleSpan, headRight)
 
     // Filmstrip Ruler Well with Solid A/B Flag Handles + Centered Amber Duration Readout
@@ -1702,6 +1837,7 @@ export class ClipBarController {
       statusTextEl,
       retryVerifyBtn,
       toggleEngineBtn,
+      dockToggleBtn,
       preNoticeEl,
       exportBtn,
       cancelBtn,

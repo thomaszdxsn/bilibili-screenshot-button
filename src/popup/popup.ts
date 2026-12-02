@@ -1,7 +1,7 @@
 import { buildScreenshotFilename } from "../core/exporter"
 import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
-  loadSettings,
+  loadSettingsWithStatus,
   saveSettingsStrict,
   type BiliShotSettings,
   type DefaultAction,
@@ -193,8 +193,11 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
 
 async function initPopup(): Promise<void> {
   applyLocalizedStaticCopy()
-  let settings = await loadSettings()
-  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+  const loaded = await loadSettingsWithStatus()
+  let settings = loaded.settings
+  // P2-C: Use the exact same deterministic fallback (`readCachedThemeMode()`) as theme-init.ts
+  // whenever storage is unavailable or rejects, so bootstrap & popup never fight over theme!
+  if (!loaded.fromStorage) {
     settings = { ...settings, themeMode: readCachedThemeMode() }
   }
 

@@ -143,15 +143,26 @@ function getLocalStorageArea(): chrome.storage.StorageArea | null {
   return chrome.storage.local
 }
 
-export async function loadSettings(): Promise<BiliShotSettings> {
+export async function loadSettingsWithStatus(): Promise<{
+  settings: BiliShotSettings
+  fromStorage: boolean
+}> {
   const area = getLocalStorageArea()
-  if (!area) return { ...DEFAULT_SETTINGS }
+  if (!area) return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
   try {
     const result = await area.get(SETTINGS_STORAGE_KEY)
-    return normalizeSettings(result[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>)
+    return {
+      settings: normalizeSettings(result[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>),
+      fromStorage: true
+    }
   } catch {
-    return { ...DEFAULT_SETTINGS }
+    return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
   }
+}
+
+export async function loadSettings(): Promise<BiliShotSettings> {
+  const { settings } = await loadSettingsWithStatus()
+  return settings
 }
 
 export async function saveSettingsStrict(

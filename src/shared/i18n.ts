@@ -152,6 +152,12 @@ export function formatVerifyReason(
         "Preview, paid, or protected videos cannot be clipped.",
         locale
       )
+    case "PAGE_NOT_FOUND":
+      return t(
+        "没有找到这一分集的公开播放信息，请切换到有效分集后再试",
+        "Could not find this video part. Switch to a valid part and try again.",
+        locale
+      )
     case "UNSUPPORTED_PAGE":
     case "NO_PUBLIC_STREAM":
       return t(
@@ -188,65 +194,91 @@ export interface FriendlyErrorInfo {
   detail?: string
 }
 
-const CJK_RE = /[\u4e00-\u9fff]/
-
-function sanitizeChineseDetail(raw: string, reasonCode?: string): string | undefined {
-  if (!raw && !reasonCode) return undefined
-  if (reasonCode === "NO_PUBLIC_STREAM") {
-    return "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
+// P2-D: Closed bilingual user-facing detail catalog. Raw technical errors are NEVER echoed
+// directly into UI details (no CID, DASH, sidx, EBML, fMP4, CDN, Referer, 分片, or DRM-restricted stream).
+const CLOSED_DETAIL_MAP: Record<string, { zh: string; en: string }> = {
+  NETWORK_ERROR: {
+    zh: "连接视频信息服务超时或暂时不可用，请稍后重试，或改用边播边录。",
+    en: "Could not reach the video service right now. Please try again or record while playing."
+  },
+  PROTECTED_OR_PAID: {
+    zh: "这条视频受版权、付费或试看限制，按规定不支持保存片段。",
+    en: "This video is protected, paid, or preview-only, so clip saving is unavailable."
+  },
+  PAGE_NOT_FOUND: {
+    zh: "没有找到当前分集的公开播放信息，请切换到有效分集后再试。",
+    en: "Could not find public playback info for this part. Switch to a valid part and try again."
+  },
+  UNSUPPORTED_PAGE: {
+    zh: "当前页面不是公开投稿视频页，不支持保存片段。",
+    en: "Clip saving is only available on public user-uploaded video pages."
+  },
+  NO_PUBLIC_STREAM: {
+    zh: "暂时无法读取这个视频的公开播放信息，暂不支持保存片段。",
+    en: "Public playback info for this video is currently unavailable, so clip saving is not supported."
+  },
+  DURATION_EXCEEDED: {
+    zh: "每次保存的片段最长支持 5 分钟，请缩短选中区间后再试。",
+    en: "Saved clips can be up to 5 minutes long. Shorten your selection and try again."
+  },
+  PERMISSION_REQUIRED: {
+    zh: "快速保存需要一次性授予视频播放地址访问权限；你也可以免授权改用边播边录。",
+    en: "Quick Save needs a one-time access permission, or you can record while playing without extra permission."
+  },
+  RECORDING_INTERRUPTED: {
+    zh: "录制期间播放进度被调整，请保持正常播放并重试。",
+    en: "Playback position changed during recording. Keep playback steady and try again."
+  },
+  SOURCE_CHANGED: {
+    zh: "当前视频已切换或尚未进入正片，请重新选择片段后再保存。",
+    en: "The video changed or main playback has not started yet. Please reselect the clip."
+  },
+  RECORDER_UNAVAILABLE: {
+    zh: "当前浏览器不支持本地视频录制，建议更新 Chrome 或尝试快速保存。",
+    en: "This browser does not support local video recording. Update Chrome or try Quick Save."
+  },
+  INCOMPLETE_RECORDING: {
+    zh: "录制出的视频不完整，未保存到本地，请重试或选择更短的区间。",
+    en: "The recorded video was incomplete and was not saved. Please retry or choose a shorter range."
+  },
+  VIDEO_NOT_READY: {
+    zh: "视频画面尚未加载完成，请等开始播放后再试。",
+    en: "The video frame is not ready yet. Wait for playback to start and try again."
+  },
+  IMAGE_COPY_UNSUPPORTED: {
+    zh: "当前浏览器不支持直接复制图片，请改为保存图片到本地。",
+    en: "This browser does not support copying images directly. Please save the image instead."
+  },
+  IMAGE_COPY_FAILED: {
+    zh: "图片未能写入剪贴板，请保持页面在前台并重试，或直接保存图片。",
+    en: "Could not write image to clipboard. Keep the tab focused and try again, or save the image."
+  },
+  IMAGE_ENCODE_FAILED: {
+    zh: "暂时无法生成图片，请重试。",
+    en: "Could not create the image right now. Please try again."
+  },
+  QUICK_SAVE_FAILED: {
+    zh: "暂时无法直接读取所选片段，请重试或改用边播边录。",
+    en: "Could not save this clip directly. Please try again or switch to record-while-playing."
   }
-  if (/\b(dash|sidx|ebml|fmp4|byte-range|cdn|referer|grantid)\b/i.test(raw)) {
-    const httpMatch = raw.match(/HTTP\s+(\d{3})/i)
-    const codeMatch = raw.match(/code\s*[:=]?\s*(-?\d+)/i)
-    if (httpMatch) return `连接暂时异常（${httpMatch[0]}），请稍后重试或改用边播边录`
-    if (codeMatch) return `视频接口返回异常（${codeMatch[1]}），暂不支持保存片段`
-    return "暂时无法快速读取所选片段，请重试或改用边播边录"
-  }
-  return raw || reasonCode
 }
 
 function buildLocalizedDetail(
   raw: string,
   locale: UiLocale,
   reasonCode?: string,
-  fallbackEnglish?: string
+  fallbackCode: keyof typeof CLOSED_DETAIL_MAP = "QUICK_SAVE_FAILED"
 ): string | undefined {
   if (!raw && !reasonCode) return undefined
-  if (locale === "zh") {
-    return sanitizeChineseDetail(raw, reasonCode)
-  }
-  // English UI MUST NEVER leak raw Chinese diagnostic strings into View details.
+  const key = reasonCode && reasonCode in CLOSED_DETAIL_MAP ? reasonCode : fallbackCode
+  const entry = CLOSED_DETAIL_MAP[key] ?? CLOSED_DETAIL_MAP.QUICK_SAVE_FAILED
   const httpMatch = raw.match(/HTTP\s+(\d{3})/i)
-  const httpPrefix = httpMatch ? `HTTP ${httpMatch[1]}` : ""
-  const codeMatch = raw.match(/code\s*[:=]?\s*(-?\d+)/i)
-  const codePrefix = codeMatch ? `API code ${codeMatch[1]}` : ""
-
-  if (reasonCode === "NETWORK_ERROR") {
-    if (httpPrefix) return `${httpPrefix} — Bilibili verification service unavailable`
-    return "Network or timeout error while contacting Bilibili verification service"
+  if (key === "NETWORK_ERROR" && httpMatch) {
+    return locale === "zh"
+      ? `连接视频信息服务暂时异常（HTTP ${httpMatch[1]}），请稍后重试，或改用边播边录。`
+      : `HTTP ${httpMatch[1]} — Could not reach the video service right now. Please try again or record while playing.`
   }
-  if (reasonCode === "PROTECTED_OR_PAID") {
-    return codePrefix
-      ? `${codePrefix} — Protected, paid, preview, or DRM-restricted stream`
-      : "Protected, paid, preview, or DRM-restricted stream"
-  }
-  if (reasonCode === "UNSUPPORTED_PAGE") {
-    return "Non-public or unsupported page route"
-  }
-  if (reasonCode === "NO_PUBLIC_STREAM") {
-    return "No public playable stream metadata returned"
-  }
-
-  if (raw && !CJK_RE.test(raw)) {
-    return raw
-  }
-  if (httpPrefix) {
-    return `${httpPrefix} — ${fallbackEnglish || "Request failed"}`
-  }
-  if (codePrefix) {
-    return `${codePrefix} — ${fallbackEnglish || "Operation rejected"}`
-  }
-  return fallbackEnglish || undefined
+  return locale === "zh" ? entry.zh : entry.en
 }
 
 /**
@@ -287,7 +319,7 @@ export function toFriendlyClipError(
   ) {
     return {
       summary: t("B 站暂时没有响应，请重试", "Bilibili did not respond in time. Please try again.", locale),
-      detail: buildLocalizedDetail(raw, locale, "NETWORK_ERROR", "Upstream request failed or timed out")
+      detail: buildLocalizedDetail(raw, locale, "NETWORK_ERROR")
     }
   }
 
@@ -299,7 +331,7 @@ export function toFriendlyClipError(
         "Saved clips cannot exceed 5 minutes. Please shorten the selection and try again.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Clip duration exceeds 300s limit")
+      detail: buildLocalizedDetail(raw, locale, "DURATION_EXCEEDED")
     }
   }
 
@@ -307,7 +339,7 @@ export function toFriendlyClipError(
   if (raw.includes("权限") || lower.includes("permission")) {
     return {
       summary: t("还没允许快速保存", "Quick Save permission has not been granted yet.", locale),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Optional host permission not granted")
+      detail: buildLocalizedDetail(raw, locale, "PERMISSION_REQUIRED")
     }
   }
 
@@ -320,6 +352,18 @@ export function toFriendlyClipError(
         locale
       ),
       detail: buildLocalizedDetail(raw, locale, "PROTECTED_OR_PAID")
+    }
+  }
+
+  // 4.5) Missing part / page
+  if (raw.includes("分 P") || raw.includes("分集")) {
+    return {
+      summary: t(
+        "没有找到这一分集的公开播放信息，请切换到有效分集后再试",
+        "Could not find this video part. Switch to a valid part and try again.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "PAGE_NOT_FOUND")
     }
   }
 
@@ -343,7 +387,7 @@ export function toFriendlyClipError(
         "Playback position moved during recording. Please try again.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Manual seek interrupted recording")
+      detail: buildLocalizedDetail(raw, locale, "RECORDING_INTERRUPTED")
     }
   }
 
@@ -354,7 +398,7 @@ export function toFriendlyClipError(
         "Video changed or main playback hasn't started yet. Please reselect the clip.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Media source or duration mismatch")
+      detail: buildLocalizedDetail(raw, locale, "SOURCE_CHANGED")
     }
   }
 
@@ -365,7 +409,7 @@ export function toFriendlyClipError(
         "This browser cannot record clips locally. Update Chrome or try Quick Save.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Local MediaRecorder unavailable")
+      detail: buildLocalizedDetail(raw, locale, "RECORDER_UNAVAILABLE")
     }
   }
 
@@ -376,7 +420,7 @@ export function toFriendlyClipError(
         "The recorded clip was incomplete and not saved. Try again or pick a shorter range.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Recorded output failed integrity check")
+      detail: buildLocalizedDetail(raw, locale, "INCOMPLETE_RECORDING")
     }
   }
 
@@ -387,7 +431,7 @@ export function toFriendlyClipError(
         "Video frame isn't ready yet. Wait for playback to start and try again.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Video element not ready for capture")
+      detail: buildLocalizedDetail(raw, locale, "VIDEO_NOT_READY")
     }
   }
 
@@ -397,7 +441,7 @@ export function toFriendlyClipError(
       "Quick Save failed. Try again or record while playing.",
       locale
     ),
-    detail: buildLocalizedDetail(raw, locale, undefined, "Clip export failed")
+    detail: buildLocalizedDetail(raw, locale, "QUICK_SAVE_FAILED")
   }
 }
 
@@ -412,7 +456,7 @@ export function toFriendlyImageError(
   if (lower.includes("ready") || raw.includes("加载") || raw.includes("未就绪")) {
     return {
       summary: t("等画面出现后，再截图", "Wait for the video frame to appear, then capture.", locale),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Video frame not decoded yet")
+      detail: buildLocalizedDetail(raw, locale, "VIDEO_NOT_READY")
     }
   }
 
@@ -424,7 +468,7 @@ export function toFriendlyImageError(
           "This browser cannot copy images directly. You can still save the image.",
           locale
         ),
-        detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard image write unsupported")
+        detail: buildLocalizedDetail(raw, locale, "IMAGE_COPY_UNSUPPORTED")
       }
     }
     return {
@@ -433,12 +477,12 @@ export function toFriendlyImageError(
         "Could not copy. Click the video page and retry, or save the image.",
         locale
       ),
-      detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard write rejected")
+      detail: buildLocalizedDetail(raw, locale, "IMAGE_COPY_FAILED")
     }
   }
 
   return {
     summary: t("没能生成图片，请重试", "Could not create the image. Please try again.", locale),
-    detail: buildLocalizedDetail(raw, locale, undefined, "Image encoding failed")
+    detail: buildLocalizedDetail(raw, locale, "IMAGE_ENCODE_FAILED")
   }
 }
