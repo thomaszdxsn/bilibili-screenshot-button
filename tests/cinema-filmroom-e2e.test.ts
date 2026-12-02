@@ -2792,7 +2792,10 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       const extId = String(loaded.id || "")
       expect(extId.length).toBeGreaterThan(10)
 
-      const openPopupSession = async (beforeNavigateScript?: string) => {
+      const openPopupSession = async (
+        beforeNavigateScript?: string,
+        options?: { emulateDarkScheme?: boolean }
+      ) => {
         const target = await send("Target.createTarget", { url: "about:blank" })
         const att = await send("Target.attachToTarget", {
           targetId: String(target.targetId),
@@ -2801,6 +2804,13 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         const sid = String(att.sessionId)
         await send("Page.enable", {}, sid)
         await send("Runtime.enable", {}, sid)
+        if (options?.emulateDarkScheme) {
+          await send(
+            "Emulation.setEmulatedMedia",
+            { features: [{ name: "prefers-color-scheme", value: "dark" }] },
+            sid
+          )
+        }
         if (beforeNavigateScript) {
           await send(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -3152,22 +3162,81 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         await send("Target.closeTarget", { targetId: oldWin.targetId }).catch(() => undefined)
       }
 
-      const makeSlowStartInitScript = (cachedTheme: "light" | "dark", delayMs: number) => `(() => {
+      type SecondGetMode =
+        | { mode: "normal" }
+        | { mode: "delay"; delayMs: number }
+        | { mode: "reject-once" }
+        | { mode: "hang" }
+
+      // P2-R8-1: Sample native `origGet(...args)` IMMEDIATELY so real pre-mutation snapshots compete
+      // with subsequent mutations when delivered after `delayMs` (matching real Chromium IPC races!).
+      const makeSlowStartInitScript = (
+        cachedTheme: "light" | "dark",
+        delayMs: number,
+        secondGet: SecondGetMode = { mode: "normal" }
+      ) => `(() => {
         if (location.protocol !== "chrome-extension:") return;
         try {
           window.localStorage.setItem("bilishot_theme_mode_v1", ${JSON.stringify(cachedTheme)});
         } catch {}
+        window.__bilishotTestGetStats = { started: 0, resolved: 0, rejected: 0 };
         if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
           const origGet = chrome.storage.local.get.bind(chrome.storage.local);
-          let delayedFirst = false;
+          const secondCfg = ${JSON.stringify(secondGet)};
+          let callIndex = 0;
           chrome.storage.local.get = (...args) => {
-            if (!delayedFirst) {
-              delayedFirst = true;
+            callIndex += 1;
+            const idx = callIndex;
+            window.__bilishotTestGetStats.started += 1;
+            if (idx === 1) {
+              const nativeP = origGet(...args);
               return new Promise((resolve, reject) => {
-                setTimeout(() => origGet(...args).then(resolve, reject), ${delayMs});
+                nativeP.then(
+                  (val) => setTimeout(() => {
+                    window.__bilishotTestGetStats.resolved += 1;
+                    resolve(val);
+                  }, ${delayMs}),
+                  (err) => setTimeout(() => {
+                    window.__bilishotTestGetStats.rejected += 1;
+                    reject(err);
+                  }, ${delayMs})
+                );
               });
             }
-            return origGet(...args);
+            if (idx === 2) {
+              if (secondCfg.mode === "delay") {
+                const nativeP = origGet(...args);
+                return new Promise((resolve, reject) => {
+                  nativeP.then(
+                    (val) => setTimeout(() => {
+                      window.__bilishotTestGetStats.resolved += 1;
+                      resolve(val);
+                    }, secondCfg.delayMs),
+                    (err) => setTimeout(() => {
+                      window.__bilishotTestGetStats.rejected += 1;
+                      reject(err);
+                    }, secondCfg.delayMs)
+                  );
+                });
+              }
+              if (secondCfg.mode === "reject-once") {
+                window.__bilishotTestGetStats.rejected += 1;
+                return Promise.reject(new Error("Injected supplemental get rejection"));
+              }
+              if (secondCfg.mode === "hang") {
+                return new Promise(() => {});
+              }
+            }
+            return origGet(...args).then(
+              (val) => {
+                window.__bilishotTestGetStats.resolved += 1;
+                return val;
+              },
+              (err) => {
+                window.__bilishotTestGetStats.rejected += 1;
+                throw err;
+              }
+            );
           };
         }
       })();`
@@ -3206,18 +3275,22 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         const boot = await window.__bilishotBootstrap.ready;
         const themeAtReveal = document.documentElement.dataset.theme || null;
         const tLate = performance.now();
-        while (!window.__bilishotBootstrap.lateSettings) {
-          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettings");
+        while (!window.__bilishotBootstrap.lateSettled || document.documentElement.dataset.settingsHydrated !== "1") {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettled & hydration");
           await new Promise((r) => setTimeout(r, 15));
         }
-        await new Promise((r) => setTimeout(r, 40));
         const themeAfterLateSettle = document.documentElement.dataset.theme || null;
 
         // Native unrelated v1 write: true -> false (themeMode unchanged as "dark")
+        const syncBeforeFalse = Number(document.documentElement.dataset.liveSyncCount || "0");
         await chrome.storage.local.set({
           bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: false }
         });
-        await new Promise((r) => setTimeout(r, 120));
+        const tFalse = performance.now();
+        while (Number(document.documentElement.dataset.liveSyncCount || "0") <= syncBeforeFalse) {
+          if (performance.now() - tFalse >= 2000) throw new Error("timeout waiting liveSyncCount after v1 includeExternalSubtitle=false");
+          await new Promise((r) => setTimeout(r, 15));
+        }
         const themeAfterV1False = document.documentElement.dataset.theme || null;
         const subCheckedAfterV1False = document.getElementById("includeExternalSubtitle").checked;
 
@@ -3260,14 +3333,14 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         source: string
         themeBeforeRemove: string | null
         themeAfterRemove: string | null
+        themeModeAfterRemove: string | null
       }>(`(async () => {
         const boot = await window.__bilishotBootstrap.ready;
         const tLate = performance.now();
-        while (!window.__bilishotBootstrap.lateSettings) {
-          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettings in case 2");
+        while (!window.__bilishotBootstrap.lateSettled || document.documentElement.dataset.settingsHydrated !== "1") {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettled in case 2");
           await new Promise((r) => setTimeout(r, 15));
         }
-        await new Promise((r) => setTimeout(r, 40));
         const themeBeforeRemove = document.documentElement.dataset.theme || null;
 
         await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
@@ -3281,17 +3354,19 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         return {
           source: boot.source,
           themeBeforeRemove,
-          themeAfterRemove: document.documentElement.dataset.theme || null
+          themeAfterRemove: document.documentElement.dataset.theme || null,
+          themeModeAfterRemove: document.documentElement.dataset.themeMode || null
         };
       })()`)
       expect(r7Case2.source).toBe("timeout")
       expect(r7Case2.themeBeforeRemove).toBe("dark")
       expect(r7Case2.themeAfterRemove).toBe("light")
+      expect(r7Case2.themeModeAfterRemove).toBe("light")
       await send("Target.closeTarget", { targetId: win6.targetId }).catch(() => undefined)
 
-      // === 6) P2-R7-1 Case 3 (Cold path BEFORE initial slow get settles + unrelated v1 write):
-      // Even when onChanged fires BEFORE the slow initial get() resolves, locked "light" MUST stay locked
-      // AND stale initial get() MUST NOT overwrite fresher hydrated mirror! ===
+      // === 6) P2-R7-1 Case 3 (Cold path BEFORE 650ms pre-mutation snapshot delivers + unrelated v1 write):
+      // Even when onChanged fires BEFORE the 650ms pre-mutation snapshot delivers, locked "light" stays locked
+      // AND stale pre-mutation snapshot NEVER overwrites fresher hydrated state! ===
       await seedStorage({
         bilishot_setting_v2_themeMode: "dark",
         bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: false }
@@ -3305,7 +3380,6 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         subCheckedAfterLateGetSettles: boolean
       }>(`(async () => {
         const lateWasNullBeforeWrite = window.__bilishotBootstrap.lateSettings === null;
-        // Write BEFORE initial 650ms get() settles!
         await chrome.storage.local.set({
           bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: true }
         });
@@ -3317,13 +3391,13 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         const themeAfterColdV1Write = document.documentElement.dataset.theme || null;
         const subCheckedAfterColdV1Write = document.getElementById("includeExternalSubtitle").checked;
 
-        // Now wait until the slow initial 650ms get() settles and verify it never clobbers theme or state!
+        // Wait deterministically until the 650ms pre-mutation snapshot finishes settling + 2 animation frames
         const tLate = performance.now();
-        while (!window.__bilishotBootstrap.lateSettings) {
-          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettings in case 3");
+        while (!window.__bilishotBootstrap.lateSettled) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettled in case 3");
           await new Promise((r) => setTimeout(r, 15));
         }
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         return {
           lateWasNullBeforeWrite,
           themeAfterColdV1Write,
@@ -3339,9 +3413,9 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(r7Case3.subCheckedAfterLateGetSettles).toBe(true)
       await send("Target.closeTarget", { targetId: win7.targetId }).catch(() => undefined)
 
-      // === 7) P2-R7-1 Case 4 (Cold path BEFORE initial slow get settles + v2_themeMode deletion):
-      // Deleting v2_themeMode while initial get() is STILL pending MUST live-fall back to legacy "light"
-      // AND stale initial get() MUST NOT revert localStorage cache back to "dark"! ===
+      // === 7) P2-R7-1 Case 4 (Cold path BEFORE 650ms pre-mutation snapshot delivers + v2_themeMode deletion):
+      // Deleting v2_themeMode while 650ms pre-mutation snapshot is STILL pending MUST live-fall back to "light"
+      // AND stale pre-mutation snapshot MUST NOT revert localStorage cache back to "dark"! ===
       await seedStorage({
         bilishot_setting_v2_themeMode: "dark",
         bilishot_settings_v1: { themeMode: "light" }
@@ -3365,11 +3439,11 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         const themeAfterColdRemove = document.documentElement.dataset.theme || null;
 
         const tLate = performance.now();
-        while (!window.__bilishotBootstrap.lateSettings) {
-          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettings in case 4");
+        while (!window.__bilishotBootstrap.lateSettled) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettled in case 4");
           await new Promise((r) => setTimeout(r, 15));
         }
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         return {
           lateWasNullBeforeRemove,
           themeAfterColdRemove,
@@ -3382,6 +3456,247 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(r7Case4.themeAfterLateGetSettles).toBe("light")
       expect(r7Case4.cachedThemeAfterLateGetSettles).toBe("light")
       await send("Target.closeTarget", { targetId: win8.targetId }).catch(() => undefined)
+
+      // === 8) P2-R8-1 Case A (Double-slow: 650ms initial pre-mutation snapshot + 410ms supplemental read, BOTH > 240ms & BOTH succeed):
+      // Under OS dark scheme, removing v2_themeMode MUST NEVER emit fake "system" or poison cache,
+      // and MUST self-heal the open Popup live to "light" once the first authoritative snapshot lands! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light" }
+      })
+      const win9 = await openPopupSession(
+        makeSlowStartInitScript("dark", 650, { mode: "delay", delayMs: 410 }),
+        { emulateDarkScheme: true }
+      )
+      const r8DoubleSlow = await win9.evalS<{
+        source: string
+        everSawSystemMode: boolean
+        everCachedSystem: boolean
+        themeAfter: string | null
+        themeModeAfter: string | null
+        lightRadioChecked: boolean
+        systemRadioChecked: boolean
+        darkRadioChecked: boolean
+        cachedThemeAfter: string | null
+        resolvedReads: number
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        let everSawSystemMode = document.documentElement.dataset.themeMode === "system";
+        let everCachedSystem = window.localStorage.getItem("bilishot_theme_mode_v1") === "system";
+        const obs = new MutationObserver(() => {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+        });
+        obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-theme-mode"] });
+
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+
+        // Wait deterministically until BOTH slow reads (650ms initial + 410ms supplemental) finish resolving!
+        const tBoth = performance.now();
+        while (
+          !window.__bilishotBootstrap.lateSettled ||
+          window.__bilishotTestGetStats.resolved < 2 ||
+          document.documentElement.dataset.themeMode !== "light"
+        ) {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+          if (performance.now() - tBoth >= 3000) {
+            throw new Error(
+              "timeout in double-slow self-heal: lateSettled=" +
+                window.__bilishotBootstrap.lateSettled +
+                " resolved=" +
+                window.__bilishotTestGetStats.resolved +
+                " themeMode=" +
+                document.documentElement.dataset.themeMode
+            );
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        obs.disconnect();
+        return {
+          source: boot.source,
+          everSawSystemMode,
+          everCachedSystem,
+          themeAfter: document.documentElement.dataset.theme || null,
+          themeModeAfter: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          systemRadioChecked: document.querySelector('button[data-theme-mode="system"]').getAttribute("aria-checked") === "true",
+          darkRadioChecked: document.querySelector('button[data-theme-mode="dark"]').getAttribute("aria-checked") === "true",
+          cachedThemeAfter: window.localStorage.getItem("bilishot_theme_mode_v1"),
+          resolvedReads: window.__bilishotTestGetStats.resolved
+        };
+      })()`)
+      expect(r8DoubleSlow.source).toBe("timeout")
+      expect(r8DoubleSlow.everSawSystemMode).toBe(false)
+      expect(r8DoubleSlow.everCachedSystem).toBe(false)
+      expect(r8DoubleSlow.themeAfter).toBe("light")
+      expect(r8DoubleSlow.themeModeAfter).toBe("light")
+      expect(r8DoubleSlow.lightRadioChecked).toBe(true)
+      expect(r8DoubleSlow.systemRadioChecked).toBe(false)
+      expect(r8DoubleSlow.darkRadioChecked).toBe(false)
+      expect(r8DoubleSlow.cachedThemeAfter).toBe("light")
+      expect(r8DoubleSlow.resolvedReads).toBeGreaterThanOrEqual(2)
+      await send("Target.closeTarget", { targetId: win9.targetId }).catch(() => undefined)
+
+      // Re-open fresh popup to verify persisted light state cleanly
+      const win9b = await openPopupSession()
+      const reopenR8 = await win9b.evalS<{ theme: string | null; themeMode: string | null }>(`({
+        theme: document.documentElement.dataset.theme || null,
+        themeMode: document.documentElement.dataset.themeMode || null
+      })`)
+      expect(reopenR8.theme).toBe("light")
+      expect(reopenR8.themeMode).toBe("light")
+      await send("Target.closeTarget", { targetId: win9b.targetId }).catch(() => undefined)
+
+      // === 9) P2-R8-1 Case B (650ms slow initial pre-mutation snapshot + supplemental get() single rejection):
+      // Rejection MUST NOT fabricate "system"; late initial snapshot self-heals open Popup live to "light"! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light" }
+      })
+      const win10 = await openPopupSession(
+        makeSlowStartInitScript("dark", 650, { mode: "reject-once" }),
+        { emulateDarkScheme: true }
+      )
+      const r8Reject = await win10.evalS<{
+        everSawSystemMode: boolean
+        everCachedSystem: boolean
+        rejectedReads: number
+        themeAfter: string | null
+        themeModeAfter: string | null
+        lightRadioChecked: boolean
+        cachedThemeAfter: string | null
+      }>(`(async () => {
+        await window.__bilishotBootstrap.ready;
+        let everSawSystemMode = document.documentElement.dataset.themeMode === "system";
+        let everCachedSystem = window.localStorage.getItem("bilishot_theme_mode_v1") === "system";
+        const obs = new MutationObserver(() => {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+        });
+        obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-theme-mode"] });
+
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+
+        const tHeal = performance.now();
+        while (
+          !window.__bilishotBootstrap.lateSettled ||
+          window.__bilishotTestGetStats.rejected < 1 ||
+          document.documentElement.dataset.themeMode !== "light"
+        ) {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+          if (performance.now() - tHeal >= 3000) {
+            throw new Error(
+              "timeout in reject-once self-heal: lateSettled=" +
+                window.__bilishotBootstrap.lateSettled +
+                " rejected=" +
+                window.__bilishotTestGetStats.rejected +
+                " themeMode=" +
+                document.documentElement.dataset.themeMode
+            );
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        obs.disconnect();
+        return {
+          everSawSystemMode,
+          everCachedSystem,
+          rejectedReads: window.__bilishotTestGetStats.rejected,
+          themeAfter: document.documentElement.dataset.theme || null,
+          themeModeAfter: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          cachedThemeAfter: window.localStorage.getItem("bilishot_theme_mode_v1")
+        };
+      })()`)
+      expect(r8Reject.everSawSystemMode).toBe(false)
+      expect(r8Reject.everCachedSystem).toBe(false)
+      expect(r8Reject.rejectedReads).toBeGreaterThanOrEqual(1)
+      expect(r8Reject.themeAfter).toBe("light")
+      expect(r8Reject.themeModeAfter).toBe("light")
+      expect(r8Reject.lightRadioChecked).toBe(true)
+      expect(r8Reject.cachedThemeAfter).toBe("light")
+      await send("Target.closeTarget", { targetId: win10.targetId }).catch(() => undefined)
+
+      // === 10) P2-R8-1 Case C (650ms slow initial pre-mutation snapshot + supplemental get() hangs forever):
+      // Hung supplemental read MUST NOT fabricate "system" OR jam future live updates; late initial snapshot self-heals live to "light"! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light", includeExternalSubtitle: false }
+      })
+      const win11 = await openPopupSession(
+        makeSlowStartInitScript("dark", 650, { mode: "hang" }),
+        { emulateDarkScheme: true }
+      )
+      const r8Hang = await win11.evalS<{
+        everSawSystemMode: boolean
+        everCachedSystem: boolean
+        themeAfter: string | null
+        themeModeAfter: string | null
+        lightRadioChecked: boolean
+        cachedThemeAfter: string | null
+        subsequentLiveUpdateWorked: boolean
+      }>(`(async () => {
+        await window.__bilishotBootstrap.ready;
+        let everSawSystemMode = document.documentElement.dataset.themeMode === "system";
+        let everCachedSystem = window.localStorage.getItem("bilishot_theme_mode_v1") === "system";
+        const obs = new MutationObserver(() => {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+        });
+        obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-theme-mode"] });
+
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+
+        const tHeal = performance.now();
+        while (
+          !window.__bilishotBootstrap.lateSettled ||
+          document.documentElement.dataset.themeMode !== "light"
+        ) {
+          if (document.documentElement.dataset.themeMode === "system") everSawSystemMode = true;
+          if (window.localStorage.getItem("bilishot_theme_mode_v1") === "system") everCachedSystem = true;
+          if (performance.now() - tHeal >= 3000) {
+            throw new Error(
+              "timeout in hang self-heal: lateSettled=" +
+                window.__bilishotBootstrap.lateSettled +
+                " themeMode=" +
+                document.documentElement.dataset.themeMode
+            );
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        // Confirm subsequent live mutations are NOT blocked by the forever-hung supplemental get!
+        await chrome.storage.local.set({
+          bilishot_settings_v1: { themeMode: "light", includeExternalSubtitle: true }
+        });
+        const tSub = performance.now();
+        while (!document.getElementById("includeExternalSubtitle").checked) {
+          if (performance.now() - tSub >= 2000) throw new Error("timeout waiting post-hang live v1 update");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        obs.disconnect();
+        return {
+          everSawSystemMode,
+          everCachedSystem,
+          themeAfter: document.documentElement.dataset.theme || null,
+          themeModeAfter: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          cachedThemeAfter: window.localStorage.getItem("bilishot_theme_mode_v1"),
+          subsequentLiveUpdateWorked: document.getElementById("includeExternalSubtitle").checked
+        };
+      })()`)
+      expect(r8Hang.everSawSystemMode).toBe(false)
+      expect(r8Hang.everCachedSystem).toBe(false)
+      expect(r8Hang.themeAfter).toBe("light")
+      expect(r8Hang.themeModeAfter).toBe("light")
+      expect(r8Hang.lightRadioChecked).toBe(true)
+      expect(r8Hang.cachedThemeAfter).toBe("light")
+      expect(r8Hang.subsequentLiveUpdateWorked).toBe(true)
+      await send("Target.closeTarget", { targetId: win11.targetId }).catch(() => undefined)
     } finally {
       if (proc.exitCode === null) {
         proc.kill("SIGKILL")

@@ -22,6 +22,8 @@ export interface BoundedBootstrapResult {
 export interface BoundedBootstrapHandle {
   ready: Promise<BoundedBootstrapResult>
   lateRawRecord: Promise<Record<string, unknown> | null>
+  onLateRawRecord: ((record: Record<string, unknown>) => void) | null
+  lateSettled: boolean
   userTouchedTheme: boolean
   revealed: boolean
   lockedThemeMode: ThemeMode
@@ -63,6 +65,8 @@ export interface BoundedBootstrapHandle {
   const handle: BoundedBootstrapHandle = {
     ready,
     lateRawRecord,
+    onLateRawRecord: null,
+    lateSettled: false,
     userTouchedTheme: false,
     revealed: false,
     lockedThemeMode: cachedMode,
@@ -128,24 +132,33 @@ export interface BoundedBootstrapHandle {
           window.clearTimeout(guardTimer)
           const settings = resolveSettingsFromStorageRecord(res)
           handle.rawRecord = res ?? null
-          settleLateRawRecord(res ?? null)
           if (!settled) {
             // Arrived within bounded window -> apply authoritative theme BEFORE revealing!
             writeCachedThemeMode(settings.themeMode)
             applyDocumentTheme(settings.themeMode, document)
             reveal()
             settle(settings, "storage", settings.themeMode, res)
+            handle.lateSettled = true
+            settleLateRawRecord(res ?? null)
           } else {
-            // Window already revealed on timeout -> NEVER flash/flip current window theme!
-            // Store authoritative baseline for partial patches & update future cache unless user wrote theme.
+            // Window already revealed on timeout -> NEVER flash/flip current window theme on unrelated reads!
+            // P2-R8-1: Invoke synchronous linearization hook FIRST so any queued live `onChanged`
+            // events (e.g. `remove(v2_themeMode)`) reconcile & update `userTouchedTheme` BEFORE we
+            // touch `localStorage`, preventing stale pre-mutation snapshots from overwriting cache!
             handle.lateSettings = settings
+            if (res && handle.onLateRawRecord) {
+              handle.onLateRawRecord(res)
+            }
             if (!handle.userTouchedTheme) {
               writeCachedThemeMode(settings.themeMode)
             }
+            handle.lateSettled = true
+            settleLateRawRecord(res ?? null)
           }
         })
         .catch(() => {
           window.clearTimeout(guardTimer)
+          handle.lateSettled = true
           settleLateRawRecord(null)
           if (!settled) {
             applyDocumentTheme(cachedMode, document)
@@ -154,6 +167,7 @@ export interface BoundedBootstrapHandle {
           }
         })
     } else {
+      handle.lateSettled = true
       settleLateRawRecord(null)
       settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
     }
@@ -161,6 +175,7 @@ export interface BoundedBootstrapHandle {
     const fallback = readCachedThemeMode()
     applyDocumentTheme(fallback, document)
     document.documentElement.style.visibility = ""
+    handle.lateSettled = true
     settleLateRawRecord(null)
     settle({ ...DEFAULT_SETTINGS, themeMode: fallback }, "cache-fallback", fallback)
   }

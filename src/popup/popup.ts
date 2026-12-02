@@ -2,9 +2,10 @@ import { buildScreenshotFilename } from "../core/exporter"
 import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
   hydrateSettingsStorageCache,
+  isSettingsStorageCacheHydrated,
   loadSettingsWithStatus,
+  reconcileSettingsStorageSnapshot,
   saveSettingsStrict,
-  seedSettingsStorageCacheIfUnhydrated,
   subscribeSettings,
   type BiliShotSettings,
   type DefaultAction,
@@ -210,15 +211,6 @@ async function initPopup(): Promise<void> {
     const boot = await bootstrap.ready
     if (boot.rawRecord) {
       hydrateSettingsStorageCache(boot.rawRecord)
-    } else if (boot.source === "timeout") {
-      // P2-R7-1: When the initial bounded storage read resolves late (e.g. 420ms > 240ms timeout),
-      // silently seed settings.ts's layered mirror baseline (if no live onChanged already ran)
-      // WITHOUT triggering listeners or unlocking this window's theme!
-      void bootstrap.lateRawRecord.then((lateRecord) => {
-        if (lateRecord) {
-          seedSettingsStorageCacheIfUnhydrated(lateRecord)
-        }
-      })
     }
     settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
     windowThemeLocked = boot.source === "timeout" || boot.source === "cache-fallback"
@@ -281,14 +273,18 @@ async function initPopup(): Promise<void> {
   const inFlightByField = new Map<keyof BiliShotSettings, number>()
   let nextWriteSeq = 1
   let saveFailureCount = 0
+  let liveSyncCount = 0
   const syncSaveStateDataset = () => {
     document.documentElement.dataset.inFlightSaves = String(inFlightByField.size)
     document.documentElement.dataset.saveFailures = String(saveFailureCount)
+    document.documentElement.dataset.liveSyncCount = String(liveSyncCount)
+    document.documentElement.dataset.settingsHydrated = isSettingsStorageCacheHydrated() ? "1" : "0"
   }
   syncSaveStateDataset()
 
-  // P2-R4-2 & P1-R5-1: Field-diff subscription — sync confirmed values from real storage commits
-  // (including late timed-out commits or cross-window writes) while preserving this window's theme lock!
+  // P2-R4-2, P1-R5-1 & P2-R8-1: Field-diff subscription — sync confirmed values from real storage
+  // commits (including late timed-out commits, cross-window writes, or linearized cold-start replays)
+  // while preserving this window's theme lock on unrelated updates!
   subscribeSettings((live, changedKeys) => {
     if (changedKeys.length === 0) return
     let changedTheme = false
@@ -307,6 +303,7 @@ async function initPopup(): Promise<void> {
     }
 
     confirmedSettings = nextConfirmed
+    liveSyncCount += 1
     if (windowThemeLocked) {
       if (changedTheme) {
         windowThemeLocked = false
@@ -320,12 +317,29 @@ async function initPopup(): Promise<void> {
       }
       settings = nextDisplay
       applyToDom(settings, changedTheme)
+      syncSaveStateDataset()
       return
     }
 
     settings = nextDisplay
     applyToDom(settings, changedTheme)
+    syncSaveStateDataset()
   })
+
+  // P2-R8-1: Wire synchronous linearization hook AFTER `subscribeSettings` is registered so if
+  // `theme-init.ts`'s slow initial `get()` arrives late (e.g. 650ms), it reconciles any queued
+  // unhydrated `onChanged` events (such as `remove(v2_themeMode)`) and self-heals this window
+  // BEFORE `theme-init.ts` touches `localStorage`!
+  if (bootstrap && !isSettingsStorageCacheHydrated()) {
+    const onLateSnapshot = (lateRecord: Record<string, unknown>) => {
+      reconcileSettingsStorageSnapshot(lateRecord, 0)
+      syncSaveStateDataset()
+    }
+    bootstrap.onLateRawRecord = onLateSnapshot
+    if (bootstrap.rawRecord) {
+      onLateSnapshot(bootstrap.rawRecord)
+    }
+  }
 
   const persist = async (patch: Partial<BiliShotSettings>) => {
     const locale = getUiLocale()
