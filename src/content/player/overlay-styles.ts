@@ -193,10 +193,10 @@ export const OVERLAY_SHADOW_CSS = `
 .bs-micro-menu::after {
   content: "";
   position: absolute;
-  left: -8px;
-  right: -8px;
-  bottom: -18px;
-  height: 18px;
+  left: 0;
+  right: 0;
+  bottom: var(--bs-menu-bridge-bottom, -5px);
+  height: var(--bs-menu-bridge-h, 6px);
   background: transparent;
 }
 
