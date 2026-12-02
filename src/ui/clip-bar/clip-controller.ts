@@ -480,14 +480,23 @@ export class ClipBarController {
       if (this.barEl) ro.observe(this.barEl)
       this.layoutResizeObserver = ro
     }
-    // P2-B: Observe subtitle DOM changes so A-B bar dynamically avoids live subtitles during preview!
+    // P2-R3-2: Observe the stable player container root (NOT a replaceable subtitle child!)
+    // so replacing the entire subtitle wrapper DOM still triggers safe-zone recalculation & bottom return!
     if (container && typeof MutationObserver === "function") {
-      const target =
-        container.querySelector<HTMLElement>(".bpx-player-subtitle-wrap") ||
-        container.querySelector<HTMLElement>(".bili-subtitle-x-subtitle-panel") ||
-        container
-      const mo = new MutationObserver(() => this.scheduleDockLayoutUpdate())
-      mo.observe(target, {
+      const mo = new MutationObserver((records) => {
+        // Ignore mutations directly on our own overlay host attribute if any
+        for (const rec of records) {
+          if (
+            rec.target instanceof HTMLElement &&
+            rec.target.id === "bilishot-overlay-host"
+          ) {
+            continue
+          }
+          this.scheduleDockLayoutUpdate()
+          return
+        }
+      })
+      mo.observe(container, {
         childList: true,
         subtree: true,
         characterData: true,
@@ -533,71 +542,94 @@ export class ClipBarController {
     if (cRect.width <= 0 || cRect.height <= 0) return
 
     const barRect = this.barEl.getBoundingClientRect()
-    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 175)
     const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
 
-    // Measure native bottom progress/control bar so Clip Bar sits snugly just above it (04a / 04c)
+    // P2-R3-2: Measure the HIGHEST top edge across native progress bar & bottom control bar
+    // so neither standard nor compact clip bar ever overlaps the progress bar even by 1px!
     let bottomOffsetPx = 54
-    if (typeof container.querySelector === "function") {
-      const ctrlBar =
-        container.querySelector<HTMLElement>(".bpx-player-progress-wrap") ||
-        container.querySelector<HTMLElement>(".bpx-player-control-bottom") ||
-        container.querySelector<HTMLElement>(".bpx-player-control-wrap")
-      if (ctrlBar && typeof ctrlBar.getBoundingClientRect === "function") {
-        const ctrlRect = ctrlBar.getBoundingClientRect()
-        if (ctrlRect.height > 0 && ctrlRect.top > cRect.top && ctrlRect.top < cRect.bottom) {
-          bottomOffsetPx = Math.round(clampNumber(cRect.bottom - ctrlRect.top + 10, 48, 92))
+    if (typeof container.querySelectorAll === "function") {
+      const ctrlNodes = container.querySelectorAll<HTMLElement>(
+        ".bpx-player-progress-wrap, .bpx-player-progress, .bpx-player-control-bottom, .bpx-player-control-wrap"
+      )
+      let minCtrlTop = Infinity
+      for (const node of Array.from(ctrlNodes)) {
+        if (typeof node.getBoundingClientRect !== "function") continue
+        if (typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(node)
+          if (cs.display === "none" || cs.visibility === "hidden") continue
         }
+        const r = node.getBoundingClientRect()
+        if (r.height > 0 && r.top > cRect.top + cRect.height * 0.45 && r.top < cRect.bottom) {
+          if (r.top < minCtrlTop) minCtrlTop = r.top
+        }
+      }
+      if (Number.isFinite(minCtrlTop)) {
+        bottomOffsetPx = Math.round(clampNumber(cRect.bottom - minCtrlTop + 10, 48, 120))
       }
     }
 
-    // Keep internal docking inside player when player has enough room.
-    // P2-B: Default to bottom-docked right above progress bar (04a/04c), but when visible player
-    // subtitles would be occluded by the bottom dock, automatically move to top safe-zone (or honor manual toggle)!
-    const fitsSafelyInside =
-      cRect.height >= 360 &&
-      cRect.width >= 560 &&
-      bottomOffsetPx + naturalBarH <= cRect.height - 24
+    const isCompactViewport = cRect.width < 560 || cRect.height < 420
+    const canDockInternally = cRect.height >= 300 && cRect.width >= 260
 
-    if (fitsSafelyInside) {
+    // Measure natural bar height after applying/removing compact styling when docking internally
+    if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
-      this.barEl.classList.remove("bs-clip-compact")
+      this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
       this.barEl.style.left = ""
       this.barEl.style.maxHeight = ""
 
-      const subRect = this.measureVisibleSubtitleRect(container)
-      const bottomBarBottom = cRect.bottom - bottomOffsetPx
-      const bottomBarTop = bottomBarBottom - naturalBarH
-      const bottomOccludesSub = Boolean(
-        subRect && !(bottomBarBottom <= subRect.top + 1 || bottomBarTop >= subRect.bottom - 1)
+      const measuredH = Math.max(
+        110,
+        this.barEl.scrollHeight || this.barEl.getBoundingClientRect().height || barRect.height || 175
       )
-      const topBarTop = cRect.top + 12
-      const topBarBottom = topBarTop + naturalBarH
-      const topOccludesSub = Boolean(
-        subRect && !(topBarBottom <= subRect.top + 1 || topBarTop >= subRect.bottom - 1)
+      const subRect = this.measureVisibleSubtitleRect(container)
+      const bottomLimit = cRect.bottom - bottomOffsetPx
+      const maxBottomH = Math.max(110, Math.floor(bottomLimit - cRect.top - 12))
+      const effectiveBottomH = Math.min(measuredH, maxBottomH)
+      const bottomBarTop = bottomLimit - effectiveBottomH
+      const bottomOccludesSub = Boolean(
+        subRect && !(bottomLimit <= subRect.top - 2 || bottomBarTop >= subRect.bottom + 2)
       )
 
+      const topMargin = isCompactViewport ? 8 : 12
+      const topBarTop = cRect.top + topMargin
+      const maxTopH = subRect
+        ? Math.max(110, Math.floor(subRect.top - topBarTop - 8))
+        : Math.max(110, Math.floor(bottomLimit - topBarTop - 8))
+      const effectiveTopH = Math.min(measuredH, maxTopH)
+      const topBarBottom = topBarTop + effectiveTopH
+      const topOccludesSub = Boolean(
+        subRect && !(topBarBottom <= subRect.top - 2 || topBarTop >= subRect.bottom + 2)
+      )
+
+      // Unified safe-zone policy for BOTH standard and `.bs-clip-compact`:
+      // Manual "bottom" is strictly a safe-range preference — if bottom collides with visible
+      // subtitles (now or appearing during preview), automatically relocate to top safe-zone!
       let dockEdge: "top" | "bottom" = "bottom"
       if (this.dockPreference === "top") {
-        dockEdge = "top"
-      } else if (this.dockPreference === "bottom") {
-        dockEdge = "bottom"
+        dockEdge = !topOccludesSub || bottomOccludesSub ? "top" : "bottom"
       } else if (bottomOccludesSub && !topOccludesSub) {
         dockEdge = "top"
+      } else {
+        dockEdge = "bottom"
       }
 
       this.currentDockEdge = dockEdge
       this.barEl.dataset.dockEdge = dockEdge
       if (dockEdge === "top") {
-        this.barEl.style.top = "12px"
+        this.barEl.style.top = `${topMargin}px`
         this.barEl.style.bottom = "auto"
+        this.barEl.style.maxHeight = `${maxTopH}px`
       } else {
         this.barEl.style.top = "auto"
         this.barEl.style.bottom = `${bottomOffsetPx}px`
+        this.barEl.style.maxHeight = `${maxBottomH}px`
       }
       this.syncDockToggleLabel()
       return
     }
+
+    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 175)
 
     if (!isFullscreen) {
       const gap = 8
@@ -633,13 +665,13 @@ export class ClipBarController {
       }
     }
 
-    // Fallback when in fullscreen or zero space outside player: compact scrollable bar above subtitle band
+    // Ultra-short fullscreen fallback: compact scrollable bar strictly above native progress bar
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
-    this.barEl.style.top = ""
-    this.barEl.style.bottom = ""
-    this.barEl.style.maxHeight = ""
+    this.barEl.style.top = "8px"
+    this.barEl.style.bottom = "auto"
+    this.barEl.style.maxHeight = `${Math.max(96, Math.floor(cRect.height - bottomOffsetPx - 16))}px`
   }
 
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
@@ -1477,8 +1509,19 @@ export class ClipBarController {
     dockToggleBtn.textContent = t("移至顶部", "Move top", locale)
     dockToggleBtn.addEventListener("click", (e) => {
       e.stopPropagation()
-      this.dockPreference = this.currentDockEdge === "bottom" ? "top" : "bottom"
+      const wantEdge = this.currentDockEdge === "bottom" ? "top" : "bottom"
+      this.dockPreference = wantEdge
       this.updateBarDockingLayout()
+      if (wantEdge === "bottom" && this.currentDockEdge !== "bottom") {
+        this.deps.showToast(
+          t(
+            "底部正显示字幕，已先留在上方避让；字幕消失后自动回底",
+            "Subtitles are visible at the bottom; keeping top dock until clear.",
+            getUiLocale()
+          ),
+          "info"
+        )
+      }
     })
 
     const closeBtn = document.createElement("button")

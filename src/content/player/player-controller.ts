@@ -192,6 +192,7 @@ export interface ToastOptions {
   actions?: ToastAction[]
   detail?: string
   persistent?: boolean
+  protectedId?: string
 }
 
 export class BiliShotPlayerController {
@@ -254,6 +255,7 @@ export class BiliShotPlayerController {
       getOverlayRoot: () => this.ensureOverlayRoot(),
       getSettings: () => this.settings,
       showToast: (msg, variant, options) => this.showToast(msg, variant, options),
+      dismissProtectedToast: (id) => this.dismissToastByProtectedId(id),
       onExpandPrimaryPanel: () => {
         if (this.clipController.isBusy()) {
           this.showToast(
@@ -506,6 +508,16 @@ export class BiliShotPlayerController {
     return this.shadowRoot!
   }
 
+  public dismissToastByProtectedId(protectedId: string): void {
+    if (!this.toastStack || !protectedId) return
+    const matches = Array.from(this.toastStack.children).filter(
+      (el) => (el as HTMLElement).dataset?.protectedId === protectedId
+    )
+    for (const el of matches) {
+      el.remove()
+    }
+  }
+
   public showToast(
     message: string,
     variant: "success" | "info" | "error" = "success",
@@ -521,29 +533,38 @@ export class BiliShotPlayerController {
     this.ensureOverlayRoot()
     if (!this.toastStack) return
 
+    const protectedId = options?.protectedId?.trim() || ""
     const hasActions = Boolean(options?.actions && options.actions.length > 0)
     const hasInteractive = Boolean(hasActions || options?.detail || options?.persistent)
 
-    // P1-B: Enforce strict toast stack capacity (1 on narrow <560px players, 2 on wide)
-    // so rapid captures can NEVER stack upward over the compact auto-capture Stop button!
+    // P1-B & P1-R3-1: Keep narrow toast stack compact so it NEVER covers the top-right auto Stop badge,
+    // while strictly protecting critical undo slots (e.g. "undo-clear") from eviction by ordinary captures!
     const containerW = this.findPlayerContainer()?.getBoundingClientRect?.().width ?? 0
     const isNarrow = containerW > 0 && containerW < 560
     if (this.overlayHost && typeof this.overlayHost.setAttribute === "function") {
       this.overlayHost.setAttribute("data-narrow", isNarrow ? "1" : "0")
     }
-    const maxVisibleToasts = isNarrow ? 1 : 2
-    while (this.toastStack.children.length >= maxVisibleToasts) {
+
+    if (protectedId) {
+      this.dismissToastByProtectedId(protectedId)
+    } else {
       const existing = Array.from(this.toastStack.children) as HTMLElement[]
-      const evictTarget =
-        existing.find((el) => el.dataset.hasActions !== "1") ?? existing[0]
-      if (!evictTarget) break
-      evictTarget.remove()
+      const protectedCount = existing.filter((el) => Boolean(el.dataset.protectedId)).length
+      const regularToasts = existing.filter((el) => !el.dataset.protectedId)
+      const maxRegularToasts = isNarrow ? 1 : protectedCount > 0 ? 1 : 2
+      while (regularToasts.length >= maxRegularToasts) {
+        const victim = regularToasts.shift()
+        victim?.remove()
+      }
     }
 
     const toast = document.createElement("div")
     toast.className = `bs-toast ${variant}${hasInteractive ? " interactive" : ""}`
     if (hasActions) {
       toast.dataset.hasActions = "1"
+    }
+    if (protectedId) {
+      toast.dataset.protectedId = protectedId
     }
 
     const dismiss = () => {

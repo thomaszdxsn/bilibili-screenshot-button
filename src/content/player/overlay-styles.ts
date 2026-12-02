@@ -145,7 +145,7 @@ textarea:focus-visible,
   left: 8px;
   right: 8px;
   max-width: none;
-  max-height: min(148px, calc(100% - 140px));
+  max-height: min(176px, calc(100% - 135px));
   overflow: hidden;
   align-items: stretch;
 }
@@ -1963,12 +1963,26 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-compact {
-  bottom: 44px;
-  top: auto;
-  padding: 7px 10px;
-  gap: 5px;
-  max-height: calc(56% - 8px);
+  width: min(740px, calc(100% - 16px));
+  padding: 6px 9px;
+  gap: 4px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-controls-row,
+.bs-clip-bar.bs-clip-compact .bs-clip-points,
+.bs-clip-bar.bs-clip-compact .bs-clip-foot {
+  gap: 5px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-step-btn {
+  padding: 3px 6px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-time-input {
+  width: 58px;
+  padding: 3px 4px;
 }
 
 .bs-clip-head {

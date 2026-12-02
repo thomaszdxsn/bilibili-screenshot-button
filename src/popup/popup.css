@@ -359,7 +359,16 @@ input[type="range"] {
 }
 
 .shortcuts-strip.is-disabled {
-  opacity: 0.45;
+  color: var(--bs-text-muted);
+}
+
+.shortcuts-strip.is-disabled .kbd-chip {
+  border-style: dashed;
+}
+
+.shortcuts-strip.is-disabled .kbd-chip kbd {
+  color: var(--bs-text-muted);
+  text-decoration: line-through;
 }
 
 .kbd-chip {

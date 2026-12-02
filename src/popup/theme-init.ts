@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SETTINGS,
   normalizeSettings,
   SETTINGS_STORAGE_KEY,
   type BiliShotSettings,
@@ -11,21 +12,67 @@ import {
   type EffectiveTheme
 } from "../shared/theme"
 
-// Pre-first-paint theme bootstrapper for popup.html and permission.html (MV3 CSP compliant).
-// P2-C:
-// 1. Explicit `?theme=dark|light` locks synchronously before first paint.
-// 2. Otherwise reads authoritative `chrome.storage.local` while hiding pre-paint for a bounded window
-//    (240ms) so slow extension IPC resolves cleanly without two-stage wrong-theme flash.
-// 3. On storage rejection, falls back deterministically to `readCachedThemeMode()` (matching popup.ts!)
-//    so bootstrap and main popup script never fight over fallback themes.
+export interface BoundedBootstrapResult {
+  settings: BiliShotSettings
+  source: "explicit" | "storage" | "cache-fallback" | "timeout"
+  lockedThemeMode: ThemeMode
+}
+
+export interface BoundedBootstrapHandle {
+  ready: Promise<BoundedBootstrapResult>
+  userTouchedTheme: boolean
+  revealed: boolean
+  lockedThemeMode: ThemeMode
+  lateSettings: BiliShotSettings | null
+}
+
+// Pre-first-paint Single Bounded Bootstrap for popup.html and permission.html (MV3 CSP compliant).
+// P2-R3-3 invariants:
+// 1. Both theme-init.js and popup.js consume the EXACT SAME bounded bootstrap promise (240ms max).
+// 2. Once this window reveals at timeout/fallback, its visible theme is LOCKED for this session:
+//    a late initial `storage.get` (e.g. 420ms) NEVER flips the already-revealed window theme!
+//    It only updates `lateSettings` & future `localStorage` cache (if user has not touched theme).
+// 3. Even if `chrome.storage.local.get` hangs forever, `ready` resolves at 240ms so popup controls
+//    (`aria-checked` & click/change handlers) initialize deterministically and remain fully usable!
 (() => {
-  const publishState = (mode: ThemeMode, source: "explicit" | "storage" | "cache-fallback" | "timeout") => {
-    ;(window as unknown as Record<string, unknown>).__bilishotThemeBootstrap = {
-      mode,
+  const win = window as unknown as {
+    __bilishotThemeBootstrap?: { mode: ThemeMode; source: string; settled: boolean }
+    __bilishotBootstrap?: BoundedBootstrapHandle
+  }
+
+  let resolveReady!: (res: BoundedBootstrapResult) => void
+  const ready = new Promise<BoundedBootstrapResult>((resolve) => {
+    resolveReady = resolve
+  })
+
+  const cachedMode = readCachedThemeMode()
+  const handle: BoundedBootstrapHandle = {
+    ready,
+    userTouchedTheme: false,
+    revealed: false,
+    lockedThemeMode: cachedMode,
+    lateSettings: null
+  }
+  win.__bilishotBootstrap = handle
+
+  let settled = false
+  const settle = (
+    settings: BiliShotSettings,
+    source: BoundedBootstrapResult["source"],
+    lockedMode: ThemeMode
+  ) => {
+    if (settled) return
+    settled = true
+    handle.revealed = true
+    handle.lockedThemeMode = lockedMode
+    win.__bilishotThemeBootstrap = {
+      mode: lockedMode,
       source,
       settled: true
     }
+    resolveReady({ settings, source, lockedThemeMode: lockedMode })
   }
+
   try {
     const params = new URLSearchParams(window.location.search)
     const paramTheme = params.get("theme")
@@ -34,56 +81,63 @@ import {
 
     if (explicit) {
       applyDocumentTheme(explicit, document, explicit)
-      publishState(explicit, "explicit")
+      settle({ ...DEFAULT_SETTINGS, themeMode: explicit }, "explicit", explicit)
       return
     }
 
-    const cachedMode = readCachedThemeMode()
     applyDocumentTheme(cachedMode, document)
 
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       const root = document.documentElement
       root.style.visibility = "hidden"
-      let revealed = false
-      let timedOut = false
       const reveal = () => {
-        if (revealed) return
-        revealed = true
         root.style.visibility = ""
       }
+
       const guardTimer = window.setTimeout(() => {
-        timedOut = true
+        if (settled) return
         applyDocumentTheme(cachedMode, document)
-        publishState(cachedMode, "timeout")
         reveal()
+        settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "timeout", cachedMode)
       }, 240)
+
       chrome.storage.local
         .get(SETTINGS_STORAGE_KEY)
         .then((res) => {
+          window.clearTimeout(guardTimer)
           const settings = normalizeSettings(
             res?.[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings> | undefined
           )
-          writeCachedThemeMode(settings.themeMode)
-          applyDocumentTheme(settings.themeMode, document)
-          publishState(settings.themeMode, "storage")
-        })
-        .catch(() => {
-          // Deterministic fallback shared with popup.ts: stay on cachedMode (never fight with "system")
-          applyDocumentTheme(cachedMode, document)
-          if (!timedOut) {
-            publishState(cachedMode, "cache-fallback")
+          if (!settled) {
+            // Arrived within bounded window -> apply authoritative theme BEFORE revealing!
+            writeCachedThemeMode(settings.themeMode)
+            applyDocumentTheme(settings.themeMode, document)
+            reveal()
+            settle(settings, "storage", settings.themeMode)
+          } else {
+            // Window already revealed on timeout -> NEVER flash/flip current window theme!
+            // Store authoritative baseline for partial patches & update future cache unless user wrote theme.
+            handle.lateSettings = settings
+            if (!handle.userTouchedTheme) {
+              writeCachedThemeMode(settings.themeMode)
+            }
           }
         })
-        .finally(() => {
+        .catch(() => {
           window.clearTimeout(guardTimer)
-          reveal()
+          if (!settled) {
+            applyDocumentTheme(cachedMode, document)
+            reveal()
+            settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
+          }
         })
     } else {
-      publishState(cachedMode, "cache-fallback")
+      settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
     }
   } catch {
     const fallback = readCachedThemeMode()
     applyDocumentTheme(fallback, document)
-    publishState(fallback, "cache-fallback")
+    document.documentElement.style.visibility = ""
+    settle({ ...DEFAULT_SETTINGS, themeMode: fallback }, "cache-fallback", fallback)
   }
 })()

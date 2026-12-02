@@ -1545,6 +1545,8 @@ w.__setupR2Ui = async () => {
   const focusKeyChanged = Boolean(activeAfterEvict?.dataset?.ccKey && activeAfterEvict.dataset.ccKey !== initialFocusKey);
 
   // === P1-B: Prep 295x365 narrow player + auto badge + 6 rapid interactive toasts ===
+  // Clear visible CC before arming auto-capture so slow CI runners don't race an extra auto-frame before CDP Stop click!
+  ccEl.textContent = "";
   priv.stitchController.toggleAutoCapture();
   priv.stitchController.collapseCapsule();
   const player = document.getElementById("bilibili-player")!;
@@ -1679,9 +1681,49 @@ w.__checkGripAndClipSubtitleDock = async () => {
   const durationClearOfFlags =
     moveGripRect.bottom <= startThumbRect.top + 1 && moveGripRect.bottom <= endThumbRect.top + 1;
 
-  // Manual dock toggle button works
+  // Manual "bottom" toggle while bottom subtitle is visible MUST stay safely on top (never bury subtitle!)
   (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
-  const dockEdgeAfterToggle = barEl.dataset.dockEdge;
+  const dockEdgeManualBottomWhileCc = barEl.dataset.dockEdge;
+  const barRectManualWhileCc = barEl.getBoundingClientRect();
+  const overlapsSubtitleAfterManualBottom = !(
+    barRectManualWhileCc.bottom <= subRect.top ||
+    barRectManualWhileCc.top >= subRect.bottom
+  );
+
+  // Replace entire .bpx-player-subtitle-wrap root DOM with empty wrapper -> MUST auto-return to bottom!
+  const oldWrap = document.querySelector(".bpx-player-subtitle-wrap")!;
+  const newWrap = document.createElement("div");
+  newWrap.className = "bpx-player-subtitle-wrap";
+  newWrap.style.cssText = "position:absolute;left:0;right:0;bottom:50px;display:flex;justify-content:center;pointer-events:none";
+  const newCc = document.createElement("div");
+  newCc.className = "bpx-player-subtitle-panel-text";
+  newCc.style.cssText = "display:none;width:320px;height:28px;line-height:28px;text-align:center;color:#fff";
+  newWrap.appendChild(newCc);
+  oldWrap.replaceWith(newWrap);
+  await new Promise((r) => setTimeout(r, 80));
+  const dockEdgeAfterSubRootReplacedEmpty = barEl.dataset.dockEdge;
+
+  // === P2-R3-2: 505x545 compact clip bar MUST NOT overlap visible subtitle OR native progress bar! ===
+  const player = document.getElementById("bilibili-player")!;
+  player.style.width = "505px";
+  player.style.height = "545px";
+  newCc.style.display = "block";
+  newCc.textContent = "505px 紧凑态底部字幕测试";
+  await new Promise((r) => setTimeout(r, 100));
+  const compactBarRect = barEl.getBoundingClientRect();
+  const compactSubRect = newCc.getBoundingClientRect();
+  const compactProgRect = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
+  const compactOverlapsSub = !(
+    compactBarRect.bottom <= compactSubRect.top ||
+    compactBarRect.top >= compactSubRect.bottom
+  );
+  const compactOverlapsProg = !(
+    compactBarRect.bottom <= compactProgRect.top ||
+    compactBarRect.top >= compactProgRect.bottom
+  );
+  const compactMoveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
+  const compactStartThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
+  const compactDurationClearOfFlags = compactMoveGripRect.bottom <= compactStartThumbRect.top + 1;
   clip.close();
 
   return {
@@ -1692,7 +1734,12 @@ w.__checkGripAndClipSubtitleDock = async () => {
     overlapsSubtitle,
     overlapsCtrl,
     durationClearOfFlags,
-    dockEdgeAfterToggle
+    dockEdgeManualBottomWhileCc,
+    overlapsSubtitleAfterManualBottom,
+    dockEdgeAfterSubRootReplacedEmpty,
+    compactOverlapsSub,
+    compactOverlapsProg,
+    compactDurationClearOfFlags
   };
 };
 `,
@@ -1709,9 +1756,10 @@ w.__checkGripAndClipSubtitleDock = async () => {
     const html = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
       <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:900px;height:565px;background:#000">
         <div class="bpx-player-video-wrap"><video style="width:100%;height:520px"></video></div>
-        <div class="bpx-player-subtitle-wrap" style="position:absolute;left:0;right:0;bottom:50px;display:flex;justify-content:center;pointer-events:none">
+        <div class="bpx-player-subtitle-wrap" style="position:absolute;left:0;right:0;bottom:56px;display:flex;justify-content:center;pointer-events:none">
           <div class="bpx-player-subtitle-panel-text" style="display:none;width:320px;height:28px;line-height:28px;text-align:center;color:#fff"></div>
         </div>
+        <div class="bpx-player-progress-wrap" style="position:absolute;left:0;right:0;bottom:44px;height:10px"></div>
         <div class="bpx-player-control-bottom" style="position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;justify-content:flex-end">
           <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center;height:35px">
             <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
@@ -1815,7 +1863,12 @@ w.__checkGripAndClipSubtitleDock = async () => {
           overlapsSubtitle: boolean
           overlapsCtrl: boolean
           durationClearOfFlags: boolean
-          dockEdgeAfterToggle: string
+          dockEdgeManualBottomWhileCc: string
+          overlapsSubtitleAfterManualBottom: boolean
+          dockEdgeAfterSubRootReplacedEmpty: string
+          compactOverlapsSub: boolean
+          compactOverlapsProg: boolean
+          compactDurationClearOfFlags: boolean
         }>("window.__checkGripAndClipSubtitleDock()")
 
         return { step1, step2, step3 }
@@ -1835,7 +1888,225 @@ w.__checkGripAndClipSubtitleDock = async () => {
       expect(res.step3.overlapsSubtitle).toBe(false)
       expect(res.step3.overlapsCtrl).toBe(false)
       expect(res.step3.durationClearOfFlags).toBe(true)
-      expect(res.step3.dockEdgeAfterToggle).toBe("bottom")
+      expect(res.step3.dockEdgeManualBottomWhileCc).toBe("top")
+      expect(res.step3.overlapsSubtitleAfterManualBottom).toBe(false)
+      expect(res.step3.dockEdgeAfterSubRootReplacedEmpty).toBe("bottom")
+      expect(res.step3.compactOverlapsSub).toBe(false)
+      expect(res.step3.compactOverlapsProg).toBe(false)
+      expect(res.step3.compactDurationClearOfFlags).toBe(true)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("P1-R3-1: narrow 505px standalone camera screenshot NEVER evicts protected Undo Clear toast; real CDP undo restores 2 frames; adding new frame invalidates old undo & revokes URLs", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+const w = window as unknown as Record<string, unknown>;
+
+w.__setupR3Undo = async () => {
+  setLocaleOverride("zh");
+  let revokedCount = 0;
+  const origRevoke = URL.revokeObjectURL.bind(URL);
+  URL.revokeObjectURL = (url: string) => {
+    revokedCount++;
+    return origRevoke(url);
+  };
+  w.__getRevoked = () => revokedCount;
+
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    stitchController: {
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      clearQueue: (o?: unknown) => void;
+      getFrameCount: () => number;
+    };
+  };
+  w.__priv = priv;
+
+  const video = document.querySelector("video") as HTMLVideoElement;
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = 320;
+  srcCanvas.height = 180;
+  const sctx = srcCanvas.getContext("2d")!;
+  sctx.fillStyle = "#1f1820";
+  sctx.fillRect(0, 0, 320, 180);
+  let t = 25;
+  Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+  Object.defineProperty(video, "videoWidth", { get: () => 320, configurable: true });
+  Object.defineProperty(video, "videoHeight", { get: () => 180, configurable: true });
+  Object.defineProperty(video, "duration", { get: () => 300, configurable: true });
+  Object.defineProperty(video, "paused", { get: () => true, configurable: true });
+  Object.defineProperty(video, "currentSrc", { get: () => "blob:https://www.bilibili.com/r3undo", configurable: true });
+  Object.defineProperty(video, "currentTime", { get: () => t, set: (v: number) => { t = v; }, configurable: true });
+  const origDraw = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (img: CanvasImageSource, ...rest: number[]) {
+    if (img === video) return (origDraw as (...args: unknown[]) => void).apply(this, [srcCanvas, ...rest]);
+    return (origDraw as (...args: unknown[]) => void).apply(this, [img, ...rest]);
+  };
+
+  await ctrl.init();
+  await priv.stitchController.addCurrentFrame({ silent: true });
+  t = 30;
+  await priv.stitchController.addCurrentFrame({ silent: true });
+
+  // Clear 2 frames with Undo enabled -> creates protected undo-clear toast
+  priv.stitchController.clearQueue({ allowUndo: true });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const camBtn = document.querySelector(".bpx-player-ctrl-bilishot-cam") as HTMLButtonElement;
+  const camRect = camBtn.getBoundingClientRect();
+  return {
+    camX: camRect.left + camRect.width / 2,
+    camY: camRect.top + camRect.height / 2,
+    countAfterClear: priv.stitchController.getFrameCount()
+  };
+};
+
+w.__locateUndoAfterStandaloneShot = async () => {
+  await new Promise((r) => setTimeout(r, 140));
+  const shadow = document.getElementById("bilishot-overlay-host")!.shadowRoot!;
+  const undoBtn = shadow.querySelector('[data-protected-id="undo-clear"] .bs-toast-btn') as HTMLButtonElement | null;
+  const allToasts = shadow.querySelectorAll(".bs-toast").length;
+  if (!undoBtn) return { hasUndoBtn: false, allToasts, undoX: 0, undoY: 0 };
+  const r = undoBtn.getBoundingClientRect();
+  return {
+    hasUndoBtn: true,
+    allToasts,
+    undoX: r.left + r.width / 2,
+    undoY: r.top + r.height / 2
+  };
+};
+
+w.__verifyUndoAndNewFrameInvalidation = async () => {
+  await new Promise((r) => setTimeout(r, 60));
+  const priv = w.__priv as {
+    stitchController: {
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      clearQueue: (o?: unknown) => void;
+      getFrameCount: () => number;
+    };
+  };
+  const restoredCount = priv.stitchController.getFrameCount();
+
+  // Clear 2 frames again, then genuinely add a NEW frame to stitch -> old undo MUST be dismissed & old URLs revoked!
+  const revokedBefore = (w.__getRevoked as () => number)();
+  priv.stitchController.clearQueue({ allowUndo: true });
+  await priv.stitchController.addCurrentFrame({ silent: true });
+  await new Promise((r) => setTimeout(r, 40));
+  const shadow = document.getElementById("bilishot-overlay-host")!.shadowRoot!;
+  const undoToastAfterNewFrame = Boolean(shadow.querySelector('[data-protected-id="undo-clear"]'));
+  const revokedAfter = (w.__getRevoked as () => number)();
+  return {
+    restoredCount,
+    undoToastAfterNewFrame,
+    revokedDelta: revokedAfter - revokedBefore,
+    finalFrameCount: priv.stitchController.getFrameCount()
+  };
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+      <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:505px;height:545px;background:#000">
+        <div class="bpx-player-video-wrap"><video style="width:100%;height:500px"></video></div>
+        <div class="bpx-player-control-bottom" style="position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;justify-content:flex-end">
+          <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center;height:35px">
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const url = `http://127.0.0.1:${addr.port}/video/BV1xx411c7mD/`
+
+    try {
+      const res = await runChromeHarness(chromePath, url, async (evalInPage, cdp) => {
+        await evalInPage(`${iife.outputFiles[0].text}; true`)
+        const s1 = await evalInPage<{ camX: number; camY: number; countAfterClear: number }>(
+          "window.__setupR3Undo()"
+        )
+        // Real CDP click on standalone control-bar camera button!
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: s1.camX,
+          y: s1.camY,
+          button: "left",
+          clickCount: 1
+        })
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: s1.camX,
+          y: s1.camY,
+          button: "left",
+          clickCount: 1
+        })
+
+        const s2 = await evalInPage<{
+          hasUndoBtn: boolean
+          allToasts: number
+          undoX: number
+          undoY: number
+        }>("window.__locateUndoAfterStandaloneShot()")
+
+        if (s2.hasUndoBtn) {
+          // Real CDP click on Undo Clear button!
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: s2.undoX,
+            y: s2.undoY,
+            button: "left",
+            clickCount: 1
+          })
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: s2.undoX,
+            y: s2.undoY,
+            button: "left",
+            clickCount: 1
+          })
+        }
+
+        const s3 = await evalInPage<{
+          restoredCount: number
+          undoToastAfterNewFrame: boolean
+          revokedDelta: number
+          finalFrameCount: number
+        }>("window.__verifyUndoAndNewFrameInvalidation()")
+
+        return { s1, s2, s3 }
+      })
+
+      expect(res.s1.countAfterClear).toBe(0)
+      expect(res.s2.hasUndoBtn).toBe(true)
+      expect(res.s2.allToasts).toBeLessThanOrEqual(2)
+      expect(res.s3.restoredCount).toBe(2)
+      expect(res.s3.undoToastAfterNewFrame).toBe(false)
+      expect(res.s3.revokedDelta).toBeGreaterThanOrEqual(2)
+      expect(res.s3.finalFrameCount).toBe(1)
     } finally {
       server.close()
     }
@@ -1995,6 +2266,118 @@ w.__checkGripAndClipSubtitleDock = async () => {
       )
       expect(permRes.before).toBe("light")
       expect(permRes.after).toBe("light")
+
+      // 4) P2-R3-3: 420ms late storage arrival MUST NOT flip already-revealed window theme (0 post-reveal jump),
+      //    silently updates future cache, and unrelated partial edit (shortcutsEnabled) preserves authoritative themeMode:"dark"!
+      const late420Res = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+        return evalInPage<{
+          themeAt280: string | null
+          themeAt480: string | null
+          ariaReadyAt280: boolean
+          cacheAfter480: string | null
+          persistedThemeAfterUnrelatedEdit: string | null
+        }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "light");
+          document.body.innerHTML = ${JSON.stringify(
+            popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
+          )};
+          let stored = { themeMode: "dark", shortcutsEnabled: true };
+          let getCalls = 0;
+          window.chrome = {
+            storage: {
+              local: {
+                get: () => {
+                  getCalls++;
+                  if (getCalls === 1) {
+                    return new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: stored }), 420));
+                  }
+                  return Promise.resolve({ bilishot_settings_v1: stored });
+                },
+                set: async (obj) => {
+                  stored = obj.bilishot_settings_v1;
+                }
+              },
+              onChanged: { addListener: () => {}, removeListener: () => {} }
+            }
+          };
+          ${themeInitCode}
+          const s = document.createElement("script");
+          s.src = "/popup.js";
+          document.body.appendChild(s);
+          await new Promise((r) => setTimeout(r, 290));
+          const themeAt280 = document.documentElement.dataset.theme || null;
+          const ariaReadyAt280 = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
+          await new Promise((r) => setTimeout(r, 200));
+          const themeAt480 = document.documentElement.dataset.theme || null;
+          const cacheAfter480 = localStorage.getItem("bilishot_theme_mode_v1");
+          // Toggle unrelated shortcutsEnabled -> persisted themeMode MUST remain authoritative "dark"!
+          const toggle = document.getElementById("shortcutsEnabled");
+          toggle.checked = false;
+          toggle.dispatchEvent(new Event("change"));
+          await new Promise((r) => setTimeout(r, 60));
+          return {
+            themeAt280,
+            themeAt480,
+            ariaReadyAt280,
+            cacheAfter480,
+            persistedThemeAfterUnrelatedEdit: stored.themeMode
+          };
+        })()`)
+      })
+      expect(late420Res.themeAt280).toBe("light")
+      expect(late420Res.ariaReadyAt280).toBe(true)
+      expect(late420Res.themeAt480).toBe("light")
+      expect(late420Res.cacheAfter480).toBe("dark")
+      expect(late420Res.persistedThemeAfterUnrelatedEdit).toBe("dark")
+
+      // 5) P2-R3-3: Never-settling storage Promise MUST reveal & initialize popup controls at 240ms so user can click!
+      const hangRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
+        return evalInPage<{
+          visAt300: string
+          ariaInitReady: boolean
+          themeAfterUserClickDark: string | null
+          darkAriaChecked: string | null
+          disabledStripOpacity: string
+        }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "light");
+          document.body.innerHTML = ${JSON.stringify(
+            popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
+          )};
+          window.chrome = {
+            storage: {
+              local: {
+                get: () => new Promise(() => {}),
+                set: () => new Promise(() => {})
+              },
+              onChanged: { addListener: () => {}, removeListener: () => {} }
+            }
+          };
+          ${themeInitCode}
+          const s = document.createElement("script");
+          s.src = "/popup.js";
+          document.body.appendChild(s);
+          await new Promise((r) => setTimeout(r, 310));
+          const visAt300 = document.documentElement.style.visibility;
+          const ariaInitReady = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
+          const darkBtn = document.querySelector('button[data-theme-mode="dark"]');
+          darkBtn.click();
+          await new Promise((r) => setTimeout(r, 20));
+          const strip = document.getElementById("shortcutsGrid");
+          strip.classList.add("is-disabled");
+          return {
+            visAt300,
+            ariaInitReady,
+            themeAfterUserClickDark: document.documentElement.dataset.theme || null,
+            darkAriaChecked: darkBtn.getAttribute("aria-checked"),
+            disabledStripOpacity: getComputedStyle(strip).opacity
+          };
+        })()`)
+      })
+      expect(hangRes.visAt300).toBe("")
+      expect(hangRes.ariaInitReady).toBe(true)
+      expect(hangRes.themeAfterUserClickDark).toBe("dark")
+      expect(hangRes.darkAriaChecked).toBe("true")
+      expect(hangRes.disabledStripOpacity).toBe("1")
     } finally {
       server.close()
     }

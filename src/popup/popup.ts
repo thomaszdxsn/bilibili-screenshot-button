@@ -3,6 +3,7 @@ import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
   loadSettingsWithStatus,
   saveSettingsStrict,
+  subscribeSettings,
   type BiliShotSettings,
   type DefaultAction,
   type FilenameTemplate,
@@ -10,6 +11,7 @@ import {
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../shared/settings"
+import type { BoundedBootstrapHandle } from "./theme-init"
 import {
   applyDocumentTheme,
   readCachedThemeMode,
@@ -193,20 +195,31 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
 
 async function initPopup(): Promise<void> {
   applyLocalizedStaticCopy()
-  const loaded = await loadSettingsWithStatus()
-  let settings = loaded.settings
-  // P2-C: Use the exact same deterministic fallback (`readCachedThemeMode()`) as theme-init.ts
-  // whenever storage is unavailable or rejects, so bootstrap & popup never fight over theme!
-  if (!loaded.fromStorage) {
-    settings = { ...settings, themeMode: readCachedThemeMode() }
+
+  // P2-R3-3: Consume the exact same Single Bounded Bootstrap result as theme-init.js
+  // so Popup NEVER stalls on a hung storage Promise and NEVER disagrees on fallback theme!
+  const bootstrap = (window as unknown as { __bilishotBootstrap?: BoundedBootstrapHandle })
+    .__bilishotBootstrap
+  let settings: BiliShotSettings
+  let bootstrappedFromFallback = false
+  if (bootstrap) {
+    const boot = await bootstrap.ready
+    settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
+    bootstrappedFromFallback = boot.source === "timeout" || boot.source === "cache-fallback"
+  } else {
+    const loaded = await loadSettingsWithStatus(240)
+    settings = loaded.fromStorage
+      ? loaded.settings
+      : { ...loaded.settings, themeMode: readCachedThemeMode() }
+    bootstrappedFromFallback = !loaded.fromStorage
   }
 
-  const applyTheme = (mode: ThemeMode) => {
-    writeCachedThemeMode(mode)
+  const applyTheme = (mode: ThemeMode, persistCache = true) => {
+    if (persistCache) writeCachedThemeMode(mode)
     applyDocumentTheme(mode, document)
   }
 
-  applyTheme(settings.themeMode)
+  applyTheme(settings.themeMode, !bootstrappedFromFallback)
   watchSystemThemeChange(() => {
     if (settings.themeMode === "system") {
       applyDocumentTheme("system", document)
@@ -232,7 +245,7 @@ async function initPopup(): Promise<void> {
   ) as HTMLInputElement
   const subStyleEl = document.getElementById("subtitleRenderStyle") as HTMLSelectElement
 
-  const applyToDom = (s: BiliShotSettings) => {
+  const applyToDom = (s: BiliShotSettings, syncThemeCache = true) => {
     defaultFormatEl.value = s.defaultFormat
     jpegQualityEl.value = String(s.jpegQuality)
     jpegQualityValEl.textContent = `${s.jpegQuality}%`
@@ -240,20 +253,58 @@ async function initPopup(): Promise<void> {
     shortcutsEnabledEl.checked = s.shortcutsEnabled
     includeSubEl.checked = s.includeExternalSubtitle
     subStyleEl.value = s.subtitleRenderStyle
-    applyTheme(s.themeMode)
+    applyTheme(s.themeMode, syncThemeCache)
     updateDynamicPreview(s)
   }
 
-  applyToDom(settings)
+  applyToDom(settings, !bootstrappedFromFallback)
+
+  // Live updates ONLY from genuine new writes via chrome.storage.onChanged (never late initial get!)
+  subscribeSettings((live) => {
+    settings = live
+    bootstrappedFromFallback = false
+    applyToDom(settings, true)
+  })
 
   const persist = async (patch: Partial<BiliShotSettings>) => {
     const locale = getUiLocale()
+    if (patch.themeMode !== undefined && bootstrap) {
+      bootstrap.userTouchedTheme = true
+      bootstrap.lockedThemeMode = patch.themeMode
+    }
+    // Optimistically reflect user's direct click immediately so UI stays responsive even if storage lags
+    const optimistic = { ...settings, ...patch }
+    settings = optimistic
+    applyToDom(settings, patch.themeMode !== undefined)
+
     try {
-      settings = await saveSettingsStrict(patch)
-      applyToDom(settings)
+      // Partial patch safety: if we initialized on timeout/fallback and user edited an UNRELATED
+      // field (e.g. shortcutsEnabled), ONLY use authoritative storage or lateSettings as base
+      // so we NEVER overwrite authoritative storage `themeMode` with stale cached theme!
+      const safeBase =
+        !bootstrappedFromFallback
+          ? settings
+          : bootstrap?.lateSettings
+            ? bootstrap.lateSettings
+            : patch.themeMode !== undefined
+              ? settings
+              : undefined
+      const saved = await saveSettingsStrict(patch, {
+        readTimeoutMs: 240,
+        baseSettings: safeBase
+      })
+      // Keep window's locked visible theme intact if user only edited an unrelated field on timeout!
+      const displayedTheme =
+        bootstrappedFromFallback && patch.themeMode === undefined
+          ? settings.themeMode
+          : saved.themeMode
+      settings = { ...saved, themeMode: displayedTheme }
+      if (patch.themeMode !== undefined) {
+        bootstrappedFromFallback = false
+      }
+      applyToDom(settings, patch.themeMode !== undefined)
       setStatusPill(t("已保存", "Saved", locale), false, true)
     } catch {
-      applyToDom(settings)
       setStatusPill(t("保存失败，请重试", "Could not save", locale), true, true)
     }
   }

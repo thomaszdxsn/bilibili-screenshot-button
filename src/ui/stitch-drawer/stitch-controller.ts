@@ -48,6 +48,7 @@ export interface StitchControllerDeps {
     variant?: "success" | "info" | "error",
     options?: ToastOptions
   ) => void
+  dismissProtectedToast?: (protectedId: string) => void
   onExpandPrimaryPanel?: () => boolean | void
 }
 
@@ -565,6 +566,7 @@ export class StitchWorkbenchController {
   }
 
   private disposeUndoClearedSnapshot(): void {
+    this.deps.dismissProtectedToast?.("undo-clear")
     if (!this.undoClearedSnapshot) return
     for (const f of this.undoClearedSnapshot.frames) {
       URL.revokeObjectURL(f.objectUrl)
@@ -1372,6 +1374,7 @@ export class StitchWorkbenchController {
         t(`已清空 ${clearedCount} 张`, `Cleared ${clearedCount} frames`, locale),
         "info",
         {
+          protectedId: "undo-clear",
           actions: [
             {
               label: t("撤销清空", "Undo clear", locale),

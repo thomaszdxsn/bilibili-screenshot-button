@@ -143,18 +143,37 @@ function getLocalStorageArea(): chrome.storage.StorageArea | null {
   return chrome.storage.local
 }
 
-export async function loadSettingsWithStatus(): Promise<{
+export async function loadSettingsWithStatus(timeoutMs?: number): Promise<{
   settings: BiliShotSettings
   fromStorage: boolean
+  timedOut?: boolean
 }> {
   const area = getLocalStorageArea()
   if (!area) return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
   try {
-    const result = await area.get(SETTINGS_STORAGE_KEY)
-    return {
+    const readPromise = area.get(SETTINGS_STORAGE_KEY).then((result) => ({
       settings: normalizeSettings(result[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings>),
-      fromStorage: true
+      fromStorage: true as const,
+      timedOut: false
+    }))
+    if (typeof timeoutMs === "number" && timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const timeoutPromise = new Promise<{
+        settings: BiliShotSettings
+        fromStorage: false
+        timedOut: true
+      }>((resolve) => {
+        timer = setTimeout(() => {
+          resolve({ settings: { ...DEFAULT_SETTINGS }, fromStorage: false, timedOut: true })
+        }, timeoutMs)
+      })
+      try {
+        return await Promise.race([readPromise, timeoutPromise])
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
     }
+    return await readPromise
   } catch {
     return { settings: { ...DEFAULT_SETTINGS }, fromStorage: false }
   }
@@ -166,14 +185,21 @@ export async function loadSettings(): Promise<BiliShotSettings> {
 }
 
 export async function saveSettingsStrict(
-  patch: Partial<BiliShotSettings>
+  patch: Partial<BiliShotSettings>,
+  options?: { baseSettings?: BiliShotSettings; readTimeoutMs?: number }
 ): Promise<BiliShotSettings> {
-  const current = await loadSettings()
-  const next = normalizeSettings({ ...current, ...patch })
   const area = getLocalStorageArea()
   if (!area) {
     throw new Error("Storage unavailable")
   }
+  // Read authoritative current storage first (bounded if requested) so a partial patch like
+  // `{ shortcutsEnabled: false }` NEVER clobbers authoritative `themeMode` with stale fallback cache!
+  const loaded = await loadSettingsWithStatus(options?.readTimeoutMs)
+  if (!loaded.fromStorage && !options?.baseSettings) {
+    throw new Error("Storage read unavailable")
+  }
+  const base = loaded.fromStorage ? loaded.settings : options!.baseSettings!
+  const next = normalizeSettings({ ...base, ...patch })
   await area.set({ [SETTINGS_STORAGE_KEY]: next })
   return next
 }
