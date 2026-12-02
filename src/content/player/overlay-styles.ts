@@ -138,22 +138,31 @@ export const OVERLAY_SHADOW_CSS = `
 /* One-time gentle onboarding tip above split control button */
 .bs-onboard-tip {
   position: fixed;
+  box-sizing: border-box;
   background: rgba(20, 22, 29, 0.96);
   color: #f8fafc;
   border: 1px solid rgba(251, 114, 153, 0.55);
   border-radius: 9px;
   padding: 8px 11px;
   font-size: 12px;
+  line-height: 1.4;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
   pointer-events: auto;
   z-index: 82;
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 290px;
+  max-width: min(290px, calc(100vw - 16px));
+}
+
+.bs-onboard-tip span {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
 }
 
 .bs-onboard-tip button {
+  flex: 0 0 auto;
   border: none;
   background: #d93b6a;
   color: #fff;

@@ -3,6 +3,8 @@ import { resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { OVERLAY_SHADOW_CSS } from "../src/content/player/overlay-styles"
 import {
+  BiliShotPlayerController,
+  computeOnboardingTipBounds,
   computeOnboardingTipPosition,
   resolveControlButtonHeight
 } from "../src/content/player/player-controller"
@@ -518,5 +520,326 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
       viewport
     })
     expect(nearRight.left + tipSize.width).toBeLessThanOrEqual(playerRect.right - 8)
+  })
+
+  it("Round 12: clamps onboarding tip inside narrow 252px centered player and clipped viewport intersections", () => {
+    // 252px wide centered player inside 1200x800 viewport (x=474..726)
+    const narrowPlayer = { left: 474, top: 120, right: 726, width: 252, height: 180 }
+    const viewport = { width: 1200, height: 800 }
+    const bounds = computeOnboardingTipBounds(narrowPlayer, viewport)
+    expect(bounds.canFit).toBe(true)
+    expect(bounds.maxWidth).toBe(236) // 252 - 16
+    expect(bounds.visLeft).toBe(474)
+    expect(bounds.visRight).toBe(726)
+
+    // Even when raw measured tipSize was 285 before wrapping, effective width is capped to 236 and stays strictly inside [482, 718]
+    const narrowPos = computeOnboardingTipPosition({
+      anchorRect: { left: 500, top: 270, width: 44, height: 22 },
+      tipSize: { width: 236, height: 54 },
+      containerRect: narrowPlayer,
+      viewport
+    })
+    expect(narrowPos.canFit).toBe(true)
+    expect(narrowPos.maxWidth).toBe(236)
+    expect(narrowPos.left).toBeGreaterThanOrEqual(narrowPlayer.left + 8)
+    expect(narrowPos.left + 236).toBeLessThanOrEqual(narrowPlayer.right - 8)
+
+    // Partially offscreen player (left=-80, right=200) -> visible intersection is [0, 200], availableWidth = 184
+    const clippedBounds = computeOnboardingTipBounds(
+      { left: -80, top: 80, right: 200, width: 280, height: 180 },
+      viewport
+    )
+    expect(clippedBounds.canFit).toBe(true)
+    expect(clippedBounds.maxWidth).toBe(184)
+    const clippedPos = computeOnboardingTipPosition({
+      anchorRect: { left: 20, top: 230, width: 44, height: 22 },
+      tipSize: { width: 184, height: 54 },
+      containerRect: { left: -80, top: 80, right: 200, width: 280, height: 180 },
+      viewport
+    })
+    expect(clippedPos.left).toBe(8)
+    expect(clippedPos.left + 184).toBeLessThanOrEqual(192)
+
+    // Ultra-narrow player (120px wide -> availableWidth 104 < 140) defers showing instead of overflowing
+    const tinyPos = computeOnboardingTipPosition({
+      anchorRect: { left: 560, top: 270, width: 44, height: 22 },
+      tipSize: { width: 236, height: 54 },
+      containerRect: { left: 540, top: 120, right: 660, width: 120, height: 180 },
+      viewport
+    })
+    expect(tinyPos.canFit).toBe(false)
+    expect(tinyPos.maxWidth).toBe(0)
+
+    // CSS must allow text wrapping inside constrained maxWidth
+    expect(OVERLAY_SHADOW_CSS).toContain("box-sizing: border-box")
+    expect(OVERLAY_SHADOW_CSS).toContain(".bs-onboard-tip span")
+    expect(OVERLAY_SHADOW_CSS).toContain("overflow-wrap: anywhere")
+  })
+
+  it("Round 12: clears stale alignSelf/marginTop/marginBottom when native siblings revert, recovers onboarding tip on SPA bar swap & fullscreen exit, and cancels queued MutationObserver rAF on destroy()", async () => {
+    const origWindow = globalThis.window
+    const origDocument = globalThis.document
+    const origMutationObserver = globalThis.MutationObserver
+    const origResizeObserver = globalThis.ResizeObserver
+
+    try {
+      let nextRafId = 1
+      const pendingRafs = new Map<number, FrameRequestCallback>()
+      const cancelledRafs: number[] = []
+      let mutationCallback: MutationCallback | null = null
+      let resizeObserverDisconnectCount = 0
+
+      class FakeMutationObserver {
+        constructor(cb: MutationCallback) {
+          mutationCallback = cb
+        }
+        observe() {}
+        disconnect() {}
+      }
+      class FakeResizeObserver {
+        observe() {}
+        disconnect() {
+          resizeObserverDisconnectCount++
+        }
+      }
+
+      let siblingComputedStyle = {
+        height: "22px",
+        alignSelf: "flex-end",
+        marginTop: "8px",
+        marginBottom: "4px"
+      }
+
+      const makeControlBar = (anchorX: number, visible = true) => {
+        const sibling = createFakeDomNode("div")
+        sibling.className = "bpx-player-ctrl-btn bpx-player-ctrl-quality"
+        sibling.hasAttribute = () => false
+        sibling.getBoundingClientRect = () => ({
+          left: anchorX + 50,
+          top: 650,
+          width: 48,
+          height: 22,
+          right: anchorX + 98,
+          bottom: 672
+        })
+
+        const controlRight = createFakeDomNode("div")
+        controlRight.className = "bpx-player-control-bottom-right"
+        let injectedEl: Record<string, unknown> | null = null
+        controlRight.insertBefore = (el: Record<string, unknown>) => {
+          el.parentElement = controlRight
+          el.hasAttribute = (k: string) =>
+            (el.getAttribute as (key: string) => string | null)(k) !== null
+          el.getBoundingClientRect = () =>
+            visible
+              ? { left: anchorX, top: 650, width: 44, height: 22, right: anchorX + 44, bottom: 672 }
+              : { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }
+          injectedEl = el
+          ;(controlRight.children as unknown[]).push(el)
+          return el
+        }
+        controlRight.querySelector = (sel: string) => {
+          if (sel.includes("data-bilishot-btn")) return injectedEl
+          if (sel.includes("quality")) return sibling.isConnected ? sibling : null
+          return null
+        }
+        controlRight.querySelectorAll = (sel: string) => {
+          if (sel.includes("quality") || sel.includes("bpx-player-ctrl-btn")) {
+            return sibling.isConnected ? [sibling] : []
+          }
+          return []
+        }
+        return { controlRight, sibling, getInjected: () => injectedEl }
+      }
+
+      let currentBar = makeControlBar(600, true)
+      const shadowRoot = createFakeDomNode("shadow-root")
+      const hostBody = createFakeDomNode("body")
+      const playerContainer = createFakeDomNode("div")
+      playerContainer.getBoundingClientRect = () => ({
+        left: 40,
+        top: 100,
+        right: 960,
+        width: 920,
+        height: 600
+      })
+
+      let fakeFullscreenElement: unknown = null
+
+      Object.defineProperty(globalThis, "MutationObserver", {
+        value: FakeMutationObserver,
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "ResizeObserver", {
+        value: FakeResizeObserver,
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          innerWidth: 1280,
+          innerHeight: 800,
+          location: { href: "https://www.bilibili.com/video/BV1xx411c7mD/", search: "" },
+          addEventListener() {},
+          removeEventListener() {},
+          setTimeout: globalThis.setTimeout.bind(globalThis),
+          clearTimeout: globalThis.clearTimeout.bind(globalThis),
+          setInterval: globalThis.setInterval.bind(globalThis),
+          clearInterval: globalThis.clearInterval.bind(globalThis),
+          requestAnimationFrame: (cb: FrameRequestCallback) => {
+            const id = nextRafId++
+            pendingRafs.set(id, cb)
+            return id
+          },
+          cancelAnimationFrame: (id: number) => {
+            cancelledRafs.push(id)
+            pendingRafs.delete(id)
+          },
+          getComputedStyle: () => siblingComputedStyle
+        },
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          body: hostBody,
+          documentElement: hostBody,
+          get fullscreenElement() {
+            return fakeFullscreenElement
+          },
+          addEventListener() {},
+          removeEventListener() {},
+          createElement: (tag: string) => {
+            const node = createFakeDomNode(tag)
+            node.attachShadow = () => shadowRoot
+            node.getBoundingClientRect = () => ({
+              left: 0,
+              top: 0,
+              width: 240,
+              height: 38,
+              right: 240,
+              bottom: 38
+            })
+            return node
+          },
+          querySelector: (sel: string) => {
+            if (sel === ".bpx-player-control-bottom-right") return currentBar.controlRight
+            if (sel === ".bpx-player-container" || sel === "#bilibili-player") return playerContainer
+            return null
+          }
+        },
+        configurable: true
+      })
+
+      const ctrl = new BiliShotPlayerController()
+      const priv = ctrl as unknown as {
+        settings: { onboardingTipSeen: boolean }
+        onboardTipEl: Record<string, unknown> | null
+        onboardAnchorEl: Record<string, unknown> | null
+        onboardInitialDelayDone: boolean
+        ensureInjected: () => void
+        maybeShowOnboardingTip: (el: HTMLElement) => void
+        positionOnboardingTip: () => void
+        handleFullscreenChange: () => void
+        startDomObserver: () => void
+      }
+
+      // 1) Initial injection copies non-default sibling alignSelf/marginTop/marginBottom
+      priv.ensureInjected()
+      const wrap1 = currentBar.getInjected()!
+      const style1 = wrap1.style as Record<string, string>
+      expect(style1.alignSelf).toBe("flex-end")
+      expect(style1.marginTop).toBe("8px")
+      expect(style1.marginBottom).toBe("4px")
+
+      // When native sibling reverts to auto / 0px, stale inline styles MUST be cleared
+      siblingComputedStyle = {
+        height: "22px",
+        alignSelf: "auto",
+        marginTop: "0px",
+        marginBottom: "0px"
+      }
+      priv.ensureInjected()
+      expect(style1.alignSelf).toBe("")
+      expect(style1.marginTop).toBe("0px")
+      expect(style1.marginBottom).toBe("0px")
+
+      // Also verify fallback when native sibling disappears completely
+      siblingComputedStyle = {
+        height: "22px",
+        alignSelf: "flex-end",
+        marginTop: "6px",
+        marginBottom: "2px"
+      }
+      priv.ensureInjected()
+      expect(style1.alignSelf).toBe("flex-end")
+      currentBar.sibling.isConnected = false
+      priv.ensureInjected()
+      expect(style1.alignSelf).toBe("")
+      expect(style1.marginTop).toBe("0px")
+      expect(style1.marginBottom).toBe("0px")
+      currentBar.sibling.isConnected = true
+
+      // 2) Show onboarding tip, then simulate SPA replacing the bottom control bar DOM
+      priv.onboardInitialDelayDone = true
+      priv.maybeShowOnboardingTip(wrap1 as unknown as HTMLElement)
+      expect(priv.onboardTipEl).not.toBeNull()
+      expect(priv.onboardAnchorEl).toBe(wrap1)
+
+      // Detach old control bar (SPA replacement) and swap to fresh control bar
+      wrap1.isConnected = false
+      const oldDisconnects = resizeObserverDisconnectCount
+      priv.positionOnboardingTip()
+      // Disconnected anchor tears down tip & ResizeObserver WITHOUT persisting onboardingTipSeen!
+      expect(priv.onboardTipEl).toBeNull()
+      expect(priv.settings.onboardingTipSeen).toBe(false)
+      expect(resizeObserverDisconnectCount).toBeGreaterThan(oldDisconnects)
+
+      // Fresh control bar appears -> ensureInjected injects new wrap and schedules/re-shows unacknowledged tip
+      currentBar = makeControlBar(640, true)
+      priv.ensureInjected()
+      const wrap2 = currentBar.getInjected()!
+      expect(wrap2).not.toBe(wrap1)
+      // Simulate native <video> fullscreen while unacknowledged, then exit fullscreen -> tip recovers!
+      fakeFullscreenElement = { tagName: "VIDEO" }
+      priv.handleFullscreenChange()
+      expect(priv.onboardTipEl).toBeNull()
+      fakeFullscreenElement = null
+      // Clear pending timer and call handleFullscreenChange as if 80ms/600ms already passed while in fullscreen
+      const internalTimer = (ctrl as unknown as { onboardShowTimer: number | null }).onboardShowTimer
+      if (internalTimer !== null) {
+        clearTimeout(internalTimer)
+        ;(ctrl as unknown as { onboardShowTimer: number | null }).onboardShowTimer = null
+      }
+      priv.handleFullscreenChange()
+      expect(priv.onboardTipEl).not.toBeNull()
+      expect(priv.onboardAnchorEl).toBe(wrap2)
+
+      // 3) destroy() cancels queued MutationObserver rAF and prevents post-destroy re-injection
+      priv.startDomObserver()
+      expect(mutationCallback).not.toBeNull()
+      mutationCallback!([], {} as MutationObserver)
+      expect(pendingRafs.size).toBeGreaterThan(0)
+      const queuedIds = Array.from(pendingRafs.keys())
+      const ensureSpy = vi.spyOn(priv, "ensureInjected")
+      ctrl.destroy()
+      for (const id of queuedIds) {
+        expect(cancelledRafs).toContain(id)
+      }
+      expect(pendingRafs.size).toBe(0)
+      // Even if a stray mutation fires after destroy, no rAF is scheduled and ensureInjected is not called
+      mutationCallback!([], {} as MutationObserver)
+      expect(pendingRafs.size).toBe(0)
+      expect(ensureSpy).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
+      Object.defineProperty(globalThis, "MutationObserver", {
+        value: origMutationObserver,
+        configurable: true
+      })
+      Object.defineProperty(globalThis, "ResizeObserver", {
+        value: origResizeObserver,
+        configurable: true
+      })
+    }
   })
 })

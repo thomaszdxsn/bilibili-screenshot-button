@@ -60,32 +60,95 @@ export interface OnboardingTipPositionInput {
   viewport: { width: number; height: number }
 }
 
+export interface OnboardingTipBounds {
+  canFit: boolean
+  maxWidth: number
+  visLeft: number
+  visRight: number
+  minTop: number
+}
+
+const ONBOARD_TIP_EDGE_PX = 8
+const ONBOARD_TIP_DEFAULT_MAX_WIDTH = 290
+const ONBOARD_TIP_MIN_USABLE_WIDTH = 140
+
+/**
+ * Computes the visible horizontal intersection between the player container (when present)
+ * and the browser viewport, plus the constrained `maxWidth` for `.bs-onboard-tip`.
+ * When the visible intersection is narrower than `ONBOARD_TIP_MIN_USABLE_WIDTH + 2 * edge`,
+ * returns `canFit: false` so the tip defers instead of overflowing.
+ */
+export function computeOnboardingTipBounds(
+  containerRect:
+    | { left: number; top: number; right: number; width: number; height: number }
+    | null
+    | undefined,
+  viewport: { width: number; height: number }
+): OnboardingTipBounds {
+  const edge = ONBOARD_TIP_EDGE_PX
+  const hasValidContainer = Boolean(
+    containerRect && containerRect.width > 0 && containerRect.height > 0
+  )
+  const visLeft = hasValidContainer && containerRect ? Math.max(0, Math.ceil(containerRect.left)) : 0
+  const visRight =
+    hasValidContainer && containerRect
+      ? Math.min(viewport.width, Math.floor(containerRect.right))
+      : viewport.width
+  const availableWidth = visRight - visLeft - edge * 2
+  const minTop = Math.max(
+    edge,
+    hasValidContainer && containerRect ? Math.ceil(containerRect.top) + edge : edge
+  )
+
+  if (availableWidth < ONBOARD_TIP_MIN_USABLE_WIDTH) {
+    return {
+      canFit: false,
+      maxWidth: 0,
+      visLeft,
+      visRight,
+      minTop
+    }
+  }
+
+  return {
+    canFit: true,
+    maxWidth: Math.min(ONBOARD_TIP_DEFAULT_MAX_WIDTH, Math.floor(availableWidth)),
+    visLeft,
+    visRight,
+    minTop
+  }
+}
+
 /**
  * Computes fixed coordinates for `.bs-onboard-tip` centered directly above `anchorRect`
- * while staying clamped inside BOTH the player container and the browser viewport.
+ * while staying clamped inside the visible intersection of BOTH the player container
+ * and the browser viewport.
  */
 export function computeOnboardingTipPosition(
   input: OnboardingTipPositionInput
-): { left: number; top: number } {
-  const edge = 8
+): { left: number; top: number; maxWidth: number; canFit: boolean } {
+  const edge = ONBOARD_TIP_EDGE_PX
   const gap = 10
-  const tipW = input.tipSize.width > 0 ? input.tipSize.width : 260
+  const bounds = computeOnboardingTipBounds(input.containerRect, input.viewport)
+  const rawTipW = input.tipSize.width > 0 ? input.tipSize.width : 260
   const tipH = input.tipSize.height > 0 ? input.tipSize.height : 38
-  const c = input.containerRect
-  const hasContainer = Boolean(c && c.width > tipW + edge * 2 && c.height > 0)
 
-  const minLeft = Math.max(edge, hasContainer && c ? Math.ceil(c.left) + edge : edge)
-  const viewportMaxLeft = Math.max(edge, input.viewport.width - tipW - edge)
-  const containerMaxLeft =
-    hasContainer && c ? Math.max(minLeft, Math.floor(c.right) - tipW - edge) : viewportMaxLeft
-  const maxLeft = Math.max(minLeft, Math.min(viewportMaxLeft, containerMaxLeft))
+  if (!bounds.canFit) {
+    return {
+      left: bounds.visLeft + edge,
+      top: Math.round(Math.max(bounds.minTop, input.anchorRect.top - tipH - gap)),
+      maxWidth: 0,
+      canFit: false
+    }
+  }
 
-  const desiredLeft = input.anchorRect.left + input.anchorRect.width / 2 - tipW / 2
+  const effectiveTipW = Math.min(rawTipW, bounds.maxWidth)
+  const minLeft = bounds.visLeft + edge
+  const maxLeft = Math.max(minLeft, bounds.visRight - effectiveTipW - edge)
+  const desiredLeft = input.anchorRect.left + input.anchorRect.width / 2 - effectiveTipW / 2
   const left = Math.round(Math.max(minLeft, Math.min(maxLeft, desiredLeft)))
-
-  const minTop = Math.max(edge, hasContainer && c ? Math.ceil(c.top) + edge : edge)
-  const top = Math.round(Math.max(minTop, input.anchorRect.top - tipH - gap))
-  return { left, top }
+  const top = Math.round(Math.max(bounds.minTop, input.anchorRect.top - tipH - gap))
+  return { left, top, maxWidth: bounds.maxWidth, canFit: true }
 }
 
 /**
@@ -131,6 +194,7 @@ export class BiliShotPlayerController {
   private onboardTipEl: HTMLDivElement | null = null
   private onboardAnchorEl: HTMLElement | null = null
   private onboardShowTimer: number | null = null
+  private onboardInitialDelayDone = false
   private onboardRafId: number | null = null
   private onboardPollTimer: number | null = null
   private onboardResizeObserver: ResizeObserver | null = null
@@ -151,7 +215,9 @@ export class BiliShotPlayerController {
     options?: ToastOptions
   }> = []
 
+  private destroyed = false
   private observer: MutationObserver | null = null
+  private domObserverRafId: number | null = null
   private unsubscribeSettings: (() => void) | null = null
   private routePollTimer: number | null = null
 
@@ -207,12 +273,17 @@ export class BiliShotPlayerController {
 
   public async init(): Promise<void> {
     this.settings = await loadSettings()
+    if (this.destroyed) return
     this.stitchController.applyPersistedDefaults(this.settings)
 
     this.unsubscribeSettings = subscribeSettings((next) => {
+      if (this.destroyed) return
       this.settings = next
       this.stitchController.applyPersistedDefaults(next)
       this.syncCameraButtonLabels()
+      if (next.onboardingTipSeen && (this.onboardTipEl || this.onboardShowTimer !== null)) {
+        this.teardownOnboardingTipUi()
+      }
       if (this.microMenuEl) {
         this.renderMicroMenuContent()
       }
@@ -476,12 +547,20 @@ export class BiliShotPlayerController {
   }
 
   private startDomObserver(): void {
-    let scheduled = false
+    if (this.destroyed) return
     const scheduleCheck = () => {
-      if (scheduled) return
-      scheduled = true
-      window.requestAnimationFrame(() => {
-        scheduled = false
+      if (this.destroyed || this.domObserverRafId !== null) return
+      if (typeof window.requestAnimationFrame !== "function") {
+        this.ensureInjected()
+        this.checkRouteChange()
+        if (this.onboardTipEl) {
+          this.positionOnboardingTip()
+        }
+        return
+      }
+      this.domObserverRafId = window.requestAnimationFrame(() => {
+        this.domObserverRafId = null
+        if (this.destroyed) return
         this.ensureInjected()
         this.checkRouteChange()
         if (this.onboardTipEl) {
@@ -498,12 +577,14 @@ export class BiliShotPlayerController {
     }
 
     this.routePollTimer = window.setInterval(() => {
+      if (this.destroyed) return
       this.checkRouteChange()
       this.ensureInjected()
     }, 1500)
   }
 
   private checkRouteChange(): void {
+    if (this.destroyed) return
     const nextKey = getVideoKeyFromUrl(window.location.href)
     if (nextKey === this.currentVideoKey) return
 
@@ -553,8 +634,22 @@ export class BiliShotPlayerController {
     }
   }
 
+  /**
+   * Tears down onboarding tip DOM and observers/timers WITHOUT persisting `onboardingTipSeen = true`.
+   * Used when the control bar anchor is replaced during SPA transitions or during `destroy()`.
+   */
+  private teardownOnboardingTipUi(): void {
+    this.detachOnboardingTipObservers()
+    if (this.onboardTipEl) {
+      this.onboardTipEl.remove()
+      this.onboardTipEl = null
+    }
+    this.onboardAnchorEl = null
+  }
+
   private attachOnboardingTipObservers(anchorEl: HTMLElement): void {
     this.detachOnboardingTipObservers()
+    if (this.destroyed) return
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", this.onOnboardLayoutBound, { passive: true })
       window.addEventListener("scroll", this.onOnboardLayoutBound, { passive: true, capture: true })
@@ -577,8 +672,8 @@ export class BiliShotPlayerController {
     }
     // Lightweight guard while tip is shown so pure horizontal flex shifts (no size change) converge immediately
     this.onboardPollTimer = window.setInterval(() => {
-      if (!this.onboardTipEl || !this.onboardTipEl.isConnected) {
-        this.detachOnboardingTipObservers()
+      if (this.destroyed || !this.onboardTipEl || !this.onboardTipEl.isConnected) {
+        this.teardownOnboardingTipUi()
         return
       }
       this.positionOnboardingTip()
@@ -586,7 +681,7 @@ export class BiliShotPlayerController {
   }
 
   private scheduleOnboardingTipPosition(): void {
-    if (!this.onboardTipEl) return
+    if (this.destroyed || !this.onboardTipEl) return
     if (this.onboardRafId !== null) return
     if (typeof window.requestAnimationFrame !== "function") {
       this.positionOnboardingTip()
@@ -594,16 +689,27 @@ export class BiliShotPlayerController {
     }
     this.onboardRafId = window.requestAnimationFrame(() => {
       this.onboardRafId = null
+      if (this.destroyed) return
       this.positionOnboardingTip()
     })
   }
 
   private positionOnboardingTip(anchorEl: HTMLElement | null = this.onboardAnchorEl): void {
+    if (this.destroyed) return
     const tip = this.onboardTipEl
-    if (!tip || !tip.isConnected) return
+    if (!tip || !tip.isConnected) {
+      if (tip || this.onboardAnchorEl || this.onboardPollTimer !== null || this.onboardResizeObserver) {
+        this.teardownOnboardingTipUi()
+      }
+      return
+    }
+    if (!anchorEl || !anchorEl.isConnected) {
+      // Anchor was removed (e.g. SPA control-bar replacement): tear down UI & observers
+      // without marking onboardingTipSeen so the new control bar can re-show the tip cleanly.
+      this.teardownOnboardingTipUi()
+      return
+    }
     if (
-      !anchorEl ||
-      !anchorEl.isConnected ||
       this.isNativeVideoFullscreen() ||
       (this.microMenuEl && this.microMenuEl.isConnected)
     ) {
@@ -617,31 +723,39 @@ export class BiliShotPlayerController {
       return
     }
 
-    tip.hidden = false
-    const tipRect = tip.getBoundingClientRect()
     const container = this.findPlayerContainer()
     const cRect =
       container && container !== document.body && typeof container.getBoundingClientRect === "function"
         ? container.getBoundingClientRect()
         : null
+    const viewport = { width: window.innerWidth, height: window.innerHeight }
+    const bounds = computeOnboardingTipBounds(cRect, viewport)
+    if (!bounds.canFit) {
+      tip.hidden = true
+      return
+    }
+
+    // Apply constrained maxWidth FIRST so text wraps inside narrow players before measuring final size
+    tip.style.maxWidth = `${bounds.maxWidth}px`
+    tip.hidden = false
+    const tipRect = tip.getBoundingClientRect()
 
     const pos = computeOnboardingTipPosition({
       anchorRect: rect,
       tipSize: { width: tipRect.width || 260, height: tipRect.height || 38 },
       containerRect: cRect,
-      viewport: { width: window.innerWidth, height: window.innerHeight }
+      viewport
     })
+    if (!pos.canFit) {
+      tip.hidden = true
+      return
+    }
     tip.style.left = `${pos.left}px`
     tip.style.top = `${pos.top}px`
   }
 
   private dismissOnboardingTip(): void {
-    this.detachOnboardingTipObservers()
-    if (this.onboardTipEl) {
-      this.onboardTipEl.remove()
-      this.onboardTipEl = null
-    }
-    this.onboardAnchorEl = null
+    this.teardownOnboardingTipUi()
     if (!this.settings.onboardingTipSeen) {
       this.settings.onboardingTipSeen = true
       void saveSettings({ onboardingTipSeen: true })
@@ -649,8 +763,15 @@ export class BiliShotPlayerController {
   }
 
   private maybeShowOnboardingTip(anchorEl: HTMLElement): void {
-    if (this.settings.onboardingTipSeen || this.onboardTipEl || this.isNativeVideoFullscreen()) {
+    if (this.destroyed || this.settings.onboardingTipSeen || this.isNativeVideoFullscreen()) {
       return
+    }
+    if (this.onboardTipEl) {
+      if (this.onboardTipEl.isConnected && this.onboardAnchorEl === anchorEl && anchorEl.isConnected) {
+        this.positionOnboardingTip(anchorEl)
+        return
+      }
+      this.teardownOnboardingTipUi()
     }
     if (!anchorEl.isConnected) return
     const rect = anchorEl.getBoundingClientRect()
@@ -680,8 +801,10 @@ export class BiliShotPlayerController {
     this.onboardAnchorEl = anchorEl
 
     this.positionOnboardingTip(anchorEl)
-    this.attachOnboardingTipObservers(anchorEl)
-    this.scheduleOnboardingTipPosition()
+    if (this.onboardTipEl === tip && tip.isConnected) {
+      this.attachOnboardingTipObservers(anchorEl)
+      this.scheduleOnboardingTipPosition()
+    }
   }
 
   private syncSplitButtonAlignment(
@@ -729,27 +852,43 @@ export class BiliShotPlayerController {
     wrap.style.minWidth = "44px"
     wrap.style.verticalAlign = "middle"
 
+    // Always overwrite/clear alignment & vertical margins so stale offsets never linger
+    // when native siblings revert to auto/0px or disappear.
+    let nextAlignSelf = ""
+    let nextMarginTop = "0px"
+    let nextMarginBottom = "0px"
+
     if (refSibling && typeof window.getComputedStyle === "function") {
       const sibStyle = window.getComputedStyle(refSibling)
       if (sibStyle.alignSelf && sibStyle.alignSelf !== "auto") {
-        wrap.style.alignSelf = sibStyle.alignSelf
+        nextAlignSelf = sibStyle.alignSelf
       }
       if (sibStyle.marginTop && sibStyle.marginTop !== "0px") {
-        wrap.style.marginTop = sibStyle.marginTop
+        nextMarginTop = sibStyle.marginTop
       }
       if (sibStyle.marginBottom && sibStyle.marginBottom !== "0px") {
-        wrap.style.marginBottom = sibStyle.marginBottom
+        nextMarginBottom = sibStyle.marginBottom
       }
     }
+
+    wrap.style.alignSelf = nextAlignSelf
+    wrap.style.marginTop = nextMarginTop
+    wrap.style.marginBottom = nextMarginBottom
   }
 
   private ensureInjected(): void {
+    if (this.destroyed) return
     this.attachVideoLifecycleListeners()
 
     const controlRight = document.querySelector<HTMLElement>(
       ".bpx-player-control-bottom-right"
     )
-    if (!controlRight) return
+    if (!controlRight) {
+      if (this.onboardAnchorEl && !this.onboardAnchorEl.isConnected) {
+        this.teardownOnboardingTipUi()
+      }
+      return
+    }
 
     if (this.overlayHost && !this.overlayHost.isConnected) {
       this.ensureOverlayRoot()
@@ -757,8 +896,27 @@ export class BiliShotPlayerController {
 
     const existing = controlRight.querySelector<HTMLElement>(`[${CONTROL_BTN_ATTR}="1"]`)
     if (existing) {
+      this.splitWrapEl = existing as HTMLDivElement
       this.syncSplitButtonAlignment(existing, controlRight)
+      if (this.onboardTipEl && this.onboardAnchorEl !== existing) {
+        this.teardownOnboardingTipUi()
+      }
+      if (
+        !this.settings.onboardingTipSeen &&
+        !this.onboardTipEl &&
+        this.onboardShowTimer === null &&
+        this.onboardInitialDelayDone &&
+        !this.isNativeVideoFullscreen()
+      ) {
+        this.maybeShowOnboardingTip(existing)
+      } else if (this.onboardTipEl) {
+        this.positionOnboardingTip(existing)
+      }
       return
+    }
+
+    if (this.onboardTipEl || this.onboardAnchorEl) {
+      this.teardownOnboardingTipUi()
     }
 
     const wrap = document.createElement("div")
@@ -770,7 +928,10 @@ export class BiliShotPlayerController {
     wrap.style.minWidth = "44px"
     wrap.style.height = "22px"
     wrap.style.lineHeight = "22px"
-    wrap.style.margin = "0 2px"
+    wrap.style.marginTop = "0px"
+    wrap.style.marginRight = "2px"
+    wrap.style.marginBottom = "0px"
+    wrap.style.marginLeft = "2px"
 
     const camBtn = document.createElement("button")
     camBtn.type = "button"
@@ -903,16 +1064,21 @@ export class BiliShotPlayerController {
 
     this.syncSplitButtonAlignment(wrap, controlRight)
 
-    if (this.onboardShowTimer !== null) {
-      window.clearTimeout(this.onboardShowTimer)
-    }
-    this.onboardShowTimer = window.setTimeout(() => {
-      this.onboardShowTimer = null
-      if (wrap.isConnected) {
-        this.syncSplitButtonAlignment(wrap, controlRight)
-        this.maybeShowOnboardingTip(wrap)
+    if (!this.settings.onboardingTipSeen) {
+      if (this.onboardShowTimer !== null) {
+        window.clearTimeout(this.onboardShowTimer)
       }
-    }, 600)
+      const delayMs = this.onboardInitialDelayDone ? 80 : 600
+      this.onboardShowTimer = window.setTimeout(() => {
+        this.onboardShowTimer = null
+        if (this.destroyed) return
+        this.onboardInitialDelayDone = true
+        if (wrap.isConnected) {
+          this.syncSplitButtonAlignment(wrap, controlRight)
+          this.maybeShowOnboardingTip(wrap)
+        }
+      }, delayMs)
+    }
   }
 
   private cancelMenuOpen(): void {
@@ -1494,12 +1660,25 @@ export class BiliShotPlayerController {
   }
 
   private handleFullscreenChange(): void {
+    if (this.destroyed) return
     this.closeMicroMenu(false)
     if (this.overlayHost) {
       this.ensureOverlayRoot()
     }
     this.syncSplitButtonAlignment()
-    this.scheduleOnboardingTipPosition()
+    if (
+      !this.isNativeVideoFullscreen() &&
+      !this.settings.onboardingTipSeen &&
+      !this.onboardTipEl &&
+      this.onboardShowTimer === null &&
+      this.onboardInitialDelayDone &&
+      this.splitWrapEl &&
+      this.splitWrapEl.isConnected
+    ) {
+      this.maybeShowOnboardingTip(this.splitWrapEl)
+    } else {
+      this.scheduleOnboardingTipPosition()
+    }
     // Flush any queued toasts once exiting native <video> fullscreen
     if (!this.isNativeVideoFullscreen() && this.pendingNativeFsToasts.length > 0) {
       const queued = [...this.pendingNativeFsToasts]
@@ -1594,6 +1773,11 @@ export class BiliShotPlayerController {
   }
 
   public destroy(): void {
+    this.destroyed = true
+    if (this.domObserverRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.domObserverRafId)
+      this.domObserverRafId = null
+    }
     window.removeEventListener("popstate", this.onRouteEventBound)
     window.removeEventListener("hashchange", this.onRouteEventBound)
     document.removeEventListener("fullscreenchange", this.onFullscreenChangeBound)
@@ -1608,16 +1792,14 @@ export class BiliShotPlayerController {
     }
 
     this.observer?.disconnect()
+    this.observer = null
     this.unsubscribeSettings?.()
     if (this.routePollTimer !== null) {
       window.clearInterval(this.routePollTimer)
       this.routePollTimer = null
     }
     this.closeMicroMenu(false)
-    this.detachOnboardingTipObservers()
-    this.onboardTipEl?.remove()
-    this.onboardTipEl = null
-    this.onboardAnchorEl = null
+    this.teardownOnboardingTipUi()
     this.settingsModalEl?.remove()
     this.stitchController.destroy()
     this.clipController.destroy()
