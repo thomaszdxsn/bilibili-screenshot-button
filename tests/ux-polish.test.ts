@@ -2,6 +2,10 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { OVERLAY_SHADOW_CSS } from "../src/content/player/overlay-styles"
+import {
+  computeOnboardingTipPosition,
+  resolveControlButtonHeight
+} from "../src/content/player/player-controller"
 import { formatClipInputTime, parseDisplayTime } from "../src/core/exporter"
 import { resolvePlayerSubtitleRoot } from "../src/core/frame-capturer"
 import {
@@ -472,5 +476,47 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
       Object.defineProperty(globalThis, "window", { value: origWindow, configurable: true })
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true })
     }
+  })
+
+  it("Real Bilibili UI polish: matches 22px native control button height and keeps onboarding tip centered above anchor inside player bounds", () => {
+    // Issue 2: Match Bilibili's 22px native .bpx-player-ctrl-btn inside 35px .bpx-player-control-bottom-right
+    expect(resolveControlButtonHeight([22, 22, 22])).toBe(22)
+    expect(resolveControlButtonHeight([0, Number.NaN, 24])).toBe(24)
+    expect(resolveControlButtonHeight([0, 6, 80])).toBe(22)
+    expect(resolveControlButtonHeight([])).toBe(22)
+
+    const playerRect = { left: 41, top: 168, right: 968, width: 927, height: 567 }
+    const tipSize = { width: 285, height: 38 }
+    const viewport = { width: 1440, height: 900 }
+
+    // Issue 1 (settled): button at x=614..658 -> tip centered directly over button, strictly inside player
+    const settled = computeOnboardingTipPosition({
+      anchorRect: { left: 614, top: 654, width: 44, height: 22 },
+      tipSize,
+      containerRect: playerRect,
+      viewport
+    })
+    expect(settled.left).toBe(Math.round(614 + 22 - 285 / 2))
+    expect(settled.top).toBe(654 - 38 - 10)
+    expect(settled.left).toBeGreaterThanOrEqual(playerRect.left + 8)
+    expect(settled.left + tipSize.width).toBeLessThanOrEqual(playerRect.right - 8)
+
+    // Issue 1 (early pre-reflow left edge): NEVER overhangs outside player left border (41px)
+    const earlyLeft = computeOnboardingTipPosition({
+      anchorRect: { left: 45, top: 654, width: 44, height: 22 },
+      tipSize,
+      containerRect: playerRect,
+      viewport
+    })
+    expect(earlyLeft.left).toBe(playerRect.left + 8)
+
+    // Issue 1 (right edge): clamped inside player right border
+    const nearRight = computeOnboardingTipPosition({
+      anchorRect: { left: 910, top: 654, width: 44, height: 22 },
+      tipSize,
+      containerRect: playerRect,
+      viewport
+    })
+    expect(nearRight.left + tipSize.width).toBeLessThanOrEqual(playerRect.right - 8)
   })
 })
