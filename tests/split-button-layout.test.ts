@@ -167,13 +167,62 @@ type ChromeEvalResult = {
   tipPresent: boolean
   menuPresent: boolean
   menuBridgeHeight: string
+  menuBridgeBottom: string
   menuItemCount: number
   children: string[]
   afterVolumeRemovedNext: string
   afterSettingRemovedNext: string
 }
 
-async function runChromeEvaluate(chromePath: string, expression: string): Promise<ChromeEvalResult> {
+type HitInfo = {
+  id: string
+  className: string
+  camHit: boolean
+  moreHit: boolean
+  hostHit: boolean
+}
+
+type Box = {
+  x: number
+  y: number
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
+type MouseProbe = {
+  cam: Box
+  more: Box
+  wrap: Box
+  menu: Box | null
+  menuOpen: boolean
+  menuPinned: boolean
+  camClicks: number
+  camCenterHit: HitInfo
+  moreCenterHit: HitInfo
+  gapHit: HitInfo
+  bridgeH: string
+  bridgeBottom: string
+  gapX: number
+  gapY: number
+}
+
+type ChromeSessionApi = {
+  evaluate: <T>(expression: string) => Promise<T>
+  mouseMove: (x: number, y: number) => Promise<void>
+  mouseClick: (x: number, y: number) => Promise<void>
+}
+
+function delay(ms: number): Promise<void> {
+  // Real Chromium 220ms hover-open / 260ms mouseleave timers; fake timers cannot drive CDP.
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function withChromeSession<T>(
+  chromePath: string,
+  fn: (api: ChromeSessionApi) => Promise<T>
+): Promise<T> {
   const userData = mkdtempSync(join(tmpdir(), "bilishot-split-e2e-"))
   const proc = spawn(
     chromePath,
@@ -273,19 +322,49 @@ async function runChromeEvaluate(chromePath: string, expression: string): Promis
       sessionId
     )
 
-    const evalOut = await cdp(
-      "Runtime.evaluate",
-      { awaitPromise: true, returnByValue: true, expression },
-      sessionId
-    )
-    if (evalOut.exceptionDetails) {
-      throw new Error(`Chrome evaluate failed: ${JSON.stringify(evalOut.exceptionDetails)}`)
+    const evaluate = async <T>(expression: string): Promise<T> => {
+      const evalOut = await cdp(
+        "Runtime.evaluate",
+        { awaitPromise: true, returnByValue: true, expression },
+        sessionId
+      )
+      if (evalOut.exceptionDetails) {
+        throw new Error(`Chrome evaluate failed: ${JSON.stringify(evalOut.exceptionDetails)}`)
+      }
+      const remote = evalOut.result as { value?: T }
+      if (remote.value === undefined) {
+        throw new Error(`Chrome evaluate returned empty: ${JSON.stringify(evalOut)}`)
+      }
+      return remote.value
     }
-    const remote = evalOut.result as { value?: ChromeEvalResult }
-    if (!remote.value) {
-      throw new Error(`Chrome evaluate returned empty: ${JSON.stringify(evalOut)}`)
+
+    const mouseMove = async (x: number, y: number) => {
+      const px = Math.round(x)
+      const py = Math.round(y)
+      await cdp(
+        "Input.dispatchMouseEvent",
+        { type: "mouseMoved", x: px, y: py },
+        sessionId
+      )
     }
-    return remote.value
+
+    const mouseClick = async (x: number, y: number) => {
+      const px = Math.round(x)
+      const py = Math.round(y)
+      await mouseMove(px, py)
+      await cdp(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: px, y: py, button: "left", clickCount: 1 },
+        sessionId
+      )
+      await cdp(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x: px, y: py, button: "left", clickCount: 1 },
+        sessionId
+      )
+    }
+
+    return await fn({ evaluate, mouseMove, mouseClick })
   } finally {
     if (proc.exitCode === null) {
       proc.kill("SIGKILL")
@@ -297,6 +376,10 @@ async function runChromeEvaluate(chromePath: string, expression: string): Promis
       // profile lock
     }
   }
+}
+
+async function runChromeEvaluate(chromePath: string, expression: string): Promise<ChromeEvalResult> {
+  return withChromeSession(chromePath, (api) => api.evaluate<ChromeEvalResult>(expression))
 }
 
 describe("Real Chromium control-bar insertion, gap, alignment, menu & onboarding", () => {
@@ -387,6 +470,7 @@ function paintedPathEdge(el: HTMLElement, side: "left" | "right"): number {
     tipPresent,
     menuPresent: Boolean(menu),
     menuBridgeHeight: menu ? getComputedStyle(menu, "::after").height : "",
+    menuBridgeBottom: menu ? getComputedStyle(menu, "::after").bottom : "",
     menuItemCount: menu ? menu.querySelectorAll(".bs-menu-item").length : 0,
     children: [...(document.getElementById("bar") as HTMLElement).children].map((el) => el.className)
   };
@@ -439,10 +523,164 @@ function paintedPathEdge(el: HTMLElement, side: "left" | "right"): number {
     expect(result.tipPresent).toBe(true)
     expect(result.menuPresent).toBe(true)
     expect(result.menuItemCount).toBeGreaterThanOrEqual(3)
-    expect(result.menuBridgeHeight).toBe("18px")
+    expect(result.menuBridgeHeight).toBe("6px")
+    expect(result.menuBridgeBottom).toBe("-5px")
     expect(result.afterVolumeRemovedNext).toContain("bpx-player-ctrl-setting")
     expect(result.afterSettingRemovedNext).toContain("bpx-player-ctrl-quality")
     expect(result.children.some((c) => c.includes("bpx-player-ctrl-bilishot-split"))).toBe(true)
+  }, 45_000)
+
+  it("keeps camera/chevron centers clickable under the hover bridge via real CDP mouse events", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+type HarnessCtrl = {
+  triggerDefaultAction: () => void
+  openMicroMenu: (el: HTMLElement, opts: { pinned: boolean; byKeyboard: boolean }) => void
+  positionMicroMenu: (el: HTMLElement) => void
+  menuPinnedOpen: boolean
+  splitWrapEl: HTMLElement | null
+};
+function boxOf(el: HTMLElement) {
+  const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+}
+function hitAt(x: number, y: number) {
+  const el = document.elementFromPoint(x, y) as Element | null;
+  const host = document.getElementById("bilishot-overlay-host");
+  return {
+    id: el && "id" in el ? String((el as HTMLElement).id || "") : "",
+    className: el && typeof (el as HTMLElement).className === "string" ? (el as HTMLElement).className : "",
+    camHit: Boolean(el?.closest?.(".bpx-player-ctrl-bilishot-cam")),
+    moreHit: Boolean(el?.closest?.(".bpx-player-ctrl-bilishot-more")),
+    hostHit: el === host || el?.id === "bilishot-overlay-host"
+  };
+}
+(window as unknown as { __setup: () => Promise<boolean>; __state: () => unknown; __clampMenu: () => unknown }).__setup = async () => {
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as HarnessCtrl;
+  (window as unknown as { __priv: HarnessCtrl; __camClicks: number }).__priv = priv;
+  (window as unknown as { __camClicks: number }).__camClicks = 0;
+  priv.triggerDefaultAction = () => {
+    (window as unknown as { __camClicks: number }).__camClicks += 1;
+  };
+  await ctrl.init();
+  return true;
+};
+(window as unknown as { __state: () => unknown }).__state = () => {
+  const priv = (window as unknown as { __priv: HarnessCtrl }).__priv;
+  const cam = document.querySelector(".bpx-player-ctrl-bilishot-cam") as HTMLElement;
+  const more = document.querySelector(".bpx-player-ctrl-bilishot-more") as HTMLElement;
+  const wrap = document.querySelector(".bpx-player-ctrl-bilishot-split") as HTMLElement;
+  const host = document.getElementById("bilishot-overlay-host");
+  const menu = host?.shadowRoot?.querySelector(".bs-micro-menu") as HTMLElement | null;
+  const camBox = boxOf(cam);
+  const moreBox = boxOf(more);
+  const wrapBox = boxOf(wrap);
+  const menuBox = menu ? boxOf(menu) : null;
+  const gapX = wrapBox.x;
+  const gapY = menuBox ? (menuBox.bottom + wrapBox.top) / 2 : wrapBox.top - 2;
+  return {
+    cam: camBox,
+    more: moreBox,
+    wrap: wrapBox,
+    menu: menuBox,
+    menuOpen: Boolean(menu),
+    menuPinned: Boolean(priv.menuPinnedOpen),
+    camClicks: (window as unknown as { __camClicks: number }).__camClicks,
+    camCenterHit: hitAt(camBox.x, camBox.y),
+    moreCenterHit: hitAt(moreBox.x, moreBox.y),
+    gapHit: hitAt(gapX, gapY),
+    bridgeH: menu ? getComputedStyle(menu, "::after").height : "",
+    bridgeBottom: menu ? getComputedStyle(menu, "::after").bottom : "",
+    gapX,
+    gapY
+  };
+};
+(window as unknown as { __clampMenu: () => unknown }).__clampMenu = () => {
+  const priv = (window as unknown as { __priv: HarnessCtrl }).__priv;
+  const wrap = document.querySelector(".bpx-player-ctrl-bilishot-split") as HTMLElement;
+  wrap.style.position = "fixed";
+  wrap.style.top = "16px";
+  wrap.style.left = "80px";
+  wrap.style.zIndex = "10";
+  priv.openMicroMenu(wrap, { pinned: true, byKeyboard: false });
+  return (window as unknown as { __state: () => unknown }).__state();
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    await withChromeSession(chromePath, async (api) => {
+      await api.evaluate(`${iife.outputFiles[0].text}\ntrue`)
+      await api.evaluate("window.__setup()")
+
+      let probe = await api.evaluate<MouseProbe>("window.__state()")
+      await api.mouseMove(probe.cam.x, probe.cam.y)
+      await delay(280)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(true)
+      expect(probe.bridgeH).toBe("6px")
+      expect(probe.camCenterHit.hostHit).toBe(false)
+      expect(probe.camCenterHit.camHit).toBe(true)
+      expect(probe.camCenterHit.id).not.toBe("bilishot-overlay-host")
+
+      await api.mouseClick(probe.cam.x, probe.cam.y)
+      await delay(40)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.camClicks).toBe(1)
+
+      await api.mouseClick(probe.more.x, probe.more.y)
+      await delay(40)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(true)
+      expect(probe.menuPinned).toBe(true)
+      expect(probe.moreCenterHit.moreHit).toBe(true)
+      expect(probe.moreCenterHit.hostHit).toBe(false)
+      expect(probe.camClicks).toBe(1)
+
+      await api.mouseClick(probe.more.x, probe.more.y)
+      await delay(40)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(false)
+      expect(probe.camClicks).toBe(1)
+
+      await api.mouseMove(4, 4)
+      await delay(40)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      await api.mouseMove(probe.wrap.x, probe.wrap.y)
+      await delay(280)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(true)
+      expect(probe.menuPinned).toBe(false)
+
+      await api.mouseMove(probe.gapX, probe.gapY)
+      await delay(320)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(true)
+
+      if (!probe.menu) throw new Error("micro menu missing while crossing the gap")
+      await api.mouseMove(probe.menu.x, probe.menu.y)
+      await delay(320)
+      probe = await api.evaluate<MouseProbe>("window.__state()")
+      expect(probe.menuOpen).toBe(true)
+
+      const clamped = await api.evaluate<MouseProbe>("window.__clampMenu()")
+      expect(clamped.bridgeH).toBe("0px")
+    })
   }, 45_000)
 })
 

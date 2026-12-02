@@ -1191,10 +1191,20 @@ export class BiliShotPlayerController {
       12,
       Math.min(window.innerWidth - menuW - 12, btnRect.left + btnRect.width / 2 - menuW / 2)
     )
-    // Only 4px gap, fully covered by `.bs-micro-menu::after` 18px hover bridge -> zero dead zone!
+    // 4px gap: hover bridge is 1px into the menu + gap + 1px onto the button top (6px / -5px).
     const top = Math.max(12, btnRect.top - menuH - 4)
     this.microMenuEl.style.left = `${left}px`
     this.microMenuEl.style.top = `${top}px`
+
+    const menuBottom = this.microMenuEl.getBoundingClientRect().bottom
+    const gap = Math.max(0, Math.round(btnRect.top - menuBottom))
+    if (gap <= 0) {
+      this.microMenuEl.style.setProperty("--bs-menu-bridge-h", "0px")
+      this.microMenuEl.style.setProperty("--bs-menu-bridge-bottom", "0px")
+    } else {
+      this.microMenuEl.style.setProperty("--bs-menu-bridge-h", `${gap + 2}px`)
+      this.microMenuEl.style.setProperty("--bs-menu-bridge-bottom", `-${gap + 1}px`)
+    }
   }
 
   private renderMicroMenuContent(): void {
