@@ -30,12 +30,14 @@ function setStatusPill(message: string, isError = false, transient = false): voi
     window.clearTimeout(savedTimer)
     savedTimer = null
   }
-  if (transient) {
+  // P2-R5-2: NEVER auto-revert an error state back to green "Auto-saved"!
+  // Only successful transient saves settle back to "Auto-saved"; errors persist until a real save succeeds.
+  if (transient && !isError) {
     savedTimer = window.setTimeout(() => {
       const locale = getUiLocale()
       pill.classList.remove("error")
       pill.textContent = t("已自动保存", "Auto-saved", locale)
-    }, isError ? 2600 : 1400)
+    }, 1400)
   }
 }
 
@@ -259,59 +261,80 @@ async function initPopup(): Promise<void> {
 
   applyToDom(settings, !windowThemeLocked)
 
-  // P2-R4-2: Field-diff subscription — when this window revealed under fallback theme lock,
-  // an unrelated write (e.g. shortcutsEnabled) MUST only update the changed field(s) and NEVER
-  // break the window theme lock or flip unrelated controls!
+  // P2-R5-2: Maintain authoritative `confirmedSettings` separately from optimistic UI display `settings`.
+  // Rollbacks ALWAYS restore from `confirmedSettings`, never from an earlier unconfirmed optimistic click!
+  let confirmedSettings: BiliShotSettings = { ...settings }
+  const inFlightByField = new Map<keyof BiliShotSettings, number>()
+  let nextWriteSeq = 1
+
+  // P2-R4-2 & P1-R5-1: Field-diff subscription — sync confirmed values from real storage commits
+  // (including late timed-out commits or cross-window writes) while preserving this window's theme lock!
   subscribeSettings((live, changedKeys) => {
-    if (windowThemeLocked) {
-      if (changedKeys.length === 0) return
-      const next = { ...settings }
-      let changedTheme = false
-      for (const k of changedKeys) {
-        if (k === "themeMode") {
-          changedTheme = true
-        }
-        ;(next as Record<string, unknown>)[k] = live[k]
+    if (changedKeys.length === 0) return
+    let changedTheme = false
+    const nextConfirmed = { ...confirmedSettings }
+    const nextDisplay = { ...settings }
+
+    for (const k of changedKeys) {
+      ;(nextConfirmed as Record<string, unknown>)[k] = live[k]
+      if (k === "themeMode") {
+        changedTheme = true
       }
-      settings = next
+      // Only update display if no newer local write is still in-flight for this field
+      if (!inFlightByField.has(k)) {
+        ;(nextDisplay as Record<string, unknown>)[k] = live[k]
+      }
+    }
+
+    confirmedSettings = nextConfirmed
+    if (windowThemeLocked) {
       if (changedTheme) {
         windowThemeLocked = false
         if (bootstrap) {
           bootstrap.lockedThemeMode = live.themeMode
         }
+      } else {
+        // Keep window's locked visible theme intact on unrelated field updates!
+        nextDisplay.themeMode = settings.themeMode
       }
+      settings = nextDisplay
       applyToDom(settings, changedTheme)
       return
     }
-    settings = live
-    applyToDom(settings, true)
-  })
 
-  // Track per-field write sequence so failed writes accurately roll back only stale pending values
-  const fieldWriteSeq: Partial<Record<keyof BiliShotSettings, number>> = {}
-  let nextWriteSeq = 1
+    settings = nextDisplay
+    applyToDom(settings, changedTheme)
+  })
 
   const persist = async (patch: Partial<BiliShotSettings>) => {
     const locale = getUiLocale()
     const keys = Object.keys(patch) as Array<keyof BiliShotSettings>
     const seq = nextWriteSeq++
-    const prevSnapshot: Partial<BiliShotSettings> = {}
     for (const k of keys) {
-      ;(prevSnapshot as Record<string, unknown>)[k] = settings[k]
-      fieldWriteSeq[k] = seq
+      inFlightByField.set(k, seq)
     }
 
-    // Immediate visual feedback while strict RMW runs, WITHOUT writing localStorage cache yet
+    // Immediate visual feedback while strict per-field write runs, WITHOUT touching confirmedSettings or cache
     settings = { ...settings, ...patch }
     applyToDom(settings, false)
 
     try {
-      // P1-R4-1: Strict bounded Read-Modify-Write — NEVER pass display fallback as write base!
-      // If storage read fails or hangs, saveSettingsStrict throws and modifies 0 bytes in storage.
+      // P1-R5-1 & P1-R4-1: Strict per-field isolated write — NEVER clobbers unrelated preferences!
       const saved = await saveSettingsStrict(patch, {
         readTimeoutMs: 240,
         writeTimeoutMs: 1200
       })
+
+      const nextConfirmed = { ...confirmedSettings }
+      const nextDisplay = { ...settings }
+      for (const k of keys) {
+        ;(nextConfirmed as Record<string, unknown>)[k] = saved[k]
+        if (inFlightByField.get(k) === seq) {
+          inFlightByField.delete(k)
+          ;(nextDisplay as Record<string, unknown>)[k] = saved[k]
+        }
+      }
+      confirmedSettings = nextConfirmed
 
       if (patch.themeMode !== undefined) {
         windowThemeLocked = false
@@ -322,39 +345,33 @@ async function initPopup(): Promise<void> {
         writeCachedThemeMode(saved.themeMode)
       }
 
-      if (windowThemeLocked) {
-        // Unrelated field persisted cleanly while window theme remains locked -> apply only patched keys!
-        const next = { ...settings }
-        for (const k of keys) {
-          if (fieldWriteSeq[k] === seq) {
-            ;(next as Record<string, unknown>)[k] = saved[k]
+      if (!windowThemeLocked) {
+        for (const k of Object.keys(saved) as Array<keyof BiliShotSettings>) {
+          if (!inFlightByField.has(k)) {
+            ;(nextConfirmed as Record<string, unknown>)[k] = saved[k]
+            ;(nextDisplay as Record<string, unknown>)[k] = saved[k]
           }
         }
-        settings = next
-        applyToDom(settings, false)
-      } else {
-        const next = { ...saved }
-        // Preserve any newer in-flight optimistic edits to other fields
-        for (const k of Object.keys(fieldWriteSeq) as Array<keyof BiliShotSettings>) {
-          if ((fieldWriteSeq[k] ?? 0) > seq) {
-            ;(next as Record<string, unknown>)[k] = settings[k]
-          }
-        }
-        settings = next
-        applyToDom(settings, patch.themeMode !== undefined)
+        confirmedSettings = nextConfirmed
       }
+
+      settings = nextDisplay
+      applyToDom(settings, patch.themeMode !== undefined)
       setStatusPill(t("已保存", "Saved", locale), false, true)
     } catch {
-      // P1-R4-1 & P2-R4-2: Roll back failed optimistic controls so UI never lies about unsaved state!
+      // P2-R5-2: Roll back ONLY fields where this failed op was the latest in-flight intent,
+      // ALWAYS restoring from authoritative `confirmedSettings` (never an earlier unconfirmed click)!
       const rolled = { ...settings }
       for (const k of keys) {
-        if (fieldWriteSeq[k] === seq) {
-          ;(rolled as Record<string, unknown>)[k] = prevSnapshot[k]
+        if (inFlightByField.get(k) === seq) {
+          inFlightByField.delete(k)
+          ;(rolled as Record<string, unknown>)[k] = confirmedSettings[k]
         }
       }
       settings = rolled
       applyToDom(settings, false)
-      setStatusPill(t("保存失败，请重试", "Could not save", locale), true, true)
+      // Persistent error state — NEVER auto-reverts to green "Auto-saved"!
+      setStatusPill(t("保存失败，请重试", "Could not save", locale), true, false)
     }
   }
 
@@ -398,6 +415,8 @@ async function initPopup(): Promise<void> {
   subStyleEl.addEventListener("change", () => {
     void persist({ subtitleRenderStyle: subStyleEl.value as SubtitleRenderStyle })
   })
+
+  document.documentElement.dataset.popupReady = "1"
 }
 
 void initPopup()

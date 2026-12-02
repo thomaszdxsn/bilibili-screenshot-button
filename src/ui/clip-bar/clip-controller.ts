@@ -169,6 +169,8 @@ interface ClipBarRefs {
   retryVerifyBtn: HTMLButtonElement
   toggleEngineBtn: HTMLButtonElement
   dockToggleBtn: HTMLButtonElement
+  microSummaryEl: HTMLSpanElement
+  microExpandBtn: HTMLButtonElement
   preNoticeEl: HTMLSpanElement
   exportBtn: HTMLButtonElement
   cancelBtn: HTMLButtonElement
@@ -228,6 +230,7 @@ export class ClipBarController {
   private dockLayoutRafId: number | null = null
   private dockPreference: "auto" | "top" | "bottom" = "auto"
   private currentDockEdge: "top" | "bottom" = "bottom"
+  private microExpanded = false
   private readonly onViewportLayoutBound = () => this.scheduleDockLayoutUpdate()
 
   constructor(private readonly deps: ClipControllerDeps) {}
@@ -309,6 +312,7 @@ export class ClipBarController {
     this.verificationError = null
     this.verificationDetail = null
     this.dockPreference = "auto"
+    this.microExpanded = false
     this.open = true
     this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
@@ -585,6 +589,10 @@ export class ClipBarController {
     if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-micro")
+      this.barEl.classList.remove("is-micro-expanded")
+      if (this.refs?.microExpandBtn) {
+        this.refs.microExpandBtn.hidden = true
+      }
       this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
       this.barEl.style.left = ""
       this.barEl.style.maxHeight = ""
@@ -679,18 +687,41 @@ export class ClipBarController {
       }
     }
 
-    // P2-R4-3: Ultra-short viewport fallback (e.g. 930x235) — strictly respect BOTH visible subtitle
-    // rect AND native progress bar with ZERO forced minimum height pushing into subtitles!
+    // P2-R5-3 & P2-R4-3: Ultra-short viewport fallback (e.g. 930x235) — strictly respect BOTH visible
+    // subtitle rect AND native progress bar, AND honor `dockPreference` when no subtitle blocks bottom!
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
 
-    const useBottomBand = rawAvailBelowSub > rawAvailAboveSub && rawAvailBelowSub >= 40
-    const strictMaxH = Math.max(
-      34,
-      useBottomBand ? rawAvailBelowSub : rawAvailAboveSub
-    )
-    this.barEl.classList.toggle("bs-clip-micro", strictMaxH < 110)
+    let useBottomBand: boolean
+    let strictMaxH: number
+    if (!subRect) {
+      // No visible subtitles -> entire band above native progress/control bar is safe!
+      const availInside = Math.max(36, Math.floor(bottomLimit - topBarTop - 6))
+      useBottomBand = this.dockPreference !== "top"
+      strictMaxH = availInside
+    } else if (this.dockPreference !== "top" && rawAvailBelowSub >= 44) {
+      useBottomBand = true
+      strictMaxH = rawAvailBelowSub
+    } else if (this.dockPreference === "top" && rawAvailAboveSub >= 36) {
+      useBottomBand = false
+      strictMaxH = rawAvailAboveSub
+    } else {
+      useBottomBand = rawAvailBelowSub > rawAvailAboveSub && rawAvailBelowSub >= 40
+      strictMaxH = Math.max(36, useBottomBand ? rawAvailBelowSub : rawAvailAboveSub)
+    }
+
+    const isMicro = strictMaxH < 130 || cRect.height < 280
+    this.barEl.classList.toggle("bs-clip-micro", isMicro)
+    this.barEl.classList.toggle("is-micro-expanded", isMicro && this.microExpanded)
+    if (this.refs?.microExpandBtn) {
+      this.refs.microExpandBtn.hidden = !isMicro
+      this.refs.microExpandBtn.setAttribute("aria-expanded", String(isMicro && this.microExpanded))
+      this.refs.microExpandBtn.textContent =
+        isMicro && this.microExpanded
+          ? t("收起微调", "Collapse", getUiLocale())
+          : t("展开微调", "Expand", getUiLocale())
+    }
 
     if (useBottomBand) {
       this.currentDockEdge = "bottom"
@@ -1547,7 +1578,11 @@ export class ClipBarController {
     const limitPill = document.createElement("span")
     limitPill.className = "bs-amber-pill"
     limitPill.textContent = t("最长 5 分钟 · MP4", "Max 5 min · MP4", locale)
-    titleSpan.appendChild(limitPill)
+    const microSummaryEl = document.createElement("span")
+    microSummaryEl.className = "bs-micro-range-pill"
+    microSummaryEl.dataset.role = "clip-micro-summary"
+    microSummaryEl.textContent = "A 00:00–00:15 · 00:15"
+    titleSpan.append(limitPill, microSummaryEl)
 
     const headRight = document.createElement("div")
     headRight.className = "bs-clip-head-right"
@@ -1592,6 +1627,19 @@ export class ClipBarController {
       }
     })
 
+    const microExpandBtn = document.createElement("button")
+    microExpandBtn.type = "button"
+    microExpandBtn.className = "bs-link-btn"
+    microExpandBtn.dataset.role = "clip-micro-expand-btn"
+    microExpandBtn.hidden = true
+    microExpandBtn.setAttribute("aria-expanded", "false")
+    microExpandBtn.textContent = t("展开微调", "Expand", locale)
+    microExpandBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.microExpanded = !this.microExpanded
+      this.updateBarDockingLayout()
+    })
+
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
@@ -1602,7 +1650,7 @@ export class ClipBarController {
       e.stopPropagation()
       this.close()
     })
-    headRight.append(streamBadge, toggleEngineBtn, dockToggleBtn, closeBtn)
+    headRight.append(streamBadge, toggleEngineBtn, dockToggleBtn, microExpandBtn, closeBtn)
     head.append(titleSpan, headRight)
 
     // Filmstrip Ruler Well with Solid A/B Flag Handles + Centered Amber Duration Readout
@@ -1949,6 +1997,8 @@ export class ClipBarController {
       retryVerifyBtn,
       toggleEngineBtn,
       dockToggleBtn,
+      microSummaryEl,
+      microExpandBtn,
       preNoticeEl,
       exportBtn,
       cancelBtn,
@@ -2076,6 +2126,7 @@ export class ClipBarController {
     // Range slider geometry & filmstrip ticks
     const spanSec = Math.max(0, this.endSec - this.startSec)
     r.moveGrip.textContent = formatDisplayTime(spanSec)
+    r.microSummaryEl.textContent = `A ${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)} · ${formatDisplayTime(spanSec)}`
     if (dur > 0) {
       const startPct = clampNumber((this.startSec / dur) * 100, 0, 100)
       const endPct = clampNumber((this.endSec / dur) * 100, startPct, 100)

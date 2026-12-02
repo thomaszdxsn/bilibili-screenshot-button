@@ -1985,13 +1985,85 @@ textarea:focus-visible,
   padding: 3px 4px;
 }
 
-/* P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles) — stays strictly
-   within vertical safe band above subtitles without clipping/burying them! */
+/* P2-R5-3 & P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles):
+   - Collapsed (default): single horizontal ribbon (~42px tall) exposing A-B summary, Preview, Save,
+     Dock toggle, Expand, and Close on the first screen with ZERO scrolling & ZERO subtitle overlap!
+   - Expanded (via Expand button): reveals slider & steppers inside bounded scrollable safe band. */
+.bs-micro-range-pill {
+  display: none;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bs-amber-soft);
+  border: 1px solid var(--bs-amber-border);
+  color: var(--bs-amber);
+  white-space: nowrap;
+}
+
 .bs-clip-bar.bs-clip-micro {
-  padding: 4px 10px;
-  gap: 3px;
+  padding: 5px 10px;
+  gap: 5px;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.bs-clip-bar.bs-clip-micro .bs-micro-range-pill {
+  display: inline-flex;
+  align-items: center;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) {
+  width: min(880px, calc(100% - 20px));
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-title {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-head {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 6px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-amber-pill,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-film-well,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-points,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-foot {
+  display: none;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-controls-row {
+  flex: 0 0 auto;
+  gap: 5px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-actions {
+  gap: 5px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-btn.primary,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-btn.danger-ghost {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-progress {
+  flex: 1 0 100%;
+  padding: 4px 8px;
+  gap: 3px;
 }
 
 .bs-clip-bar.bs-clip-micro .bs-film-well {

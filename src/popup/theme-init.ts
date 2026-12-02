@@ -1,7 +1,7 @@
 import {
+  ALL_SETTINGS_STORAGE_READ_KEYS,
   DEFAULT_SETTINGS,
-  normalizeSettings,
-  SETTINGS_STORAGE_KEY,
+  resolveSettingsFromStorageRecord,
   type BiliShotSettings,
   type ThemeMode
 } from "../shared/settings"
@@ -102,12 +102,10 @@ export interface BoundedBootstrapHandle {
       }, 240)
 
       chrome.storage.local
-        .get(SETTINGS_STORAGE_KEY)
+        .get(ALL_SETTINGS_STORAGE_READ_KEYS as string[])
         .then((res) => {
           window.clearTimeout(guardTimer)
-          const settings = normalizeSettings(
-            res?.[SETTINGS_STORAGE_KEY] as Partial<BiliShotSettings> | undefined
-          )
+          const settings = resolveSettingsFromStorageRecord(res)
           if (!settled) {
             // Arrived within bounded window -> apply authoritative theme BEFORE revealing!
             writeCachedThemeMode(settings.themeMode)

@@ -1782,18 +1782,59 @@ w.__checkUltraShort930x235 = async () => {
   await new Promise((r) => setTimeout(r, 40));
   clip.show();
   await new Promise((r) => setTimeout(r, 100));
-  const bar2 = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const barEl = shadow.querySelector(".bs-clip-bar") as HTMLElement;
+  const bar2 = barEl.getBoundingClientRect();
   const sub2 = cc.getBoundingClientRect();
   const prog2 = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
   const reopenOverlapsSub = !(bar2.bottom <= sub2.top || bar2.top >= sub2.bottom);
   const reopenOverlapsProg = !(bar2.bottom <= prog2.top || bar2.top >= prog2.bottom);
+
+  // P2-R5-3: First-screen Save & Expand buttons MUST be visible without scrolling inside micro ribbon!
+  const exportBtn = shadow.querySelector('[data-role="clip-export-btn"]') as HTMLButtonElement;
+  const expandBtn = shadow.querySelector('[data-role="clip-micro-expand-btn"]') as HTMLButtonElement;
+  const dockBtn = shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement;
+  const expRect = exportBtn.getBoundingClientRect();
+  const expandRect = expandBtn.getBoundingClientRect();
+  const microSaveVisibleFirstScreen =
+    expRect.width > 0 && expRect.height > 0 && expRect.top >= bar2.top - 1 && expRect.bottom <= bar2.bottom + 1;
+  const microExpandVisibleFirstScreen =
+    expandRect.width > 0 && expandRect.height > 0 && expandRect.top >= bar2.top - 1 && expandRect.bottom <= bar2.bottom + 1;
+
+  // Toggle expand & verify zero overlap even when expanded, then collapse
+  expandBtn.click();
+  await new Promise((r) => setTimeout(r, 60));
+  const expandedAttr = expandBtn.getAttribute("aria-expanded");
+  const barExp = barEl.getBoundingClientRect();
+  const expandedOverlapsSub = !(barExp.bottom <= sub2.top || barExp.top >= sub2.bottom);
+  expandBtn.click();
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Click "Move bottom" while bottom subtitle is visible -> stays top; then clear subtitle -> MUST auto-return to bottom!
+  dockBtn.click();
+  await new Promise((r) => setTimeout(r, 60));
+  const dockWhileCcInMicro = barEl.dataset.dockEdge;
+  cc.style.display = "none";
+  cc.textContent = "";
+  await new Promise((r) => setTimeout(r, 100));
+  const dockAfterCcClearedInMicro = barEl.dataset.dockEdge;
+  const barBottomAfterClear = barEl.getBoundingClientRect();
+  const bottomClearsProgInMicro = barBottomAfterClear.bottom <= prog2.top - 6;
+  const dockLabelAfterReturn = dockBtn.textContent || "";
   clip.close();
 
   return {
     shrinkOverlapsSub,
     shrinkOverlapsProg,
     reopenOverlapsSub,
-    reopenOverlapsProg
+    reopenOverlapsProg,
+    microSaveVisibleFirstScreen,
+    microExpandVisibleFirstScreen,
+    expandedAttr,
+    expandedOverlapsSub,
+    dockWhileCcInMicro,
+    dockAfterCcClearedInMicro,
+    bottomClearsProgInMicro,
+    dockLabelAfterReturn
   };
 };
 `,
@@ -1939,6 +1980,14 @@ w.__checkUltraShort930x235 = async () => {
           shrinkOverlapsProg: boolean
           reopenOverlapsSub: boolean
           reopenOverlapsProg: boolean
+          microSaveVisibleFirstScreen: boolean
+          microExpandVisibleFirstScreen: boolean
+          expandedAttr: string | null
+          expandedOverlapsSub: boolean
+          dockWhileCcInMicro: string | undefined
+          dockAfterCcClearedInMicro: string | undefined
+          bottomClearsProgInMicro: boolean
+          dockLabelAfterReturn: string
         }>("window.__checkUltraShort930x235()")
 
         return { step1, step2, step3, step4 }
@@ -1970,6 +2019,14 @@ w.__checkUltraShort930x235 = async () => {
       expect(res.step4.shrinkOverlapsProg).toBe(false)
       expect(res.step4.reopenOverlapsSub).toBe(false)
       expect(res.step4.reopenOverlapsProg).toBe(false)
+      expect(res.step4.microSaveVisibleFirstScreen).toBe(true)
+      expect(res.step4.microExpandVisibleFirstScreen).toBe(true)
+      expect(res.step4.expandedAttr).toBe("true")
+      expect(res.step4.expandedOverlapsSub).toBe(false)
+      expect(res.step4.dockWhileCcInMicro).toBe("top")
+      expect(res.step4.dockAfterCcClearedInMicro).toBe("bottom")
+      expect(res.step4.bottomClearsProgInMicro).toBe(true)
+      expect(res.step4.dockLabelAfterReturn).toContain("顶部")
     } finally {
       server.close()
     }
@@ -2343,9 +2400,9 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(permRes.before).toBe("light")
       expect(permRes.after).toBe("light")
 
-      // 4) P2-R4-2: 420ms late storage arrival with REAL storage set() + REAL chrome.storage.onChanged({oldValue,newValue}):
+      // 4) P2-R4-2: 420ms late storage arrival with key-value storage + onChanged({oldValue,newValue}):
       //    - MUST NOT flip already-revealed window theme (0 post-reveal jump)
-      //    - Toggling unrelated shortcutsEnabled MUST persist shortcutsEnabled while preserving ALL 6 other stored prefs
+      //    - Toggling unrelated shortcutsEnabled MUST persist per-field key while preserving ALL 6 other stored prefs
       //      AND MUST NOT break this window's locked light theme via onChanged echo!
       const late420Res = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
         return evalInPage<{
@@ -2355,39 +2412,55 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           lightAriaAfterUnrelatedSave: string | null
           ariaReadyAt280: boolean
           cacheAfter480: string | null
-          storedAfter: Record<string, unknown>
+          resolvedAfter: Record<string, unknown>
         }>(`(async () => {
           localStorage.setItem("bilishot_theme_mode_v1", "light");
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
+          const waitUntil = async (pred, timeoutMs = 2000) => {
+            const t0 = performance.now();
+            while (!pred() && performance.now() - t0 < timeoutMs) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+          };
           const listeners = [];
-          let stored = {
-            themeMode: "dark",
-            shortcutsEnabled: true,
-            defaultFormat: "jpeg",
-            jpegQuality: 73,
-            includeExternalSubtitle: true,
-            filenameTemplate: "{bvid}_{time}",
-            defaultAction: "copy"
+          const kv = {
+            bilishot_settings_v1: {
+              themeMode: "dark",
+              shortcutsEnabled: true,
+              defaultFormat: "jpeg",
+              jpegQuality: 73,
+              includeExternalSubtitle: true,
+              filenameTemplate: "{bvid}_{time}",
+              defaultAction: "copy"
+            }
+          };
+          const readKeys = (keys) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of list) if (k in kv) out[k] = structuredClone(kv[k]);
+            return out;
           };
           let getCalls = 0;
           window.chrome = {
             storage: {
               local: {
-                get: () => {
+                get: (keys) => {
                   getCalls++;
                   if (getCalls === 1) {
-                    return new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: { ...stored } }), 420));
+                    return new Promise((resolve) => setTimeout(() => resolve(readKeys(keys)), 420));
                   }
-                  return Promise.resolve({ bilishot_settings_v1: { ...stored } });
+                  return Promise.resolve(readKeys(keys));
                 },
                 set: async (obj) => {
-                  const oldValue = { ...stored };
-                  stored = { ...obj.bilishot_settings_v1 };
-                  for (const fn of listeners) {
-                    fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                  const changes = {};
+                  for (const [k, v] of Object.entries(obj)) {
+                    const oldValue = k in kv ? structuredClone(kv[k]) : undefined;
+                    kv[k] = structuredClone(v);
+                    changes[k] = { oldValue, newValue: structuredClone(v) };
                   }
+                  for (const fn of listeners) fn(changes, "local");
                 }
               },
               onChanged: {
@@ -2400,18 +2473,22 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           const s = document.createElement("script");
           s.src = "/popup.js";
           document.body.appendChild(s);
-          await new Promise((r) => setTimeout(r, 290));
+          await waitUntil(() => document.documentElement.dataset.popupReady === "1", 1500);
           const themeAt280 = document.documentElement.dataset.theme || null;
           const ariaReadyAt280 = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
-          await new Promise((r) => setTimeout(r, 200));
+          await waitUntil(() => localStorage.getItem("bilishot_theme_mode_v1") === "dark", 1500);
           const themeAt480 = document.documentElement.dataset.theme || null;
           const cacheAfter480 = localStorage.getItem("bilishot_theme_mode_v1");
-          // Toggle unrelated shortcutsEnabled with REAL onChanged -> stored themeMode MUST stay "dark",
+          // Toggle unrelated shortcutsEnabled -> persisted themeMode MUST stay "dark",
           // AND this window MUST stay locked to "light" (never flash dark on unrelated save!)
           const toggle = document.getElementById("shortcutsEnabled");
           toggle.checked = false;
           toggle.dispatchEvent(new Event("change"));
-          await new Promise((r) => setTimeout(r, 80));
+          await waitUntil(() => kv.bilishot_setting_v2_shortcutsEnabled === false, 1500);
+          const resolvedAfter = { ...kv.bilishot_settings_v1 };
+          for (const [k, v] of Object.entries(kv)) {
+            if (k.startsWith("bilishot_setting_v2_")) resolvedAfter[k.slice("bilishot_setting_v2_".length)] = v;
+          }
           return {
             themeAt280,
             themeAt480,
@@ -2419,7 +2496,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
             lightAriaAfterUnrelatedSave: document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") || null,
             ariaReadyAt280,
             cacheAfter480,
-            storedAfter: stored
+            resolvedAfter
           };
         })()`)
       })
@@ -2429,17 +2506,17 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(late420Res.cacheAfter480).toBe("dark")
       expect(late420Res.themeAfterUnrelatedSave).toBe("light")
       expect(late420Res.lightAriaAfterUnrelatedSave).toBe("true")
-      expect(late420Res.storedAfter.themeMode).toBe("dark")
-      expect(late420Res.storedAfter.shortcutsEnabled).toBe(false)
-      expect(late420Res.storedAfter.defaultFormat).toBe("jpeg")
-      expect(late420Res.storedAfter.jpegQuality).toBe(73)
-      expect(late420Res.storedAfter.includeExternalSubtitle).toBe(true)
-      expect(late420Res.storedAfter.filenameTemplate).toBe("{bvid}_{time}")
-      expect(late420Res.storedAfter.defaultAction).toBe("copy")
+      expect(late420Res.resolvedAfter.themeMode).toBe("dark")
+      expect(late420Res.resolvedAfter.shortcutsEnabled).toBe(false)
+      expect(late420Res.resolvedAfter.defaultFormat).toBe("jpeg")
+      expect(late420Res.resolvedAfter.jpegQuality).toBe(73)
+      expect(late420Res.resolvedAfter.includeExternalSubtitle).toBe(true)
+      expect(late420Res.resolvedAfter.filenameTemplate).toBe("{bvid}_{time}")
+      expect(late420Res.resolvedAfter.defaultAction).toBe("copy")
 
-      // 5) P1-R4-1 & P2-R4-2: When storage.get REJECTS or HANGS while storage.set() is REAL,
+      // 5) P1-R4-1 & P2-R4-2: When storage.get REJECTS or HANGS while storage.set() is operational,
       //    clicking "Follow system" OR toggling shortcuts MUST write 0 bytes (preserving all 6 unrelated prefs!),
-      //    show explicit error pill, AND roll back controls to pre-click state (no fake optimistic state!)
+      //    show persistent error pill, AND roll back controls to confirmed state (no fake optimistic state!)
       for (const failMode of ["reject", "hang"] as const) {
         const atomicRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
           return evalInPage<{
@@ -2457,16 +2534,24 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
             document.body.innerHTML = ${JSON.stringify(
               popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
             )};
+            const waitUntil = async (pred, timeoutMs = 2000) => {
+              const t0 = performance.now();
+              while (!pred() && performance.now() - t0 < timeoutMs) {
+                await new Promise((r) => setTimeout(r, 15));
+              }
+            };
             const listeners = [];
             let setCalls = 0;
-            let stored = {
-              themeMode: "dark",
-              shortcutsEnabled: false,
-              defaultFormat: "jpeg",
-              jpegQuality: 73,
-              includeExternalSubtitle: true,
-              filenameTemplate: "{bvid}_{time}",
-              defaultAction: "copy"
+            const kv = {
+              bilishot_settings_v1: {
+                themeMode: "dark",
+                shortcutsEnabled: false,
+                defaultFormat: "jpeg",
+                jpegQuality: 73,
+                includeExternalSubtitle: true,
+                filenameTemplate: "{bvid}_{time}",
+                defaultAction: "copy"
+              }
             };
             window.chrome = {
               storage: {
@@ -2474,11 +2559,13 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
                   get: () => ${failMode === "reject" ? 'Promise.reject(new Error("read failed"))' : 'new Promise(() => {})'},
                   set: async (obj) => {
                     setCalls++;
-                    const oldValue = { ...stored };
-                    stored = { ...obj.bilishot_settings_v1 };
-                    for (const fn of listeners) {
-                      fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                    const changes = {};
+                    for (const [k, v] of Object.entries(obj)) {
+                      const oldValue = k in kv ? structuredClone(kv[k]) : undefined;
+                      kv[k] = structuredClone(v);
+                      changes[k] = { oldValue, newValue: structuredClone(v) };
                     }
+                    for (const fn of listeners) fn(changes, "local");
                   }
                 },
                 onChanged: {
@@ -2491,13 +2578,13 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
             const s = document.createElement("script");
             s.src = "/popup.js";
             document.body.appendChild(s);
-            await new Promise((r) => setTimeout(r, 310));
+            await waitUntil(() => document.documentElement.dataset.popupReady === "1", 1500);
             const visAfterBoot = document.documentElement.style.visibility;
             const ariaInitReady = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") === "true";
 
             // Click "Follow system" -> MUST fail atomically, write 0 bytes, and roll back to "light"!
             document.querySelector('button[data-theme-mode="system"]').click();
-            await new Promise((r) => setTimeout(r, 300));
+            await waitUntil(() => document.getElementById("saved-pill")?.classList.contains("error"), 1500);
             const themeAfterFailedClick = document.documentElement.dataset.theme || null;
             const lightAriaAfterFailedClick = document.querySelector('button[data-theme-mode="light"]')?.getAttribute("aria-checked") || null;
 
@@ -2505,7 +2592,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
             const toggle = document.getElementById("shortcutsEnabled");
             toggle.checked = false;
             toggle.dispatchEvent(new Event("change"));
-            await new Promise((r) => setTimeout(r, 300));
+            await waitUntil(() => toggle.checked === true, 1500);
 
             const pill = document.getElementById("saved-pill");
             const strip = document.getElementById("shortcutsGrid");
@@ -2514,7 +2601,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
               visAfterBoot,
               ariaInitReady,
               setCalls,
-              storedAfter: stored,
+              storedAfter: kv.bilishot_settings_v1,
               themeAfterFailedClick,
               lightAriaAfterFailedClick,
               shortcutsCheckedAfterFail: toggle.checked,
@@ -2540,33 +2627,49 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         expect(atomicRes.disabledStripOpacity).toBe("1")
       }
 
-      // 6) P1-R4-1: Rapid consecutive edits to 3 distinct settings under normal storage MUST serialize cleanly (0 lost writes!)
+      // 6) P1-R5-1: Rapid consecutive edits to 3 distinct settings with deterministic readiness & settle wait (0 blind sleeps!)
       const rapidRes = await runChromeHarness(chromePath, `${base}/blank`, async (evalInPage) => {
-        return evalInPage<{ storedAfter: Record<string, unknown> }>(`(async () => {
+        return evalInPage<{ resolvedAfter: Record<string, unknown> }>(`(async () => {
           localStorage.setItem("bilishot_theme_mode_v1", "dark");
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
+          const waitUntil = async (pred, timeoutMs = 3000) => {
+            const t0 = performance.now();
+            while (!pred() && performance.now() - t0 < timeoutMs) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+          };
           const listeners = [];
-          let stored = {
-            themeMode: "dark",
-            shortcutsEnabled: true,
-            defaultFormat: "png",
-            jpegQuality: 90,
-            includeExternalSubtitle: false,
-            filenameTemplate: "{title}_{time}",
-            defaultAction: "save"
+          const kv = {
+            bilishot_settings_v1: {
+              themeMode: "dark",
+              shortcutsEnabled: true,
+              defaultFormat: "png",
+              jpegQuality: 90,
+              includeExternalSubtitle: false,
+              filenameTemplate: "{title}_{time}",
+              defaultAction: "save"
+            }
+          };
+          const readKeys = (keys) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of list) if (k in kv) out[k] = structuredClone(kv[k]);
+            return out;
           };
           window.chrome = {
             storage: {
               local: {
-                get: () => new Promise((resolve) => setTimeout(() => resolve({ bilishot_settings_v1: { ...stored } }), 12)),
+                get: (keys) => new Promise((resolve) => setTimeout(() => resolve(readKeys(keys)), 12)),
                 set: (obj) => new Promise((resolve) => setTimeout(() => {
-                  const oldValue = { ...stored };
-                  stored = { ...obj.bilishot_settings_v1 };
-                  for (const fn of listeners) {
-                    fn({ bilishot_settings_v1: { oldValue, newValue: { ...stored } } }, "local");
+                  const changes = {};
+                  for (const [k, v] of Object.entries(obj)) {
+                    const oldValue = k in kv ? structuredClone(kv[k]) : undefined;
+                    kv[k] = structuredClone(v);
+                    changes[k] = { oldValue, newValue: structuredClone(v) };
                   }
+                  for (const fn of listeners) fn(changes, "local");
                   resolve();
                 }, 12))
               },
@@ -2580,7 +2683,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           const s = document.createElement("script");
           s.src = "/popup.js";
           document.body.appendChild(s);
-          await new Promise((r) => setTimeout(r, 80));
+          await waitUntil(() => document.documentElement.dataset.popupReady === "1", 2500);
           const fmt = document.getElementById("defaultFormat");
           fmt.value = "jpeg";
           fmt.dispatchEvent(new Event("change"));
@@ -2588,16 +2691,308 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           toggle.checked = false;
           toggle.dispatchEvent(new Event("change"));
           document.getElementById("actCopyBtn").click();
-          await new Promise((r) => setTimeout(r, 180));
-          return { storedAfter: stored };
+          await waitUntil(
+            () =>
+              kv.bilishot_setting_v2_defaultFormat === "jpeg" &&
+              kv.bilishot_setting_v2_shortcutsEnabled === false &&
+              kv.bilishot_setting_v2_defaultAction === "copy",
+            2500
+          );
+          const resolvedAfter = { ...kv.bilishot_settings_v1 };
+          for (const [k, v] of Object.entries(kv)) {
+            if (k.startsWith("bilishot_setting_v2_")) resolvedAfter[k.slice("bilishot_setting_v2_".length)] = v;
+          }
+          return { resolvedAfter };
         })()`)
       })
-      expect(rapidRes.storedAfter.defaultFormat).toBe("jpeg")
-      expect(rapidRes.storedAfter.shortcutsEnabled).toBe(false)
-      expect(rapidRes.storedAfter.defaultAction).toBe("copy")
-      expect(rapidRes.storedAfter.themeMode).toBe("dark")
+      expect(rapidRes.resolvedAfter.defaultFormat).toBe("jpeg")
+      expect(rapidRes.resolvedAfter.shortcutsEnabled).toBe(false)
+      expect(rapidRes.resolvedAfter.defaultAction).toBe("copy")
+      expect(rapidRes.resolvedAfter.themeMode).toBe("dark")
     } finally {
       server.close()
+    }
+  }, 60_000)
+
+  it("P1-R5-1 & P2-R5-2 (REAL MV3 extension loaded via CDP Extensions.loadUnpacked): dual popup.html concurrent writes, 1500ms late-timeout write isolation, repeat-failure rollback & persistent error pill (>3s)", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
+    const extDir = resolve(ROOT, "build/chrome-mv3-prod")
+    const userData = mkdtempSync(join(tmpdir(), "bilishot-real-mv3-"))
+    const proc = spawn(
+      chromePath,
+      [
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--no-first-run",
+        "--enable-unsafe-extension-debugging",
+        `--user-data-dir=${userData}`,
+        "--remote-debugging-pipe",
+        "about:blank"
+      ],
+      { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"] }
+    )
+
+    try {
+      const pipeWrite = proc.stdio[3] as NodeJS.WritableStream
+      const pipeRead = proc.stdio[4] as NodeJS.ReadableStream
+      let nextId = 1
+      let buf = ""
+      const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+      pipeRead.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8")
+        while (true) {
+          const idx = buf.indexOf("\0")
+          if (idx === -1) break
+          const raw = buf.slice(0, idx)
+          buf = buf.slice(idx + 1)
+          if (!raw) continue
+          const msg = JSON.parse(raw) as { id?: number; result?: unknown; error?: { message: string } }
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!
+            pending.delete(msg.id)
+            if (msg.error) p.reject(new Error(msg.error.message))
+            else p.resolve(msg.result)
+          }
+        }
+      })
+      const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
+        new Promise<Record<string, unknown>>((resolveP, reject) => {
+          const id = nextId++
+          const timer = setTimeout(() => {
+            pending.delete(id)
+            reject(new Error(`CDP timeout: ${method}`))
+          }, 25_000)
+          pending.set(id, {
+            resolve: (v) => {
+              clearTimeout(timer)
+              resolveP(v as Record<string, unknown>)
+            },
+            reject: (e) => {
+              clearTimeout(timer)
+              reject(e)
+            }
+          })
+          const payload = sessionId ? { id, method, params, sessionId } : { id, method, params }
+          pipeWrite.write(`${JSON.stringify(payload)}\0`)
+        })
+
+      const loaded = await send("Extensions.loadUnpacked", { path: extDir })
+      const extId = String(loaded.id || "")
+      expect(extId.length).toBeGreaterThan(10)
+
+      const openPopupSession = async () => {
+        const target = await send("Target.createTarget", { url: "about:blank" })
+        const att = await send("Target.attachToTarget", {
+          targetId: String(target.targetId),
+          flatten: true
+        })
+        const sid = String(att.sessionId)
+        await send("Page.enable", {}, sid)
+        await send("Runtime.enable", {}, sid)
+        await send("Page.navigate", { url: `chrome-extension://${extId}/popup.html` }, sid)
+        const evalS = async <R>(expression: string): Promise<R> => {
+          const out = await send(
+            "Runtime.evaluate",
+            { awaitPromise: true, returnByValue: true, expression },
+            sid
+          )
+          if (out.exceptionDetails) {
+            throw new Error(`MV3 Eval error: ${JSON.stringify(out.exceptionDetails)}`)
+          }
+          return (out.result as { value: R }).value
+        }
+        const t0 = Date.now()
+        while (Date.now() - t0 < 5000) {
+          try {
+            const ok = await evalS<boolean>(
+              `location.protocol === "chrome-extension:" && document.documentElement.dataset.popupReady === "1"`
+            )
+            if (ok) break
+          } catch {
+            // Navigation context swap in flight; retry cleanly
+          }
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        return { sid, targetId: String(target.targetId), evalS }
+      }
+
+      // === 1) Dual real popup.html windows concurrent writes (NO fake set / NO fake onChanged!) ===
+      const win1 = await openPopupSession()
+      const win2 = await openPopupSession()
+
+      // Pause ONLY win1's next read response so win2 commits shortcutsEnabled=false natively before win1 writes defaultAction="copy"
+      await win1.evalS(`(() => {
+        const origGet = chrome.storage.local.get.bind(chrome.storage.local);
+        let held = false;
+        window.__releaseWin1Get = null;
+        chrome.storage.local.get = (...args) => {
+          if (!held) {
+            held = true;
+            return new Promise((resolve, reject) => {
+              origGet(...args).then((val) => {
+                window.__releaseWin1Get = () => resolve(val);
+              }, reject);
+            });
+          }
+          return origGet(...args);
+        };
+        document.getElementById("actCopyBtn").click();
+        return true;
+      })()`)
+
+      // Wait until win1 is actually holding its native get result
+      await win1.evalS(`(async () => {
+        const t0 = performance.now();
+        while (!window.__releaseWin1Get && performance.now() - t0 < 2000) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return Boolean(window.__releaseWin1Get);
+      })()`)
+
+      // Win2 toggles shortcutsEnabled OFF natively & persists to real Chrome StorageArea
+      await win2.evalS(`(async () => {
+        const el = document.getElementById("shortcutsEnabled");
+        el.checked = false;
+        el.dispatchEvent(new Event("change"));
+        const t0 = performance.now();
+        while (performance.now() - t0 < 2000) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_shortcutsEnabled");
+          if (r.bilishot_setting_v2_shortcutsEnabled === false) break;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return true;
+      })()`)
+
+      // Release win1's stale get response so win1 completes its native write AFTER win2!
+      await win1.evalS(`(async () => {
+        window.__releaseWin1Get?.();
+        const t0 = performance.now();
+        while (performance.now() - t0 < 2000) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_defaultAction");
+          if (r.bilishot_setting_v2_defaultAction === "copy") break;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return true;
+      })()`)
+
+      // Verify in fresh win3 (re-open persistence check): BOTH copy AND shortcutsEnabled=false survived!
+      const win3 = await openPopupSession()
+      const dualResult = await win3.evalS<{
+        action: unknown
+        shortcuts: unknown
+        domCopyActive: boolean
+        domShortcutsChecked: boolean
+      }>(`(async () => {
+        const all = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+        return {
+          action: all.bilishot_setting_v2_defaultAction,
+          shortcuts: all.bilishot_setting_v2_shortcutsEnabled,
+          domCopyActive: document.getElementById("actCopyBtn").getAttribute("aria-checked") === "true",
+          domShortcutsChecked: document.getElementById("shortcutsEnabled").checked
+        };
+      })()`)
+      expect(dualResult.action).toBe("copy")
+      expect(dualResult.shortcuts).toBe(false)
+      expect(dualResult.domCopyActive).toBe(true)
+      expect(dualResult.domShortcutsChecked).toBe(false)
+
+      // === 2) Same-window 1450ms late timed-out write MUST NOT overwrite newer unrelated setting! ===
+      const lateWriteResult = await win3.evalS<{
+        actionAfter: unknown
+        shortcutsAfter: unknown
+      }>(`(async () => {
+        const origSet = chrome.storage.local.set.bind(chrome.storage.local);
+        let delayedOnce = false;
+        chrome.storage.local.set = (obj) => {
+          if (!delayedOnce) {
+            delayedOnce = true;
+            return new Promise((resolve, reject) => {
+              setTimeout(() => origSet(obj).then(resolve, reject), 1450);
+            });
+          }
+          return origSet(obj);
+        };
+        // Click Save (triggers 1450ms delayed set -> 1200ms UI timeout)
+        document.getElementById("actSaveBtn").click();
+        const t0 = performance.now();
+        while (!document.getElementById("saved-pill").classList.contains("error") && performance.now() - t0 < 2000) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        // Immediately re-enable shortcuts (native fast write) BEFORE first write finishes at 1450ms!
+        const el = document.getElementById("shortcutsEnabled");
+        el.checked = true;
+        el.dispatchEvent(new Event("change"));
+        const t1 = performance.now();
+        while (performance.now() - t1 < 2500) {
+          const cur = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+          if (cur.bilishot_setting_v2_defaultAction === "save" && cur.bilishot_setting_v2_shortcutsEnabled === true) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        // Wait an extra beat to confirm late write never reverted shortcuts back to false!
+        await new Promise((r) => setTimeout(r, 150));
+        const finalAll = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+        return {
+          actionAfter: finalAll.bilishot_setting_v2_defaultAction,
+          shortcutsAfter: finalAll.bilishot_setting_v2_shortcutsEnabled
+        };
+      })()`)
+      expect(lateWriteResult.actionAfter).toBe("save")
+      expect(lateWriteResult.shortcutsAfter).toBe(true)
+
+      // === 3) P2-R5-2: Repeat rapid failures (true -> false -> true) roll back to confirmed `true` AND error pill stays red > 3.0s! ===
+      const win4 = await openPopupSession()
+      const repeatFailResult = await win4.evalS<{
+        checkedAfterBothFail: boolean
+        pillErrorImmediately: boolean
+        pillErrorAfter3s: boolean
+        pillTextAfter3s: string
+      }>(`(async () => {
+        // Now hang chrome.storage.local.get so both rapid clicks fail after 240ms
+        chrome.storage.local.get = () => new Promise(() => {});
+        const el = document.getElementById("shortcutsEnabled");
+        // Click 1: true -> false
+        el.checked = false;
+        el.dispatchEvent(new Event("change"));
+        await new Promise((r) => setTimeout(r, 40));
+        // Click 2 (before click 1 times out!): false -> true
+        el.checked = true;
+        el.dispatchEvent(new Event("change"));
+        // Wait for BOTH 240ms reads to time out & roll back
+        await new Promise((r) => setTimeout(r, 420));
+        const checkedAfterBothFail = el.checked;
+        const pill = document.getElementById("saved-pill");
+        const pillErrorImmediately = pill.classList.contains("error");
+        // Wait > 3.0s (past old 2.6s timer!) -> error pill MUST NOT flip back to green "Auto-saved"!
+        await new Promise((r) => setTimeout(r, 3050));
+        return {
+          checkedAfterBothFail,
+          pillErrorImmediately,
+          pillErrorAfter3s: pill.classList.contains("error"),
+          pillTextAfter3s: pill.textContent || ""
+        };
+      })()`)
+      expect(repeatFailResult.checkedAfterBothFail).toBe(true)
+      expect(repeatFailResult.pillErrorImmediately).toBe(true)
+      expect(repeatFailResult.pillErrorAfter3s).toBe(true)
+      expect(repeatFailResult.pillTextAfter3s).not.toContain("已自动保存")
+      expect(repeatFailResult.pillTextAfter3s).not.toContain("Auto-saved")
+    } finally {
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL")
+        await new Promise<void>((r) => proc.once("exit", () => r()))
+      }
+      try {
+        rmSync(userData, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+      } catch {
+        // ignore
+      }
     }
   }, 60_000)
 })
