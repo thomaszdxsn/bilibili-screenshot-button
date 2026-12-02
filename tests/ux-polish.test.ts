@@ -626,8 +626,9 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
         const controlRight = createFakeDomNode("div")
         controlRight.className = "bpx-player-control-bottom-right"
         let injectedEl: Record<string, unknown> | null = null
-        controlRight.insertBefore = (el: Record<string, unknown>) => {
+        controlRight.insertBefore = (el: Record<string, unknown>, ref?: Record<string, unknown> | null) => {
           el.parentElement = controlRight
+          el.nextElementSibling = ref ?? null
           el.hasAttribute = (k: string) =>
             (el.getAttribute as (key: string) => string | null)(k) !== null
           el.getBoundingClientRect = () =>
