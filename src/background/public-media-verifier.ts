@@ -407,7 +407,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: "公开播放接口未返回有效的公开 DASH 或传统流地址，已拒绝切片"
+      reasonCode: "NO_PUBLIC_STREAM",
+      reason: "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
     }
   }
 

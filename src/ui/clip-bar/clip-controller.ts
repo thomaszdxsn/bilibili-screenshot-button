@@ -440,22 +440,37 @@ export class ClipBarController {
     if (cRect.width <= 0 || cRect.height <= 0) return
 
     const barRect = this.barEl.getBoundingClientRect()
-    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 185)
+    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 175)
     const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
 
-    // Keep internal top-docking ONLY when player has enough width & height so the Clip Bar stays
-    // strictly above the bottom 38% subtitle + native control bar safe zone.
+    // Measure native bottom progress/control bar so Clip Bar sits snugly just above it (04a / 04c)
+    let bottomOffsetPx = 54
+    if (typeof container.querySelector === "function") {
+      const ctrlBar =
+        container.querySelector<HTMLElement>(".bpx-player-progress-wrap") ||
+        container.querySelector<HTMLElement>(".bpx-player-control-bottom") ||
+        container.querySelector<HTMLElement>(".bpx-player-control-wrap")
+      if (ctrlBar && typeof ctrlBar.getBoundingClientRect === "function") {
+        const ctrlRect = ctrlBar.getBoundingClientRect()
+        if (ctrlRect.height > 0 && ctrlRect.top > cRect.top && ctrlRect.top < cRect.bottom) {
+          bottomOffsetPx = Math.round(clampNumber(cRect.bottom - ctrlRect.top + 10, 48, 92))
+        }
+      }
+    }
+
+    // Keep internal bottom-docking right above the progress bar when player has enough room
+    // without obscuring the upper/middle video subject.
     const fitsSafelyInside =
       cRect.height >= 360 &&
       cRect.width >= 560 &&
-      12 + naturalBarH <= cRect.height * 0.62
+      bottomOffsetPx + naturalBarH <= cRect.height - 24
 
     if (fitsSafelyInside) {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-compact")
       this.barEl.style.left = ""
-      this.barEl.style.top = ""
-      this.barEl.style.bottom = ""
+      this.barEl.style.top = "auto"
+      this.barEl.style.bottom = `${bottomOffsetPx}px`
       this.barEl.style.maxHeight = ""
       return
     }

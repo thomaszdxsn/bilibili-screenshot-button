@@ -3,7 +3,8 @@ import { createIconElement } from "../shared/icons"
 import {
   loadSettings,
   OPTIONAL_CLIP_ORIGINS,
-  OPTIONAL_CLIP_PERMISSIONS
+  OPTIONAL_CLIP_PERMISSIONS,
+  subscribeSettings
 } from "../shared/settings"
 import {
   applyDocumentTheme,
@@ -14,21 +15,33 @@ import {
 const params = new URLSearchParams(window.location.search)
 const requestId = params.get("req") || ""
 const canRecord = params.get("canRecord") === "1"
+const paramTheme = params.get("theme")
+const explicitTheme = paramTheme === "dark" || paramTheme === "light" ? paramTheme : null
 
 const locale = getUiLocale()
 document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
 document.title = t("开启公开片段快速保存", "Enable Quick Save for public clips", locale)
 
-// Sync theme from chrome.storage.local in case user switched appearance inside player settings
+// P2-5: Respect explicit `?theme=` param (already resolved from live settings by Background SW),
+// while still syncing from chrome.storage.local when opened without `?theme=` or on live setting changes.
 if (typeof chrome !== "undefined" && chrome.storage?.local) {
-  void loadSettings().then((s) => {
+  let activeMode: "system" | "light" | "dark" = explicitTheme ?? "system"
+  if (!explicitTheme) {
+    void loadSettings().then((s) => {
+      activeMode = s.themeMode
+      writeCachedThemeMode(s.themeMode)
+      applyDocumentTheme(s.themeMode, document)
+    })
+  }
+  subscribeSettings((s) => {
+    activeMode = s.themeMode
     writeCachedThemeMode(s.themeMode)
     applyDocumentTheme(s.themeMode, document)
-    watchSystemThemeChange(() => {
-      if (s.themeMode === "system") {
-        applyDocumentTheme("system", document)
-      }
-    })
+  })
+  watchSystemThemeChange(() => {
+    if (activeMode === "system") {
+      applyDocumentTheme("system", document)
+    }
   })
 }
 
@@ -100,8 +113,8 @@ detailsSummaryEl.textContent = t("查看需要访问的 B 站视频播放域名"
 const detailLines = [
   ...OPTIONAL_CLIP_ORIGINS,
   t(
-    "仅在快速保存片段时补齐来源请求头，用完立即清除",
-    "Adds required site Referer header only during Quick Save, then clears immediately",
+    "只在你快速保存片段时访问这些视频播放地址，用完后立即结束",
+    "Only accessed while Quick Save is running; never used in the background",
     locale
   )
 ]

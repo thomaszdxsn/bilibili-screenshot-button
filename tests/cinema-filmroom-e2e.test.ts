@@ -8,6 +8,8 @@ import * as esbuild from "esbuild"
 import { describe, expect, it } from "vitest"
 import { normalizeSettings } from "../src/shared/settings"
 import { resolveEffectiveTheme } from "../src/shared/theme"
+import { toFriendlyClipError } from "../src/shared/i18n"
+import { verifyPublicMediaFromBilibiliApi } from "../src/background/public-media-verifier"
 import {
   insertRetroFrameChronologically,
   MAX_RECENT_CC_ENTRIES
@@ -232,6 +234,90 @@ describe("Cinema Filmroom dual-theme tokens, retro insertion & zero-emoji contra
       const content = readFileSync(resolve(ROOT, rel), "utf8")
       expect(bannedEmoji.test(content), `${rel} must not contain native emoji`).toBe(false)
     }
+  })
+
+  it("P2-1 & P2-7: enforces WCAG AA >= 4.5:1 contrast on all Dark/Light tokens and zero engineering/QA jargon in user-visible copy", async () => {
+    const lum = (hex: string): number => {
+      const n = parseInt(hex.slice(1), 16)
+      const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+        const s = v / 255
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+      })
+      return 0.2126 * r + 0.7152 * g + 0.722 * b
+    }
+    const cr = (a: string, b: string): number => {
+      const l1 = Math.max(lum(a), lum(b))
+      const l2 = Math.min(lum(a), lum(b))
+      return (l1 + 0.05) / (l2 + 0.05)
+    }
+
+    const extractVar = (css: string, blockRe: RegExp, varName: string): string => {
+      const m = css.match(blockRe)
+      expect(m, `Missing CSS block ${blockRe}`).not.toBeNull()
+      const vm = m![0].match(new RegExp(`${varName}:\\s*(#[0-9a-fA-F]{6})`))
+      expect(vm, `Missing CSS var ${varName}`).not.toBeNull()
+      return vm![1]
+    }
+
+    const popupCss = readFileSync(resolve(ROOT, "src/popup/popup.css"), "utf8")
+    const permHtml = readFileSync(resolve(ROOT, "src/popup/permission.html"), "utf8")
+    const overlayCss = readFileSync(resolve(ROOT, "src/content/player/overlay-styles.ts"), "utf8")
+
+    for (const [label, css, lightBlock, darkBlock] of [
+      ["popup.css", popupCss, /:root,\s*html\[data-theme="light"\][\s\S]*?\}/, /html\[data-theme="dark"\][\s\S]*?\}/],
+      ["permission.html", permHtml, /:root,\s*html\[data-theme="light"\][\s\S]*?\}/, /html\[data-theme="dark"\][\s\S]*?\}/],
+      ["overlay-styles.ts", overlayCss, /:host\(\[data-theme="light"\]\)[\s\S]*?\}/, /:host,\s*:host\(\[data-theme="dark"\]\)[\s\S]*?\}/]
+    ] as const) {
+      const lightAccent = extractVar(css, lightBlock, "--bs-accent")
+      const lightAccentFg = extractVar(css, lightBlock, "--bs-accent-fg")
+      const lightMuted = extractVar(css, lightBlock, "--bs-text-muted")
+      const lightCanvas = extractVar(css, lightBlock, "--bs-canvas")
+      const lightSurface = extractVar(css, lightBlock, "--bs-surface-1")
+
+      expect(cr("#FFFFFF", lightAccent), `${label} light CTA`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(lightAccentFg, lightSurface), `${label} light accent fg`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(lightAccentFg, "#FCE9EE"), `${label} light pill fg`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(lightMuted, lightCanvas), `${label} light muted on canvas`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(lightMuted, lightSurface), `${label} light muted on surface`).toBeGreaterThanOrEqual(4.5)
+
+      const darkAccent = extractVar(css, darkBlock, "--bs-accent")
+      const darkAccentFg = extractVar(css, darkBlock, "--bs-accent-fg")
+      const darkMuted = extractVar(css, darkBlock, "--bs-text-muted")
+      const darkCanvas = extractVar(css, darkBlock, "--bs-canvas")
+      const darkSurface = extractVar(css, darkBlock, "--bs-surface-1")
+
+      expect(cr("#FFFFFF", darkAccent), `${label} dark CTA`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(darkAccentFg, darkSurface), `${label} dark accent fg`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(darkAccentFg, "#3A202A"), `${label} dark pill fg`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(darkMuted, darkCanvas), `${label} dark muted on canvas`).toBeGreaterThanOrEqual(4.5)
+      expect(cr(darkMuted, darkSurface), `${label} dark muted on surface`).toBeGreaterThanOrEqual(4.5)
+    }
+
+    // P2-7: Zero engineering/QA jargon in verifier empty-stream error, i18n detail, stitch empty CC, and permission details
+    const emptyPlay = await verifyPublicMediaFromBilibiliApi({
+      pageUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/x/web-interface/view")) {
+          return new Response(
+            JSON.stringify({ code: 0, data: { bvid: "BV1xx411c7mD", cid: 101, duration: 120 } }),
+            { status: 200 }
+          )
+        }
+        return new Response(JSON.stringify({ code: 0, data: { timelength: 120000 } }), { status: 200 })
+      }
+    })
+    expect(emptyPlay.ok).toBe(false)
+    if (!emptyPlay.ok) {
+      expect(emptyPlay.reason).not.toMatch(/DASH|sidx|EBML|CDN/i)
+      const zhFriendly = toFriendlyClipError(emptyPlay.reason, "zh", emptyPlay.reasonCode)
+      expect(zhFriendly.summary).not.toMatch(/DASH|sidx|EBML|CDN/i)
+      expect(zhFriendly.detail || "").not.toMatch(/DASH|sidx|EBML|CDN/i)
+    }
+
+    const stitchSrc = readFileSync(resolve(ROOT, "src/ui/stitch-drawer/stitch-controller.ts"), "utf8")
+    const permSrc = readFileSync(resolve(ROOT, "src/popup/permission.ts"), "utf8")
+    expect(stitchSrc).not.toContain("虚假空白字幕列表")
+    expect(permSrc).not.toContain("来源请求头")
   })
 })
 
@@ -668,4 +754,407 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
       server.close()
     }
   }, 45_000)
+
+  it("P1-1/P1-2/P1-4/P1-5 & P2-2/P2-3/P2-4/P2-5/P2-6 reverse-regression suite in real Headless Chromium", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { ClipBarController } from "./src/ui/clip-bar/clip-controller.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+(window as unknown as { __runRegressions: () => Promise<unknown> }).__runRegressions = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    showToast: (m: string, v?: "success" | "info" | "error", o?: unknown) => void;
+    stitchController: {
+      addCurrentFrame: (o?: unknown) => Promise<boolean>;
+      retroCaptureAt: (t: number) => Promise<boolean>;
+      toggleAutoCapture: () => void;
+      stopAutoCapture: () => void;
+      collapseCapsule: () => void;
+      openOrStart: () => void;
+      openWorkbench: () => void;
+      closeWorkbench: () => void;
+      applyPreset: (id: "standard" | "bilingual" | "vertical") => void;
+      undoLastEdit: () => boolean;
+      clearQueue: (o?: unknown) => void;
+      onVideoRouteChanged: (k: string) => void;
+      isCrossVideoLocked: () => boolean;
+      getFrameCount: () => number;
+      getRecentCcEntries: () => Array<{ timestampSec: number; text: string }>;
+      ccPollTimer: number | null;
+    };
+  };
+
+  const video = document.querySelector("video") as HTMLVideoElement;
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = 320;
+  srcCanvas.height = 180;
+  const sctx = srcCanvas.getContext("2d")!;
+  sctx.fillStyle = "#221a20";
+  sctx.fillRect(0, 0, 320, 180);
+
+  let fakeTime = 42.0;
+  let fakePaused = false;
+  let fakeSrc = "blob:https://www.bilibili.com/v1";
+  let seekDelayMs = 12;
+
+  Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+  Object.defineProperty(video, "videoWidth", { get: () => 320, configurable: true });
+  Object.defineProperty(video, "videoHeight", { get: () => 180, configurable: true });
+  Object.defineProperty(video, "duration", { get: () => 330, configurable: true });
+  Object.defineProperty(video, "paused", { get: () => fakePaused, configurable: true });
+  Object.defineProperty(video, "ended", { get: () => false, configurable: true });
+  Object.defineProperty(video, "currentSrc", { get: () => fakeSrc, configurable: true });
+  Object.defineProperty(video, "currentTime", {
+    get: () => fakeTime,
+    set: (v: number) => {
+      fakeTime = v;
+      video.dispatchEvent(new Event("seeking"));
+      setTimeout(() => video.dispatchEvent(new Event("seeked")), seekDelayMs);
+    },
+    configurable: true
+  });
+  video.pause = () => {
+    fakePaused = true;
+    video.dispatchEvent(new Event("pause"));
+  };
+  video.play = async () => {
+    fakePaused = false;
+    video.dispatchEvent(new Event("play"));
+  };
+
+  const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (img: CanvasImageSource, ...rest: number[]) {
+    if (img === video) return (origDrawImage as (...args: unknown[]) => void).apply(this, [srcCanvas, ...rest]);
+    return (origDrawImage as (...args: unknown[]) => void).apply(this, [img, ...rest]);
+  };
+
+  await ctrl.init();
+  await priv.stitchController.addCurrentFrame();
+  const host = document.getElementById("bilishot-overlay-host")!;
+  const shadow = host.shadowRoot!;
+
+  // === P1-1a: User manual seek to 70s mid-retro MUST cancel retro (stay at 70, NEVER jump to 42 or add frame!) ===
+  seekDelayMs = 60;
+  const retroP1 = priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 15));
+  // Shift+S / addCurrentFrame MUST be blocked while retroInFlight!
+  const blockedAddDuringRetro = await priv.stitchController.addCurrentFrame({ silent: true });
+  // User manually scrubs to 70s!
+  video.currentTime = 70.0;
+  await retroP1;
+  await new Promise((r) => setTimeout(r, 80));
+  const afterManualSeekTime = fakeTime;
+  const afterManualSeekCount = priv.stitchController.getFrameCount();
+
+  // === P1-1b: Same-URL source reset (emptied + new currentSrc) mid-retro MUST cancel (stay at 0, NEVER jump back!) ===
+  fakeTime = 42.0;
+  fakePaused = false;
+  const retroP2 = priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 15));
+  fakeSrc = "blob:https://www.bilibili.com/v2";
+  fakeTime = 0;
+  video.dispatchEvent(new Event("emptied"));
+  await retroP2;
+  await new Promise((r) => setTimeout(r, 80));
+  const afterSrcResetTime = fakeTime;
+
+  // === P1-1c: User manual pause mid-retro MUST cancel retro & NEVER resume play! ===
+  fakeTime = 42.0;
+  fakePaused = false;
+  const retroP3 = priv.stitchController.retroCaptureAt(37.0);
+  await new Promise((r) => setTimeout(r, 15));
+  video.pause();
+  await retroP3;
+  await new Promise((r) => setTimeout(r, 80));
+  const stayedPausedAfterManualPause = fakePaused === true;
+  const countAfterManualPause = priv.stitchController.getFrameCount();
+
+  seekDelayMs = 10;
+  fakeTime = 42.0;
+  fakePaused = false;
+
+  // === P1-2: Workbench edit -> close -> capture new frame -> reopen workbench -> Undo MUST NOT drop newly captured frame! ===
+  await priv.stitchController.addCurrentFrame(); // 2 frames
+  priv.stitchController.openWorkbench();
+  priv.stitchController.applyPreset("bilingual");
+  priv.stitchController.closeWorkbench();
+  fakeTime = 55.0;
+  await priv.stitchController.addCurrentFrame(); // 3 frames
+  priv.stitchController.openWorkbench();
+  const undoBtnDisabledAfterNewFrame = (shadow.querySelector('[data-role="undo-edit-btn"]') as HTMLButtonElement).disabled;
+  // === P2-3: Seam pixel ruler NOT clipped inside overflow:hidden viewport & Clear Confirm Tab focus trap ===
+  const pxRulerEl = shadow.querySelector('[data-role="seam-px-ruler"]') as HTMLElement;
+  const pxRulerInsideViewport = Boolean(pxRulerEl.closest(".bs-slice-viewport"));
+  const sliceRect = pxRulerEl.closest(".bs-wysiwyg-slice")!.getBoundingClientRect();
+  const pxRulerRect = pxRulerEl.getBoundingClientRect();
+  const pxRulerUnclipped = pxRulerRect.top >= sliceRect.top && pxRulerRect.height >= 16;
+
+  // Open Clear confirm modal & verify Tab focus trap cycles strictly inside modal (never escapes to body!)
+  (shadow.querySelector('[data-role="workbench-clear-btn"]') as HTMLButtonElement).click();
+  const confirmBackdrop = shadow.querySelector('[data-role="clear-confirm-backdrop"]') as HTMLElement;
+  const keepBtn = shadow.querySelector('[data-role="confirm-keep-btn"]') as HTMLButtonElement;
+  const clearBtn = shadow.querySelector('[data-role="confirm-clear-btn"]') as HTMLButtonElement;
+  const tabEvent1 = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+  confirmBackdrop.dispatchEvent(tabEvent1);
+  const focusAfterTab1IsClear = shadow.activeElement === clearBtn;
+  const tabEvent2 = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+  confirmBackdrop.dispatchEvent(tabEvent2);
+  const focusAfterTab2IsKeep = shadow.activeElement === keepBtn;
+  keepBtn.click();
+  priv.stitchController.closeWorkbench();
+
+  // === P2-2: Main row 0px vertical shift when auto-capture turns on + Focus preserved when new CC arrives + 295px 0px overflow ===
+  const ccEl = document.querySelector(".bpx-player-subtitle-panel-text") as HTMLElement;
+  ccEl.style.display = "block";
+  ccEl.textContent = "句一";
+  await new Promise((r) => setTimeout(r, 400));
+  // P2-6: Blank gap -> same sentence reappears -> recorded as 2nd entry in recentCcEntries!
+  ccEl.textContent = "";
+  await new Promise((r) => setTimeout(r, 400));
+  ccEl.textContent = "句一";
+  await new Promise((r) => setTimeout(r, 400));
+  const repeatedCcCount = priv.stitchController.getRecentCcEntries().length;
+
+  // Open capture panel, focus a CC row, trigger new CC line -> focus MUST NOT drop to null!
+  (shadow.querySelector('[data-role="stitch-capture-mode-btn"]') as HTMLButtonElement).click();
+  const firstCcRow = shadow.querySelector(".bs-cc-row") as HTMLButtonElement;
+  firstCcRow.focus();
+  ccEl.textContent = "句二触发增量刷新";
+  await new Promise((r) => setTimeout(r, 420));
+  const focusPreservedAfterCc = shadow.activeElement !== null && Boolean((shadow.activeElement as HTMLElement).dataset?.ccKey);
+  (shadow.querySelector('[data-role="capture-panel-close-btn"]') as HTMLButtonElement).click();
+
+  const mainRowYBeforeAuto = shadow.querySelector('[data-role="stitch-main-row"]')!.getBoundingClientRect().top;
+  priv.stitchController.toggleAutoCapture();
+  const mainRowYAfterAuto = shadow.querySelector('[data-role="stitch-main-row"]')!.getBoundingClientRect().top;
+
+  // === P1-4: Stacked interactive Toasts MUST NOT overlap compact badge "停止" button ===
+  priv.showToast("截图已保存", "success", { persistent: true, detail: "1920x1080 PNG" });
+  priv.showToast("已加 4 张", "success", { persistent: true });
+  priv.stitchController.collapseCapsule();
+  const stopBtn = shadow.querySelector('[data-role="compact-stop-btn"]') as HTMLButtonElement;
+  const stopRect = stopBtn.getBoundingClientRect();
+  const toastRect = shadow.querySelector(".bs-toast-stack")!.getBoundingClientRect();
+  const toastOverlapsStop = !(
+    toastRect.right <= stopRect.left ||
+    toastRect.left >= stopRect.right ||
+    toastRect.bottom <= stopRect.top ||
+    toastRect.top >= stopRect.bottom
+  );
+  const stopCenterEl = shadow.elementFromPoint(stopRect.left + stopRect.width / 2, stopRect.top + stopRect.height / 2);
+  const stopHitDirectly = stopCenterEl === stopBtn || Boolean(stopCenterEl?.closest?.('[data-role="compact-stop-btn"]'));
+  priv.stitchController.stopAutoCapture();
+  priv.stitchController.openOrStart();
+
+  // === P2-2: 295px ultra-narrow player -> 0px right overflow! ===
+  const playerEl = document.getElementById("bilibili-player")!;
+  playerEl.style.width = "295px";
+  priv.stitchController.openOrStart();
+  const shellRect295 = shadow.querySelector('[data-role="stitch-capsule-shell"]')!.getBoundingClientRect();
+  const ctaRect295 = shadow.querySelector(".bs-split-cta")!.getBoundingClientRect();
+  const playerRect295 = playerEl.getBoundingClientRect();
+  const narrowOverflowPx = Math.max(0, ctaRect295.right - shellRect295.right, shellRect295.right - playerRect295.right);
+  playerEl.style.width = "900px";
+
+  // === P1-5: Switch to p=2 locks, switch back to original p=1 auto-unlocks! ===
+  const origKey = location.pathname;
+  history.replaceState(null, "", "/video/BV1xx411c7mD/?p=2");
+  priv.stitchController.onVideoRouteChanged("/video/BV1xx411c7mD/|p=2");
+  const lockedOnP2 = priv.stitchController.isCrossVideoLocked() && Boolean(shadow.querySelector('[data-role="cross-video-card"]'));
+  history.replaceState(null, "", origKey);
+  priv.stitchController.onVideoRouteChanged(origKey);
+  const unlockedBackOnP1 = !priv.stitchController.isCrossVideoLocked() && Boolean(shadow.querySelector('[data-role="stitch-capsule-shell"]'));
+
+  // === P2-6: Clear queue stops 350ms CC polling timer ===
+  priv.stitchController.clearQueue({ allowUndo: false, silent: true });
+  const ccTimerNullAfterClear = priv.stitchController.ccPollTimer === null;
+
+  // === P2-4: A-B Clip Bar anchored right above bottom progress bar + 00:15 pill strictly above A/B flags (0 overlap!) ===
+  history.replaceState(null, "", "/video/BV1xx411c7mD/");
+  const clip = new ClipBarController({
+    getVideo: () => video,
+    getMediaSnapshot: () => ({
+      videoEl: video,
+      videoSrc: fakeSrc,
+      href: "https://www.bilibili.com/video/BV1xx411c7mD/",
+      videoKey: "/video/BV1xx411c7mD/",
+      bvid: "BV1xx411c7mD",
+      routeGeneration: 0
+    }),
+    getOverlayRoot: () => shadow,
+    isDrmDetected: () => false,
+    showToast: () => {},
+    checkPermissions: async () => ({ granted: false }),
+    verifyPublicMedia: async () => ({
+      ok: true,
+      grantId: "g1",
+      bvid: "BV1xx411c7mD",
+      cid: 1,
+      authoritativeDurationSec: 330,
+      isPublicUgc: true,
+      hasDash: false,
+      rawHadAudio: true,
+      playInfo: null
+    })
+  });
+  clip.getComplianceStatus = () => ({ allowed: true });
+  clip.show();
+  const clipBarRect = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const ctrlBarRect = document.querySelector(".bpx-player-control-bottom")!.getBoundingClientRect();
+  const moveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
+  const startThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
+  const endThumbRect = shadow.querySelector('[data-role="clip-end-thumb"]')!.getBoundingClientRect();
+  const clipDockedAboveCtrl = clipBarRect.bottom <= ctrlBarRect.top && clipBarRect.top > 200;
+  const durationClearOfFlags = moveGripRect.bottom <= startThumbRect.top + 1 && moveGripRect.bottom <= endThumbRect.top + 1;
+  clip.close();
+
+  return {
+    blockedAddDuringRetro,
+    afterManualSeekTime,
+    afterManualSeekCount,
+    afterSrcResetTime,
+    stayedPausedAfterManualPause,
+    countAfterManualPause,
+    undoBtnDisabledAfterNewFrame,
+    pxRulerInsideViewport,
+    pxRulerUnclipped,
+    focusAfterTab1IsClear,
+    focusAfterTab2IsKeep,
+    repeatedCcCount,
+    focusPreservedAfterCc,
+    mainRowShiftPx: Math.abs(mainRowYAfterAuto - mainRowYBeforeAuto),
+    toastOverlapsStop,
+    stopHitDirectly,
+    narrowOverflowPx,
+    lockedOnP2,
+    unlockedBackOnP1,
+    ccTimerNullAfterClear,
+    clipDockedAboveCtrl,
+    durationClearOfFlags
+  };
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    // Serve on localhost so history.replaceState works identically to real Bilibili URLs!
+    const html = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+      <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:900px;height:565px;background:#000">
+        <div class="bpx-player-video-wrap"><video style="width:100%;height:520px"></video></div>
+        <div class="bpx-player-subtitle-wrap">
+          <div class="bpx-player-subtitle-panel-text" style="display:none;width:240px;height:24px"></div>
+        </div>
+        <div class="bpx-player-control-bottom" style="position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;justify-content:flex-end">
+          <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center;height:35px">
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+          </div>
+        </div>
+      </div>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const url = `http://127.0.0.1:${addr.port}/video/BV1xx411c7mD/`
+
+    try {
+      const r = await runChromeHarness(chromePath, url, async (evalInPage) => {
+        await evalInPage(`${iife.outputFiles[0].text}; true`)
+        return evalInPage<Record<string, unknown>>("window.__runRegressions()")
+      })
+
+      expect(r.blockedAddDuringRetro).toBe(false)
+      expect(r.afterManualSeekTime).toBe(70)
+      expect(r.afterManualSeekCount).toBe(1)
+      expect(r.afterSrcResetTime).toBe(0)
+      expect(r.stayedPausedAfterManualPause).toBe(true)
+      expect(r.countAfterManualPause).toBe(1)
+      expect(r.undoBtnDisabledAfterNewFrame).toBe(true)
+      expect(r.pxRulerInsideViewport).toBe(false)
+      expect(r.pxRulerUnclipped).toBe(true)
+      expect(r.focusAfterTab1IsClear).toBe(true)
+      expect(r.focusAfterTab2IsKeep).toBe(true)
+      expect(r.repeatedCcCount).toBe(2)
+      expect(r.focusPreservedAfterCc).toBe(true)
+      expect(r.mainRowShiftPx).toBe(0)
+      expect(r.toastOverlapsStop).toBe(false)
+      expect(r.stopHitDirectly).toBe(true)
+      expect(r.narrowOverflowPx).toBe(0)
+      expect(r.lockedOnP2).toBe(true)
+      expect(r.unlockedBackOnP1).toBe(true)
+      expect(r.ccTimerNullAfterClear).toBe(true)
+      expect(r.clipDockedAboveCtrl).toBe(true)
+      expect(r.durationClearOfFlags).toBe(true)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("P2-5: theme-init.js resolves authoritative chrome.storage.local over stale localStorage even if popup.js never executes", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
+    const themeInitCode = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/theme-init.js"), "utf8")
+    const popupCss = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.css"), "utf8")
+
+    const pageHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${popupCss}</style></head><body><main class="popup">Test</main></body></html>`
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(pageHtml)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const addr = server.address() as { port: number }
+    const url = `http://127.0.0.1:${addr.port}/`
+
+    try {
+      const res = await runChromeHarness(chromePath, url, async (evalInPage) => {
+        return evalInPage<{ theme: string | null; vis: string; bg: string; syncedCache: string | null }>(`(async () => {
+          localStorage.setItem("bilishot_theme_mode_v1", "light");
+          window.chrome = {
+            storage: {
+              local: {
+                get: async () => ({ bilishot_settings_v1: { themeMode: "dark" } })
+              }
+            }
+          };
+          ${themeInitCode}
+          await new Promise((r) => setTimeout(r, 30));
+          return {
+            theme: document.documentElement.dataset.theme || null,
+            vis: document.documentElement.style.visibility,
+            bg: getComputedStyle(document.body).backgroundColor,
+            syncedCache: localStorage.getItem("bilishot_theme_mode_v1")
+          };
+        })()`)
+      })
+
+      expect(res.theme).toBe("dark")
+      expect(res.vis).toBe("")
+      expect(res.bg).toBe("rgb(18, 16, 19)")
+      expect(res.syncedCache).toBe("dark")
+    } finally {
+      server.close()
+    }
+  }, 30_000)
 })

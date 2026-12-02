@@ -9,18 +9,19 @@ html[data-theme="light"] {
   --bs-border-strong: #C9BEB0;
   --bs-text-primary: #1C1917;
   --bs-text-secondary: #57534E;
-  --bs-text-muted: #78716C;
-  --bs-accent: #E63F68;
-  --bs-accent-deep: #CC2A53;
+  --bs-text-muted: #66605B;
+  --bs-accent: #C82550;
+  --bs-accent-deep: #AD1E44;
+  --bs-accent-fg: #B41E46;
   --bs-accent-soft: #FCE9EE;
   --bs-accent-text: #FFFFFF;
-  --bs-amber: #A85D08;
+  --bs-amber: #8F4D06;
   --bs-amber-soft: #FEF3DC;
   --bs-amber-border: #E9C88B;
-  --bs-teal: #0E7C6F;
+  --bs-teal: #0B6E62;
   --bs-teal-soft: #E6F7F4;
   --bs-teal-border: #9EDDD3;
-  --bs-crimson: #DC264B;
+  --bs-crimson: #C41E40;
   --bs-crimson-soft: #FDECEF;
   --bs-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%2357534E' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
 }
@@ -35,9 +36,10 @@ html[data-theme="dark"] {
   --bs-border-strong: rgba(255, 244, 238, 0.20);
   --bs-text-primary: #F8F4F0;
   --bs-text-secondary: #ABA2A8;
-  --bs-text-muted: #726970;
-  --bs-accent: #F2557A;
-  --bs-accent-deep: #D93B62;
+  --bs-text-muted: #968D94;
+  --bs-accent: #C82B54;
+  --bs-accent-deep: #B02248;
+  --bs-accent-fg: #FF7396;
   --bs-accent-soft: rgba(242, 85, 122, 0.16);
   --bs-accent-text: #FFFFFF;
   --bs-amber: #F4B860;
@@ -46,8 +48,8 @@ html[data-theme="dark"] {
   --bs-teal: #2DD4BF;
   --bs-teal-soft: rgba(45, 212, 191, 0.14);
   --bs-teal-border: rgba(45, 212, 191, 0.36);
-  --bs-crimson: #FF4D6D;
-  --bs-crimson-soft: rgba(255, 77, 109, 0.15);
+  --bs-crimson: #FF6B85;
+  --bs-crimson-soft: rgba(255, 77, 109, 0.16);
   --bs-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%23ABA2A8' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
 }
 
@@ -144,7 +146,7 @@ body {
 }
 
 .section-head.accent {
-  color: var(--bs-accent);
+  color: var(--bs-accent-fg);
 }
 
 .guide-list {

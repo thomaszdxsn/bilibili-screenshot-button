@@ -190,6 +190,21 @@ export interface FriendlyErrorInfo {
 
 const CJK_RE = /[\u4e00-\u9fff]/
 
+function sanitizeChineseDetail(raw: string, reasonCode?: string): string | undefined {
+  if (!raw && !reasonCode) return undefined
+  if (reasonCode === "NO_PUBLIC_STREAM") {
+    return "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
+  }
+  if (/\b(dash|sidx|ebml|fmp4|byte-range|cdn|referer|grantid)\b/i.test(raw)) {
+    const httpMatch = raw.match(/HTTP\s+(\d{3})/i)
+    const codeMatch = raw.match(/code\s*[:=]?\s*(-?\d+)/i)
+    if (httpMatch) return `连接暂时异常（${httpMatch[0]}），请稍后重试或改用边播边录`
+    if (codeMatch) return `视频接口返回异常（${codeMatch[1]}），暂不支持保存片段`
+    return "暂时无法快速读取所选片段，请重试或改用边播边录"
+  }
+  return raw || reasonCode
+}
+
 function buildLocalizedDetail(
   raw: string,
   locale: UiLocale,
@@ -198,7 +213,7 @@ function buildLocalizedDetail(
 ): string | undefined {
   if (!raw && !reasonCode) return undefined
   if (locale === "zh") {
-    return raw || reasonCode
+    return sanitizeChineseDetail(raw, reasonCode)
   }
   // English UI MUST NEVER leak raw Chinese diagnostic strings into View details.
   const httpMatch = raw.match(/HTTP\s+(\d{3})/i)

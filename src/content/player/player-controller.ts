@@ -498,6 +498,11 @@ export class BiliShotPlayerController {
       container.appendChild(this.overlayHost)
     }
 
+    if (typeof container.getBoundingClientRect === "function") {
+      const w = container.getBoundingClientRect().width
+      this.overlayHost.setAttribute("data-narrow", w > 0 && w < 560 ? "1" : "0")
+    }
+
     return this.shadowRoot!
   }
 
@@ -1228,28 +1233,73 @@ export class BiliShotPlayerController {
 
   private positionMicroMenu(anchorBtn: HTMLElement): void {
     if (!this.microMenuEl) return
+    const menu = this.microMenuEl
+    // Reset dynamic height/scroll limits so we measure true natural height first
+    menu.style.maxHeight = ""
+    menu.style.overflowY = ""
+
     const btnRect = anchorBtn.getBoundingClientRect()
-    const menuRect = this.microMenuEl.getBoundingClientRect()
-    const menuW = menuRect.width || 240
-    const menuH = menuRect.height || 248
+    const menuRect = menu.getBoundingClientRect()
+    const menuW = menuRect.width || 248
+    const naturalH = menuRect.height || 248
 
-    const left = Math.max(
-      12,
-      Math.min(window.innerWidth - menuW - 12, btnRect.left + btnRect.width / 2 - menuW / 2)
+    const edge = 8
+    const gapTarget = 4
+    const availAbove = Math.floor(btnRect.top - gapTarget - edge)
+    const availBelow = Math.floor(window.innerHeight - btnRect.bottom - gapTarget - edge)
+
+    let left = Math.max(
+      edge,
+      Math.min(window.innerWidth - menuW - edge, btnRect.left + btnRect.width / 2 - menuW / 2)
     )
-    // 4px gap: hover bridge is 1px into the menu + gap + 1px onto the button top (6px / -5px).
-    const top = Math.max(12, btnRect.top - menuH - 4)
-    this.microMenuEl.style.left = `${left}px`
-    this.microMenuEl.style.top = `${top}px`
+    let top: number
+    let allowBridge = false
 
-    const menuBottom = this.microMenuEl.getBoundingClientRect().bottom
-    const gap = Math.max(0, Math.round(btnRect.top - menuBottom))
-    if (gap <= 0) {
-      this.microMenuEl.style.setProperty("--bs-menu-bridge-h", "0px")
-      this.microMenuEl.style.setProperty("--bs-menu-bridge-bottom", "0px")
+    if (naturalH <= availAbove) {
+      // Normal case: sits cleanly 4px above the split button with 6px/-5px hover bridge
+      top = Math.round(btnRect.top - naturalH - gapTarget)
+      allowBridge = true
+    } else if (availAbove >= 100) {
+      // P1-3: Short viewport (e.g. 930x235 where btnRect.top ~ 168px): cap maxHeight + scroll
+      // so menu bottom stops strictly at btnRect.top - 4px and NEVER overlaps the camera button!
+      menu.style.maxHeight = `${availAbove}px`
+      menu.style.overflowY = "auto"
+      top = edge
+      allowBridge = true
+    } else if (availBelow >= 100) {
+      // Button near top of viewport: flip cleanly below button so camera stays 100% clickable
+      const maxH = Math.max(80, availBelow)
+      if (naturalH > maxH) {
+        menu.style.maxHeight = `${maxH}px`
+        menu.style.overflowY = "auto"
+      }
+      top = Math.round(btnRect.bottom + gapTarget)
+      allowBridge = false
     } else {
-      this.microMenuEl.style.setProperty("--bs-menu-bridge-h", `${gap + 2}px`)
-      this.microMenuEl.style.setProperty("--bs-menu-bridge-bottom", `-${gap + 1}px`)
+      // Extreme ultra-short viewport: place beside button horizontally so btnRect is NEVER covered
+      const maxH = Math.max(80, window.innerHeight - edge * 2)
+      menu.style.maxHeight = `${maxH}px`
+      menu.style.overflowY = "auto"
+      top = edge
+      if (btnRect.left - menuW - 8 >= edge) {
+        left = Math.round(btnRect.left - menuW - 8)
+      } else {
+        left = Math.min(window.innerWidth - menuW - edge, Math.round(btnRect.right + 8))
+      }
+      allowBridge = false
+    }
+
+    menu.style.left = `${Math.round(left)}px`
+    menu.style.top = `${top}px`
+
+    const menuBottom = menu.getBoundingClientRect().bottom
+    const gap = allowBridge ? Math.max(0, Math.round(btnRect.top - menuBottom)) : 0
+    if (gap <= 0) {
+      menu.style.setProperty("--bs-menu-bridge-h", "0px")
+      menu.style.setProperty("--bs-menu-bridge-bottom", "0px")
+    } else {
+      menu.style.setProperty("--bs-menu-bridge-h", `${gap + 2}px`)
+      menu.style.setProperty("--bs-menu-bridge-bottom", `-${gap + 1}px`)
     }
   }
 

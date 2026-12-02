@@ -67,8 +67,22 @@ export const MAX_RECENT_CC_ENTRIES = 6
 const RETRO_DUPLICATE_TOLERANCE_SEC = 0.25
 
 interface RecentCcEntry {
+  key: string
   timestampSec: number
   text: string
+}
+
+interface RetroCaptureTransaction {
+  txId: number
+  queueGeneration: number
+  sourceVideoKey: string
+  video: HTMLVideoElement
+  videoSrc: string
+  originTime: number
+  wasPaused: boolean
+  cancelled: boolean
+  abortCtrl: AbortController
+  activeSeekTarget: number | null
 }
 
 interface ClearedUndoSnapshot {
@@ -149,15 +163,29 @@ export function insertRetroFrameChronologically<
   return { inserted: true, earlierThanCover: false, duplicate: false }
 }
 
-function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<void> {
+function seekVideoAndWait(
+  video: HTMLVideoElement,
+  targetTime: number,
+  signal?: AbortSignal
+): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Seek aborted", "AbortError"))
+      return
+    }
     const safeTarget = Math.max(
       0,
       Math.min(Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime, targetTime)
     )
     if (Math.abs(video.currentTime - safeTarget) < 0.03) {
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => resolve())
+        window.requestAnimationFrame(() => {
+          if (signal?.aborted) {
+            reject(new DOMException("Seek aborted", "AbortError"))
+          } else {
+            resolve()
+          }
+        })
       } else {
         resolve()
       }
@@ -169,13 +197,38 @@ function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<
       if (timer !== null) window.clearTimeout(timer)
       video.removeEventListener("seeked", onSeeked)
       video.removeEventListener("error", onError)
+      video.removeEventListener("emptied", onAbort)
+      signal?.removeEventListener("abort", onAbort)
     }
-    const onSeeked = () => {
+    const onAbort = () => {
       if (settled) return
       settled = true
       cleanup()
+      reject(new DOMException("Seek aborted", "AbortError"))
+    }
+    const onSeeked = () => {
+      if (settled) return
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      // Verify the video actually landed near our intended target (reject user manual seek elsewhere!)
+      if (Math.abs(video.currentTime - safeTarget) >= 0.6) {
+        settled = true
+        cleanup()
+        reject(new DOMException("Seek target superseded", "AbortError"))
+        return
+      }
+      settled = true
+      cleanup()
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => resolve())
+        window.requestAnimationFrame(() => {
+          if (signal?.aborted || Math.abs(video.currentTime - safeTarget) >= 0.6) {
+            reject(new DOMException("Seek aborted", "AbortError"))
+          } else {
+            resolve()
+          }
+        })
       } else {
         resolve()
       }
@@ -186,8 +239,10 @@ function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<
       cleanup()
       reject(new Error("Seek failed"))
     }
-    video.addEventListener("seeked", onSeeked, { once: true })
+    video.addEventListener("seeked", onSeeked)
     video.addEventListener("error", onError, { once: true })
+    video.addEventListener("emptied", onAbort, { once: true })
+    signal?.addEventListener("abort", onAbort, { once: true })
     timer = window.setTimeout(() => {
       if (settled) return
       settled = true
@@ -209,7 +264,7 @@ export class StitchWorkbenchController {
   private sourceVideoKey = ""
   private sourceTitle = ""
   private sourceUpName = ""
-  private videoChangedNotice = false
+  private destroyed = false
   private capsuleVisible = false
   private compactMode = false
   private userCollapsed = false
@@ -227,10 +282,14 @@ export class StitchWorkbenchController {
   private nextUndoSnapshotId = 1
   private lastEditUndo: EditUndoStep | null = null
 
-  // Silent round-trip back-capture & real CC observation (max 6 entries)
+  // Cancellable silent round-trip back-capture & real CC observation (max 6 entries)
   private retroInFlight = false
+  private activeRetroTx: RetroCaptureTransaction | null = null
+  private nextRetroTxId = 1
   private failedReturnTimeSec: number | null = null
   private recentCcEntries: RecentCcEntry[] = []
+  private nextCcEntryId = 1
+  private lastVisibleCcLine = ""
   private hasObservedCcThisVideo = false
   private currentVisibleCcText = ""
   private ccPollTimer: number | null = null
@@ -304,8 +363,38 @@ export class StitchWorkbenchController {
     return this.recentCcEntries
   }
 
+  public isCrossVideoLocked(): boolean {
+    if (this.frames.length === 0 || !this.sourceVideoKey) return false
+    const currentKey = getVideoMetadata().videoKey
+    return Boolean(currentKey && currentKey !== this.sourceVideoKey)
+  }
+
   public isRetroInFlight(): boolean {
     return this.retroInFlight
+  }
+
+  private cancelActiveRetroTx(): void {
+    const tx = this.activeRetroTx
+    if (tx) {
+      tx.cancelled = true
+      this.activeRetroTx = null
+      tx.abortCtrl.abort()
+    }
+    this.retroInFlight = false
+  }
+
+  private isRetroTxValid(tx: RetroCaptureTransaction): boolean {
+    if (this.destroyed || tx.cancelled || tx.abortCtrl.signal.aborted) return false
+    if (this.activeRetroTx !== tx) return false
+    if (this.queueGeneration !== tx.queueGeneration) return false
+    const curVideo = this.deps.getVideo()
+    if (!curVideo || curVideo !== tx.video) return false
+    const curSrc = curVideo.currentSrc || curVideo.src || ""
+    if (curSrc !== tx.videoSrc) return false
+    const curKey = getVideoMetadata().videoKey
+    if (curKey !== tx.sourceVideoKey) return false
+    if (this.isCrossVideoLocked()) return false
+    return true
   }
 
   public getFailedReturnTimeSec(): number | null {
@@ -355,6 +444,7 @@ export class StitchWorkbenchController {
     this.config = { ...snap.config }
     const byId = new Map(this.frames.map((f) => [f.id, f]))
     const reordered: StitchFrame[] = []
+    const seenIds = new Set<string>()
     for (const st of snap.frameStates) {
       const f = byId.get(st.id)
       if (!f) continue
@@ -364,6 +454,13 @@ export class StitchWorkbenchController {
       f.subtitleEnabled = st.subtitleEnabled
       f.customCrop = st.customCrop ? { ...st.customCrop } : null
       reordered.push(f)
+      seenIds.add(f.id)
+    }
+    // Preserve any frames captured after the edit snapshot so undo NEVER silently drops newer frames or leaks URLs
+    for (const f of this.frames) {
+      if (!seenIds.has(f.id)) {
+        reordered.push(f)
+      }
     }
     if (reordered.length > 0) {
       this.frames = reordered
@@ -398,6 +495,12 @@ export class StitchWorkbenchController {
   }
 
   private pollVisibleCcSubtitle(): void {
+    // P2-6: Never pollute recent CC history during retro seek round-trip, cross-video lock, or when idle/destroyed
+    if (this.destroyed || this.retroInFlight || this.isCrossVideoLocked()) return
+    if (this.frames.length === 0 && !this.autoCaptureArmed) {
+      this.stopCcObserver()
+      return
+    }
     const video = this.deps.getVideo()
     if (!video || !Number.isFinite(video.currentTime)) return
     const currentVideoKey = getVideoMetadata().videoKey
@@ -406,6 +509,7 @@ export class StitchWorkbenchController {
       (this.ccBoundVideoKey && currentVideoKey && this.ccBoundVideoKey !== currentVideoKey)
     ) {
       this.recentCcEntries = []
+      this.lastVisibleCcLine = ""
       this.hasObservedCcThisVideo = false
       this.currentVisibleCcText = ""
       this.failedReturnTimeSec = null
@@ -416,18 +520,26 @@ export class StitchWorkbenchController {
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
     const txt = extractVisibleSubtitle(subtitleRoot).trim()
     this.currentVisibleCcText = txt
-    if (!txt) return
+    if (!txt) {
+      // Blank gap resets lastVisibleCcLine so a repeated sentence appearing later can re-enter recent CC history
+      this.lastVisibleCcLine = ""
+      return
+    }
 
     this.hasObservedCcThisVideo = true
-    const last = this.recentCcEntries[this.recentCcEntries.length - 1]
-    if (last && last.text === txt) return
-    this.recentCcEntries.push({ timestampSec: video.currentTime, text: txt })
+    if (txt === this.lastVisibleCcLine) return
+    this.lastVisibleCcLine = txt
+    this.recentCcEntries.push({
+      key: `cc_${this.nextCcEntryId++}`,
+      timestampSec: video.currentTime,
+      text: txt
+    })
     if (this.recentCcEntries.length > MAX_RECENT_CC_ENTRIES) {
       this.recentCcEntries.shift()
     }
-    // Only re-render capture panel if it's currently open (NEVER disturb main row or focus!)
+    // P2-2: Incrementally update CC panel in place without destroying keyboard focus!
     if (this.capsuleVisible && !this.compactMode && !this.userCollapsed && this.capturePanelOpen) {
-      this.renderCapsule()
+      this.syncCapturePanelInPlace()
     }
   }
 
@@ -486,10 +598,10 @@ export class StitchWorkbenchController {
     this.sourceTitle = snap.sourceTitle
     this.sourceUpName = snap.sourceUpName
     this.config = { ...snap.config }
-    this.videoChangedNotice =
-      Boolean(this.sourceVideoKey) && getVideoMetadata().videoKey !== this.sourceVideoKey
+    this.lastEditUndo = null
     this.userCollapsed = false
     this.capsuleVisible = true
+    this.startCcObserver()
     if (this.compactMode || !this.requestExpandPrimaryPanel()) {
       this.compactMode = true
       this.removeCapsule()
@@ -508,9 +620,21 @@ export class StitchWorkbenchController {
       silent?: boolean
       expectedAutoGen?: number
       insertChronologically?: boolean
+      fromRetroTx?: boolean
     } = {}
   ): Promise<boolean> {
     const locale = getUiLocale()
+    if (this.destroyed) return false
+    // P1-1: Uniform mutual exclusion — block Shift+S, micro-menu, and manual clicks while retro back-capture is seeking!
+    if (this.retroInFlight && !options.fromRetroTx) {
+      if (!options.silent) {
+        this.deps.showToast(
+          t("正在补截画面，请稍候", "Back-capture in progress, please wait.", locale),
+          "info"
+        )
+      }
+      return false
+    }
     const video = this.deps.getVideo()
     if (!video) {
       if (!options.silent) {
@@ -528,7 +652,6 @@ export class StitchWorkbenchController {
       this.sourceVideoKey &&
       meta.videoKey !== this.sourceVideoKey
     ) {
-      this.videoChangedNotice = true
       this.stopAutoCapture()
       this.userCollapsed = false
       this.capsuleVisible = true
@@ -607,7 +730,6 @@ export class StitchWorkbenchController {
         this.sourceVideoKey = meta.videoKey
         this.sourceTitle = meta.title
         this.sourceUpName = meta.upName
-        this.videoChangedNotice = false
         this.updateAttributionDefault(captured.currentTimeSec)
       }
 
@@ -646,6 +768,8 @@ export class StitchWorkbenchController {
       createdUrl = null
 
       this.disposeUndoClearedSnapshot()
+      // P1-2: Queue structure changed -> invalidate any stale pre-capture workbench edit undo snapshot!
+      this.lastEditUndo = null
       this.editRevision++
       this.startCcObserver()
 
@@ -718,35 +842,79 @@ export class StitchWorkbenchController {
   }
 
   /**
-   * Silent Auto-Round-Trip Back-Capture:
-   * Locks origin time, play/pause state & video identity -> pauses -> seeks -> captures 1 frame
-   * (inserted chronologically without displacing cover) -> seeks back -> restores play/pause.
-   * Cancels return-trip if user manually scrubs or changes video.
-   * Only shows persistent fallback bar `未回到 MM:SS [返回 MM:SS]` if return-trip fails!
+   * Cancellable Silent Auto-Round-Trip Back-Capture (P1-1):
+   * - Creates a unique media transaction bound to video element, currentSrc, URL/P, queueGeneration, and original paused state.
+   * - Validates actual landed currentTime on every seeked event (`|currentTime - target| < 0.6`).
+   * - Immediately cancels transaction and relinquishes playback control upon user manual seek/play/pause, source reset, queue clear, route change, or destroy().
+   * - Only shows persistent fallback bar `未回到 MM:SS [返回 MM:SS]` if return-trip genuinely fails while the transaction is still valid!
    */
   public async retroCaptureAt(targetSec: number): Promise<boolean> {
     const locale = getUiLocale()
     const video = this.deps.getVideo()
-    if (!video || this.videoChangedNotice || this.retroInFlight) return false
+    if (this.destroyed || !video || this.isCrossVideoLocked() || this.retroInFlight) return false
     if (this.frames.length >= MAX_STITCH_FRAMES) return false
 
     const originTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
     const wasPaused = video.paused
     const originVideoKey = getVideoMetadata().videoKey
-    const originGen = this.queueGeneration
+    const originSrc = video.currentSrc || video.src || ""
     const safeTarget = Math.max(0, targetSec)
 
+    const tx: RetroCaptureTransaction = {
+      txId: this.nextRetroTxId++,
+      queueGeneration: this.queueGeneration,
+      sourceVideoKey: originVideoKey,
+      video,
+      videoSrc: originSrc,
+      originTime,
+      wasPaused,
+      cancelled: false,
+      abortCtrl: new AbortController(),
+      activeSeekTarget: null
+    }
+
+    this.activeRetroTx = tx
     this.retroInFlight = true
     this.failedReturnTimeSec = null
-    let programmaticSeek = false
-    let userInterrupted = false
 
-    const onSeeking = () => {
-      if (!programmaticSeek) {
-        userInterrupted = true
+    let initiatingOwnSeek = false
+    let initiatingOwnPause = false
+    let initiatingOwnPlay = false
+
+    const cancelTx = () => {
+      if (this.activeRetroTx === tx) {
+        this.cancelActiveRetroTx()
+      } else {
+        tx.cancelled = true
+        tx.abortCtrl.abort()
       }
     }
+
+    const onSeeking = () => {
+      if (initiatingOwnSeek) return
+      // If user manually dragged to a different spot away from our active seek target, immediately abort!
+      if (
+        tx.activeSeekTarget === null ||
+        Math.abs(video.currentTime - tx.activeSeekTarget) >= 0.6
+      ) {
+        cancelTx()
+      }
+    }
+    const onPause = () => {
+      if (!initiatingOwnPause) cancelTx()
+    }
+    const onPlay = () => {
+      if (!initiatingOwnPlay) cancelTx()
+    }
+    const onSourceReset = () => {
+      cancelTx()
+    }
+
     video.addEventListener("seeking", onSeeking)
+    video.addEventListener("pause", onPause)
+    video.addEventListener("play", onPlay)
+    video.addEventListener("emptied", onSourceReset)
+    video.addEventListener("loadedmetadata", onSourceReset)
     this.refreshCapsuleOrBadge()
 
     let capturedOk = false
@@ -754,58 +922,78 @@ export class StitchWorkbenchController {
 
     try {
       if (!wasPaused) {
-        video.pause()
-      }
-      programmaticSeek = true
-      try {
-        await seekVideoAndWait(video, safeTarget)
-      } finally {
-        programmaticSeek = false
+        initiatingOwnPause = true
+        try {
+          video.pause()
+        } finally {
+          initiatingOwnPause = false
+        }
       }
 
-      if (
-        !userInterrupted &&
-        originGen === this.queueGeneration &&
-        this.deps.getVideo() === video &&
-        getVideoMetadata().videoKey === originVideoKey
-      ) {
+      if (!this.isRetroTxValid(tx)) return false
+
+      tx.activeSeekTarget = safeTarget
+      initiatingOwnSeek = true
+      const forwardPromise = seekVideoAndWait(video, safeTarget, tx.abortCtrl.signal)
+      initiatingOwnSeek = false
+      await forwardPromise
+
+      if (this.isRetroTxValid(tx) && Math.abs(video.currentTime - safeTarget) < 0.6) {
         capturedOk = await this.addCurrentFrame({
           silent: false,
-          insertChronologically: true
+          insertChronologically: true,
+          fromRetroTx: true
         })
       }
-    } catch {
-      forwardFailed = true
-      this.deps.showToast(
-        t("未能跳转到目标位置，已尝试返回原处", "Could not seek to target; returning to original spot.", locale),
-        "error"
-      )
+    } catch (err) {
+      const isAborted = err instanceof DOMException && err.name === "AbortError"
+      if (!isAborted && this.isRetroTxValid(tx)) {
+        forwardFailed = true
+        this.deps.showToast(
+          t("未能跳转到目标位置，已尝试返回原处", "Could not seek to target; returning to original spot.", locale),
+          "error"
+        )
+      }
     } finally {
-      // Always attempt return-trip unless user manually scrubbed or switched video!
-      const stillSameVideo =
-        !userInterrupted &&
-        this.deps.getVideo() === video &&
-        getVideoMetadata().videoKey === originVideoKey &&
-        !this.videoChangedNotice
-
-      if (stillSameVideo) {
-        programmaticSeek = true
+      // ONLY attempt return-trip if this transaction is STILL valid (not superseded by user seek/pause/play/src swap/clear/destroy!)
+      if (this.isRetroTxValid(tx)) {
+        tx.activeSeekTarget = originTime
+        initiatingOwnSeek = true
+        const returnPromise = seekVideoAndWait(video, originTime, tx.abortCtrl.signal)
+        initiatingOwnSeek = false
         try {
-          await seekVideoAndWait(video, originTime)
-          if (!wasPaused && !userInterrupted && this.deps.getVideo() === video) {
-            void video.play().catch(() => {})
+          await returnPromise
+          if (this.isRetroTxValid(tx)) {
+            if (!wasPaused) {
+              initiatingOwnPlay = true
+              try {
+                void video.play().catch(() => {})
+              } finally {
+                initiatingOwnPlay = false
+              }
+            }
+            this.failedReturnTimeSec = null
           }
-          this.failedReturnTimeSec = null
-        } catch {
-          this.failedReturnTimeSec = originTime
-        } finally {
-          programmaticSeek = false
+        } catch (retErr) {
+          const isAborted = retErr instanceof DOMException && retErr.name === "AbortError"
+          if (!isAborted && this.isRetroTxValid(tx)) {
+            this.failedReturnTimeSec = originTime
+          }
         }
       }
 
       video.removeEventListener("seeking", onSeeking)
-      this.retroInFlight = false
-      this.refreshCapsuleOrBadge()
+      video.removeEventListener("pause", onPause)
+      video.removeEventListener("play", onPlay)
+      video.removeEventListener("emptied", onSourceReset)
+      video.removeEventListener("loadedmetadata", onSourceReset)
+      if (this.activeRetroTx === tx) {
+        this.activeRetroTx = null
+        this.retroInFlight = false
+      }
+      if (!this.destroyed) {
+        this.refreshCapsuleOrBadge()
+      }
     }
 
     return capturedOk && !forwardFailed
@@ -951,6 +1139,23 @@ export class StitchWorkbenchController {
         cancel()
         return
       }
+      // P2-3: Strict Tab / Shift+Tab focus trap inside Clear Confirmation modal!
+      if (e.key === "Tab") {
+        const focusables = [keepBtn, clearBtn]
+        const active =
+          (this.deps.getOverlayRoot().activeElement as HTMLElement | null) ??
+          (document.activeElement as HTMLElement | null)
+        e.preventDefault()
+        if (e.shiftKey) {
+          const next = active === focusables[0] ? focusables[1] : focusables[0]
+          next.focus()
+        } else {
+          const next = active === focusables[1] ? focusables[0] : focusables[1]
+          next.focus()
+        }
+        e.stopPropagation()
+        return
+      }
       e.stopPropagation()
     })
 
@@ -1082,10 +1287,12 @@ export class StitchWorkbenchController {
     const clearedCount = this.frames.length
     const hadFrames = clearedCount > 0
     this.closeConfirmModal()
+    this.cancelActiveRetroTx()
     this.queueGeneration++
     const clearedAtGen = this.queueGeneration
     this.editRevision++
     this.stopAutoCapture()
+    this.stopCcObserver()
     this.cancelMiniPreviewTimer()
     this.cancelWysiwygRender()
     this.cleanupActivePointer()
@@ -1094,6 +1301,7 @@ export class StitchWorkbenchController {
     this.capturePanelOpen = false
     this.exportMenuOpen = false
     this.lastEditUndo = null
+    this.lastVisibleCcLine = ""
 
     let snapshotId: number | null = null
     if (options.allowUndo && hadFrames) {
@@ -1117,7 +1325,6 @@ export class StitchWorkbenchController {
 
     this.frames = []
     this.sourceVideoKey = ""
-    this.videoChangedNotice = false
     this.capsuleVisible = false
     this.userCollapsed = false
     this.compactMode = false
@@ -1309,33 +1516,47 @@ export class StitchWorkbenchController {
   }
 
   public onVideoRouteChanged(newVideoKey: string): void {
+    this.cancelActiveRetroTx()
     this.stopAutoCapture()
     this.recentCcEntries = []
+    this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
     this.currentVisibleCcText = ""
     this.capturePanelOpen = false
     this.exportMenuOpen = false
     this.failedReturnTimeSec = null
-    if (this.frames.length === 0 || !this.sourceVideoKey) return
-    if (newVideoKey && newVideoKey !== this.sourceVideoKey) {
-      this.videoChangedNotice = true
+    if (this.frames.length === 0 || !this.sourceVideoKey) {
+      this.stopCcObserver()
+      return
+    }
+    const locked = Boolean(newVideoKey && newVideoKey !== this.sourceVideoKey)
+    if (locked) {
+      this.stopCcObserver()
       this.capsuleVisible = true
       this.userCollapsed = false
-      if (!this.compactMode) {
-        this.removeCompactBadge()
-        this.renderCapsule()
-      } else {
-        this.renderCompactBadge()
+    } else {
+      // P1-5: Returned to original BV/P -> automatically unlock and restart CC observation!
+      this.startCcObserver()
+    }
+    if (!this.compactMode && !this.userCollapsed) {
+      this.removeCompactBadge()
+      this.renderCapsule()
+      if (!locked) {
+        this.requestMiniPreviewRender(true)
       }
-      if (this.modalOpen) {
-        this.renderWysiwygCanvas()
-      }
+    } else {
+      this.renderCompactBadge()
+    }
+    if (this.modalOpen) {
+      this.renderWysiwygCanvas()
     }
   }
 
   public onVideoSourceInvalidated(): void {
+    this.cancelActiveRetroTx()
     this.stopAutoCapture()
     this.recentCcEntries = []
+    this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
     this.currentVisibleCcText = ""
     this.capturePanelOpen = false
@@ -1346,6 +1567,8 @@ export class StitchWorkbenchController {
   }
 
   public destroy(): void {
+    this.destroyed = true
+    this.cancelActiveRetroTx()
     this.stopCcObserver()
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer)
@@ -1412,7 +1635,7 @@ export class StitchWorkbenchController {
       )
       return
     }
-    if (this.videoChangedNotice) {
+    if (this.isCrossVideoLocked()) {
       this.deps.showToast(
         t("这些画面来自上一条视频，请先开始新长图", "These frames are from the previous video. Start a new stitch first.", locale),
         "info"
@@ -1758,18 +1981,26 @@ export class StitchWorkbenchController {
     }
   }
 
-  private isNarrowPlayer(): boolean {
+  private getPlayerContainerWidth(): number {
     try {
       const root = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
       const parent = root?.host?.parentElement
       if (parent && typeof parent.getBoundingClientRect === "function") {
         const w = parent.getBoundingClientRect().width
-        if (w > 0 && w < 560) return true
+        if (w > 0) return w
       }
     } catch {
       // ignore
     }
-    return false
+    return 900
+  }
+
+  private isNarrowPlayer(): boolean {
+    return this.getPlayerContainerWidth() < 560
+  }
+
+  private isUltraNarrowPlayer(): boolean {
+    return this.getPlayerContainerWidth() < 340
   }
 
   private buildSplitExportCta(locale: "zh" | "en"): HTMLDivElement {
@@ -1938,6 +2169,29 @@ export class StitchWorkbenchController {
     )
     panel.appendChild(ccHeader)
 
+    const ccSlot = document.createElement("div")
+    ccSlot.dataset.role = "recent-cc-slot"
+    this.populateCapturePanelCcSlot(ccSlot, locale, atLimit)
+    panel.appendChild(ccSlot)
+
+    const autoSlot = document.createElement("div")
+    autoSlot.dataset.role = "auto-cc-slot"
+    this.populateCapturePanelAutoSlot(autoSlot, locale, atLimit)
+    panel.appendChild(autoSlot)
+
+    return panel
+  }
+
+  private populateCapturePanelCcSlot(
+    ccSlot: HTMLElement,
+    locale: "zh" | "en",
+    atLimit: boolean
+  ): void {
+    const activeEl = this.deps.getOverlayRoot().activeElement as HTMLElement | null
+    const focusedCcKey =
+      activeEl && ccSlot.contains(activeEl) ? activeEl.dataset.ccKey ?? null : null
+    ccSlot.replaceChildren()
+
     if (this.recentCcEntries.length > 0) {
       const ccList = document.createElement("div")
       ccList.className = "bs-cc-list"
@@ -1946,6 +2200,7 @@ export class StitchWorkbenchController {
         const row = document.createElement("button")
         row.type = "button"
         row.className = "bs-cc-row"
+        row.dataset.ccKey = entry.key
         row.disabled = this.retroInFlight || atLimit
         row.title = t("截取此句出现时的画面，再回到原位置", "Capture this line and return automatically", locale)
         const ts = document.createElement("span")
@@ -1964,7 +2219,13 @@ export class StitchWorkbenchController {
         })
         ccList.appendChild(row)
       }
-      panel.appendChild(ccList)
+      ccSlot.appendChild(ccList)
+      if (focusedCcKey) {
+        const match = ccList.querySelector<HTMLElement>(`[data-cc-key="${focusedCcKey}"]`)
+        if (match && !match.hasAttribute("disabled")) {
+          match.focus({ preventScroll: true })
+        }
+      }
     } else {
       const emptyBox = document.createElement("div")
       emptyBox.className = "bs-cc-empty-box"
@@ -1977,15 +2238,24 @@ export class StitchWorkbenchController {
       )
       const emptySub = document.createElement("small")
       emptySub.textContent = t(
-        "硬字幕随画面直接保留，无需识别文字；不展示虚假空白字幕列表。",
-        "Burned-in subtitles stay intact in captured frames.",
+        "画面里的字可直接截屏保留，不需要识别文字。",
+        "Burned-in text stays intact when you capture frames.",
         locale
       )
       emptyBox.append(emptyTitle, emptySub)
-      panel.appendChild(emptyBox)
+      ccSlot.appendChild(emptyBox)
     }
+  }
 
-    // 3) Auto-capture by player subtitles (strictly real readable CC; disabled with clear copy when no CC!)
+  private populateCapturePanelAutoSlot(
+    autoSlot: HTMLElement,
+    locale: "zh" | "en",
+    atLimit: boolean
+  ): void {
+    const activeEl = this.deps.getOverlayRoot().activeElement as HTMLElement | null
+    const wasFocused = Boolean(activeEl && autoSlot.contains(activeEl))
+    autoSlot.replaceChildren()
+
     const hasCc = this.hasObservedReadableCc()
     const autoCard = document.createElement("button")
     autoCard.type = "button"
@@ -2036,9 +2306,22 @@ export class StitchWorkbenchController {
       e.stopPropagation()
       this.toggleAutoCapture()
     })
-    panel.appendChild(autoCard)
+    autoSlot.appendChild(autoCard)
+    if (wasFocused && !autoCard.disabled) {
+      autoCard.focus({ preventScroll: true })
+    }
+  }
 
-    return panel
+  private syncCapturePanelInPlace(): void {
+    if (!this.capsuleEl) return
+    const panel = this.capsuleEl.querySelector<HTMLElement>('[data-role="stitch-capture-panel"]')
+    if (!panel) return
+    const locale = getUiLocale()
+    const atLimit = this.frames.length >= MAX_STITCH_FRAMES
+    const ccSlot = panel.querySelector<HTMLElement>('[data-role="recent-cc-slot"]')
+    if (ccSlot) this.populateCapturePanelCcSlot(ccSlot, locale, atLimit)
+    const autoSlot = panel.querySelector<HTMLElement>('[data-role="auto-cc-slot"]')
+    if (autoSlot) this.populateCapturePanelAutoSlot(autoSlot, locale, atLimit)
   }
 
   // ---- v1.1 Capsule Renderer ("One Result Card + Two Primary Actions", Fixed 3-Slot Row) ----
@@ -2072,10 +2355,34 @@ export class StitchWorkbenchController {
       this.persistentMiniCanvas = c
     }
 
+    // Capture focus inside capsule before rebuilding so keyboard navigation never drops to null!
+    const prevActive = this.deps.getOverlayRoot().activeElement as HTMLElement | null
+    const restoreFocusRole =
+      prevActive && this.capsuleEl.contains(prevActive) ? prevActive.dataset.role ?? null : null
+    const restoreFocusCcKey =
+      prevActive && this.capsuleEl.contains(prevActive) ? prevActive.dataset.ccKey ?? null : null
+
+    const restoreCapsuleFocus = () => {
+      if (!this.capsuleEl) return
+      if (restoreFocusCcKey) {
+        const ccMatch = this.capsuleEl.querySelector<HTMLElement>(`[data-cc-key="${restoreFocusCcKey}"]`)
+        if (ccMatch && !ccMatch.hasAttribute("disabled")) {
+          ccMatch.focus({ preventScroll: true })
+          return
+        }
+      }
+      if (restoreFocusRole) {
+        const roleMatch = this.capsuleEl.querySelector<HTMLElement>(`[data-role="${restoreFocusRole}"]`)
+        if (roleMatch && !roleMatch.hasAttribute("disabled")) {
+          roleMatch.focus({ preventScroll: true })
+        }
+      }
+    }
+
     this.capsuleEl.replaceChildren()
 
-    // Cross-video protection state
-    if (this.videoChangedNotice) {
+    // P1-5: Dynamic cross-video protection state (auto-unlocks when returning to original BV/P!)
+    if (this.isCrossVideoLocked()) {
       const card = document.createElement("div")
       card.className = "bs-cross-video-card"
       card.dataset.role = "cross-video-card"
@@ -2157,110 +2464,17 @@ export class StitchWorkbenchController {
       if (this.exportMenuOpen) {
         this.capsuleEl.appendChild(this.buildExportFormatMenu(locale))
       }
+      restoreCapsuleFocus()
       return
     }
 
     const narrow = this.isNarrowPlayer()
+    const ultraNarrow = this.isUltraNarrowPlayer()
     const shell = document.createElement("div")
-    shell.className = `bs-capsule-shell${narrow ? " is-narrow" : ""}`
+    shell.className = `bs-capsule-shell${narrow ? " is-narrow" : ""}${ultraNarrow ? " is-ultra-narrow" : ""}`
     shell.dataset.role = "stitch-capsule-shell"
 
-    // Fixed Status Slot 1: Auto-Capture (Running / Paused)
-    if (this.autoCaptureArmed) {
-      const video = this.deps.getVideo()
-      const isPaused = Boolean(!video || video.paused || video.ended)
-      const slot = document.createElement("div")
-      slot.className = `bs-capsule-status-slot ${isPaused ? "amber" : "teal"}`
-      slot.dataset.role = "auto-status-slot"
-
-      const left = document.createElement("div")
-      left.className = "bs-status-left"
-      const headline = document.createElement("span")
-      headline.className = "bs-status-headline"
-      const dot = document.createElement("span")
-      dot.className = `bs-dot ${isPaused ? "amber" : "teal"}`
-      headline.append(
-        dot,
-        document.createTextNode(
-          isPaused
-            ? t("已暂停，播放后继续", "Paused, resumes on play", locale)
-            : t(
-                `正在按字幕截图 · ${this.frames.length}/${MAX_STITCH_FRAMES}`,
-                `Capturing by subtitles · ${this.frames.length}/${MAX_STITCH_FRAMES}`,
-                locale
-              )
-        )
-      )
-      left.appendChild(headline)
-
-      if (!isPaused) {
-        const waitingSub = document.createElement("span")
-        waitingSub.className = "bs-status-sub"
-        waitingSub.dataset.role = "auto-waiting-sub"
-        waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
-        waitingSub.hidden = this.currentVisibleCcText.length > 0
-        left.appendChild(waitingSub)
-      }
-
-      const stopBtn = document.createElement("button")
-      stopBtn.type = "button"
-      stopBtn.className = "bs-status-stop-btn"
-      stopBtn.dataset.role = "auto-stop-btn"
-      stopBtn.textContent = t("停止", "Stop", locale)
-      stopBtn.title = t(
-        `停止自动截图，保留已加的 ${this.frames.length} 张`,
-        `Stop auto-capture and keep ${this.frames.length} frames`,
-        locale
-      )
-      stopBtn.addEventListener("click", (e) => {
-        e.stopPropagation()
-        this.stopAutoCapture()
-      })
-
-      slot.append(left, stopBtn)
-      shell.appendChild(slot)
-    }
-
-    // Fixed Status Slot 2: Failed Return-Trip Fallback (ONLY appears if automatic return failed!)
-    if (this.failedReturnTimeSec !== null) {
-      const fmt = formatDisplayTime(this.failedReturnTimeSec)
-      const slot = document.createElement("div")
-      slot.className = "bs-capsule-status-slot amber"
-      slot.dataset.role = "return-fallback-slot"
-
-      const txt = document.createElement("span")
-      txt.className = "bs-status-headline"
-      txt.textContent = t(`未回到 ${fmt}`, `Did not return to ${fmt}`, locale)
-
-      const backBtn = document.createElement("button")
-      backBtn.type = "button"
-      backBtn.className = "bs-status-return-btn"
-      backBtn.dataset.role = "return-fallback-btn"
-      backBtn.textContent = t(`返回 ${fmt}`, `Return ${fmt}`, locale)
-      backBtn.title = t("重试跳回补截前的位置", "Retry returning to position before back-capture", locale)
-      backBtn.addEventListener("click", (e) => {
-        e.stopPropagation()
-        void this.retryFailedReturn()
-      })
-
-      slot.append(txt, backBtn)
-      shell.appendChild(slot)
-    }
-
-    // Fixed Status Slot 3: 20-frame Limit Reached
-    if (this.frames.length >= MAX_STITCH_FRAMES) {
-      const slot = document.createElement("div")
-      slot.className = "bs-capsule-status-slot crimson"
-      slot.dataset.role = "limit-reached-slot"
-      slot.textContent = t(
-        `已满 ${MAX_STITCH_FRAMES} 张，可复制或进编辑台移除画面`,
-        `Limit reached (${MAX_STITCH_FRAMES}). Copy or edit to remove frames.`,
-        locale
-      )
-      shell.appendChild(slot)
-    }
-
-    // Top Row: Unified Result Card + Independent Lossless Collapse Button
+    // Top Row: Unified Result Card + Independent Lossless Collapse Button (ALWAYS pinned at top of shell -> 0px shift!)
     const topRow = document.createElement("div")
     topRow.className = "bs-capsule-top-row"
 
@@ -2322,7 +2536,7 @@ export class StitchWorkbenchController {
     topRow.append(resultCard, collapseBtn)
     shell.appendChild(topRow)
 
-    // Bottom Main Row: PERMANENTLY FIXED 3 CONTROLS (never insert/remove buttons!)
+    // Bottom Main Row: PERMANENTLY FIXED 3 CONTROLS at fixed Y coordinate (ZERO vertical shift when status slots appear!)
     const mainRow = document.createElement("div")
     mainRow.className = "bs-capsule-main-row"
     mainRow.dataset.role = "stitch-main-row"
@@ -2333,16 +2547,20 @@ export class StitchWorkbenchController {
     addBtn.className = "bs-cap-slot-btn"
     addBtn.dataset.role = "stitch-add-btn"
     addBtn.disabled = this.frames.length >= MAX_STITCH_FRAMES || this.retroInFlight
-    addBtn.title = t(
+    const addAria = t(
       `把当前画面加入这张长图，不暂停视频（${keys.addStitch}）`,
       `Add current video frame without pausing (${keys.addStitch})`,
       locale
     )
+    addBtn.title = addAria
+    addBtn.setAttribute("aria-label", addAria)
     addBtn.append(
-      createIconElement("plus", 13),
-      document.createTextNode(t("截图加入", "Add frame", locale))
+      createIconElement("plus", 12),
+      document.createTextNode(
+        ultraNarrow ? t("加入", "Add", locale) : t("截图加入", "Add frame", locale)
+      )
     )
-    if (this.deps.getSettings().shortcutsEnabled) {
+    if (this.deps.getSettings().shortcutsEnabled && !narrow) {
       const kbd = document.createElement("span")
       kbd.className = "bs-cap-kbd"
       kbd.textContent = keys.addStitch
@@ -2366,7 +2584,7 @@ export class StitchWorkbenchController {
     )
     modeBtn.append(
       document.createTextNode(narrow ? t("采集", "Mode", locale) : t("采集方式", "Capture", locale)),
-      createIconElement("chevronDown", 13)
+      createIconElement("chevronDown", 12)
     )
     modeBtn.addEventListener("click", (e) => {
       e.stopPropagation()
@@ -2383,6 +2601,100 @@ export class StitchWorkbenchController {
 
     mainRow.append(addBtn, modeBtn, splitCta)
     shell.appendChild(mainRow)
+
+    // P2-2: Status slots render BELOW mainRow so the 3 fixed buttons NEVER shift vertically (deltaY === 0)!
+    if (this.autoCaptureArmed) {
+      const video = this.deps.getVideo()
+      const isPaused = Boolean(!video || video.paused || video.ended)
+      const slot = document.createElement("div")
+      slot.className = `bs-capsule-status-slot ${isPaused ? "amber" : "teal"}`
+      slot.dataset.role = "auto-status-slot"
+
+      const left = document.createElement("div")
+      left.className = "bs-status-left"
+      const headline = document.createElement("span")
+      headline.className = "bs-status-headline"
+      const dot = document.createElement("span")
+      dot.className = `bs-dot ${isPaused ? "amber" : "teal"}`
+      headline.append(
+        dot,
+        document.createTextNode(
+          isPaused
+            ? t("已暂停，播放后继续", "Paused, resumes on play", locale)
+            : t(
+                `正在按字幕截图 · ${this.frames.length}/${MAX_STITCH_FRAMES}`,
+                `Capturing by subtitles · ${this.frames.length}/${MAX_STITCH_FRAMES}`,
+                locale
+              )
+        )
+      )
+      left.appendChild(headline)
+
+      if (!isPaused) {
+        const waitingSub = document.createElement("span")
+        waitingSub.className = "bs-status-sub"
+        waitingSub.dataset.role = "auto-waiting-sub"
+        waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
+        waitingSub.hidden = this.currentVisibleCcText.length > 0
+        left.appendChild(waitingSub)
+      }
+
+      const stopBtn = document.createElement("button")
+      stopBtn.type = "button"
+      stopBtn.className = "bs-status-stop-btn"
+      stopBtn.dataset.role = "auto-stop-btn"
+      stopBtn.textContent = t("停止", "Stop", locale)
+      stopBtn.title = t(
+        `停止自动截图，保留已加的 ${this.frames.length} 张`,
+        `Stop auto-capture and keep ${this.frames.length} frames`,
+        locale
+      )
+      stopBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.stopAutoCapture()
+      })
+
+      slot.append(left, stopBtn)
+      shell.appendChild(slot)
+    }
+
+    if (this.failedReturnTimeSec !== null) {
+      const fmt = formatDisplayTime(this.failedReturnTimeSec)
+      const slot = document.createElement("div")
+      slot.className = "bs-capsule-status-slot amber"
+      slot.dataset.role = "return-fallback-slot"
+
+      const txt = document.createElement("span")
+      txt.className = "bs-status-headline"
+      txt.textContent = t(`未回到 ${fmt}`, `Did not return to ${fmt}`, locale)
+
+      const backBtn = document.createElement("button")
+      backBtn.type = "button"
+      backBtn.className = "bs-status-return-btn"
+      backBtn.dataset.role = "return-fallback-btn"
+      backBtn.textContent = t(`返回 ${fmt}`, `Return ${fmt}`, locale)
+      backBtn.title = t("重试跳回补截前的位置", "Retry returning to position before back-capture", locale)
+      backBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        void this.retryFailedReturn()
+      })
+
+      slot.append(txt, backBtn)
+      shell.appendChild(slot)
+    }
+
+    if (this.frames.length >= MAX_STITCH_FRAMES) {
+      const slot = document.createElement("div")
+      slot.className = "bs-capsule-status-slot crimson"
+      slot.dataset.role = "limit-reached-slot"
+      slot.textContent = t(
+        `已满 ${MAX_STITCH_FRAMES} 张，可复制或进编辑台移除画面`,
+        `Limit reached (${MAX_STITCH_FRAMES}). Copy or edit to remove frames.`,
+        locale
+      )
+      shell.appendChild(slot)
+    }
+
     this.capsuleEl.appendChild(shell)
 
     // Popover panels (below capsule, never shifts main row)
@@ -2405,6 +2717,7 @@ export class StitchWorkbenchController {
       hint.append(dot, txt)
       this.capsuleEl.appendChild(hint)
     }
+    restoreCapsuleFocus()
   }
 
   // ---- WYSIWYG Single-Canvas Editor (03 & 03B) ----
@@ -2540,7 +2853,7 @@ export class StitchWorkbenchController {
     const captureMoreBtn = document.createElement("button")
     captureMoreBtn.type = "button"
     captureMoreBtn.className = "bs-btn"
-    captureMoreBtn.disabled = this.videoChangedNotice || this.frames.length >= MAX_STITCH_FRAMES
+    captureMoreBtn.disabled = this.isCrossVideoLocked() || this.frames.length >= MAX_STITCH_FRAMES
     captureMoreBtn.append(
       createIconElement("plus", 14),
       document.createTextNode(t("加当前画面", "Add frame", locale))
@@ -3186,10 +3499,11 @@ export class StitchWorkbenchController {
       editSubBtn.dataset.role = "slice-edit-sub-btn"
       btnGroup.appendChild(editSubBtn)
 
+      const isLocked = this.isCrossVideoLocked()
       btnGroup.appendChild(
         makeBtn(
           t(`重截 ${formatDisplayTime(frame.timestampSec)}`, `Recapture`, locale),
-          this.videoChangedNotice
+          isLocked
             ? t("回到原视频可重新截图", "Return to original video to recapture", locale)
             : t(
                 `回到 ${formatDisplayTime(frame.timestampSec)} 重新截这张`,
@@ -3198,7 +3512,7 @@ export class StitchWorkbenchController {
               ),
           () => void this.recaptureFrame(frame.id),
           "",
-          this.videoChangedNotice
+          isLocked
         )
       )
 
@@ -3426,7 +3740,6 @@ export class StitchWorkbenchController {
         const topSeam = makeSeam("top")
         const bottomSeam = makeSeam("bottom")
         this.sliceSeams.set(frame.id, { top: topSeam, bottom: bottomSeam, pxLabel })
-        viewport.append(topSeam, bottomSeam)
       }
 
       viewport.addEventListener("dblclick", (e) => {
@@ -3435,6 +3748,15 @@ export class StitchWorkbenchController {
       })
 
       sliceEl.appendChild(viewport)
+
+      // P2-3: Attach red seam handles to sliceEl (overflow: visible) instead of viewport (overflow: hidden)
+      // so the pixel ruler (e.g. `112 px`) and drag pill are NEVER sliced in half!
+      if (!frame.isMain) {
+        const pair = this.sliceSeams.get(frame.id)
+        if (pair) {
+          sliceEl.append(pair.top, pair.bottom)
+        }
+      }
 
       const savedDraft = openDrafts.get(frame.id)
       if (savedDraft !== undefined) {
@@ -3665,6 +3987,7 @@ export class StitchWorkbenchController {
     }
 
     const [removed] = this.frames.splice(idx, 1)
+    this.lastEditUndo = null
     this.editRevision++
 
     if (removed.isMain && !this.frames.some((f) => f.isMain)) {
@@ -3719,7 +4042,7 @@ export class StitchWorkbenchController {
 
   private async recaptureFrame(frameId: string): Promise<void> {
     const locale = getUiLocale()
-    if (this.videoChangedNotice) {
+    if (this.isCrossVideoLocked()) {
       this.deps.showToast(
         t("回到原视频可重新截图", "Return to the original video to recapture this frame.", locale),
         "info"

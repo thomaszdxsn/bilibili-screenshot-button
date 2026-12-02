@@ -613,6 +613,16 @@ function hitAt(x: number, y: number) {
   priv.openMicroMenu(wrap, { pinned: true, byKeyboard: false });
   return (window as unknown as { __state: () => unknown }).__state();
 };
+(window as unknown as { __shortViewportMenu: () => unknown }).__shortViewportMenu = () => {
+  const priv = (window as unknown as { __priv: HarnessCtrl }).__priv;
+  const wrap = document.querySelector(".bpx-player-ctrl-bilishot-split") as HTMLElement;
+  wrap.style.position = "fixed";
+  wrap.style.top = "168px";
+  wrap.style.left = "620px";
+  wrap.style.zIndex = "10";
+  priv.openMicroMenu(wrap, { pinned: false, byKeyboard: false });
+  return (window as unknown as { __state: () => unknown }).__state();
+};
 `,
         resolveDir: ROOT,
         loader: "ts"
@@ -680,6 +690,21 @@ function hitAt(x: number, y: number) {
 
       const clamped = await api.evaluate<MouseProbe>("window.__clampMenu()")
       expect(clamped.bridgeH).toBe("0px")
+      expect(clamped.camCenterHit.camHit).toBe(true)
+      expect(clamped.camCenterHit.hostHit).toBe(false)
+
+      // P1-3 regression: 930x235-like short viewport (button at y=168) -> menu caps maxHeight strictly above button & camera click still fires!
+      const shortProbe = await api.evaluate<MouseProbe>("window.__shortViewportMenu()")
+      expect(shortProbe.menuOpen).toBe(true)
+      expect(shortProbe.menu).not.toBeNull()
+      expect(shortProbe.menu!.bottom).toBeLessThanOrEqual(shortProbe.wrap.top - 3)
+      expect(shortProbe.camCenterHit.camHit).toBe(true)
+      expect(shortProbe.camCenterHit.hostHit).toBe(false)
+      const clicksBeforeShort = shortProbe.camClicks
+      await api.mouseClick(shortProbe.cam.x, shortProbe.cam.y)
+      await delay(40)
+      const afterShortClick = await api.evaluate<MouseProbe>("window.__state()")
+      expect(afterShortClick.camClicks).toBe(clicksBeforeShort + 1)
     })
   }, 45_000)
 })

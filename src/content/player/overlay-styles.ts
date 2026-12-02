@@ -12,11 +12,12 @@ export const OVERLAY_SHADOW_CSS = `
   --bs-border-strong: rgba(255, 244, 238, 0.20);
   --bs-text-primary: #F8F4F0;
   --bs-text-secondary: #ABA2A8;
-  --bs-text-muted: #726970;
-  --bs-accent: #F2557A;
-  --bs-accent-deep: #D93B62;
+  --bs-text-muted: #968D94;
+  --bs-accent: #C82B54;
+  --bs-accent-deep: #B02248;
+  --bs-accent-fg: #FF7396;
   --bs-accent-soft: rgba(242, 85, 122, 0.16);
-  --bs-accent-border: rgba(242, 85, 122, 0.42);
+  --bs-accent-border: rgba(242, 85, 122, 0.45);
   --bs-accent-text: #FFFFFF;
   --bs-amber: #F4B860;
   --bs-amber-soft: rgba(244, 184, 96, 0.13);
@@ -24,9 +25,9 @@ export const OVERLAY_SHADOW_CSS = `
   --bs-teal: #2DD4BF;
   --bs-teal-soft: rgba(45, 212, 191, 0.13);
   --bs-teal-border: rgba(45, 212, 191, 0.36);
-  --bs-crimson: #FF4D6D;
-  --bs-crimson-soft: rgba(255, 77, 109, 0.15);
-  --bs-crimson-border: rgba(255, 77, 109, 0.42);
+  --bs-crimson: #FF6B85;
+  --bs-crimson-soft: rgba(255, 77, 109, 0.16);
+  --bs-crimson-border: rgba(255, 107, 133, 0.46);
   --bs-stage-bg: #121013;
   --bs-stage-dot: rgba(255, 244, 238, 0.055);
   --bs-inline-edit-bg: #18151B;
@@ -59,21 +60,22 @@ export const OVERLAY_SHADOW_CSS = `
   --bs-border-strong: #C9BEB0;
   --bs-text-primary: #1C1917;
   --bs-text-secondary: #57534E;
-  --bs-text-muted: #78716C;
-  --bs-accent: #E63F68;
-  --bs-accent-deep: #CC2A53;
+  --bs-text-muted: #66605B;
+  --bs-accent: #C82550;
+  --bs-accent-deep: #AD1E44;
+  --bs-accent-fg: #B41E46;
   --bs-accent-soft: #FCE9EE;
-  --bs-accent-border: rgba(230, 63, 104, 0.38);
+  --bs-accent-border: rgba(200, 37, 80, 0.38);
   --bs-accent-text: #FFFFFF;
-  --bs-amber: #A85D08;
+  --bs-amber: #8F4D06;
   --bs-amber-soft: #FEF3DC;
   --bs-amber-border: #E9C88B;
-  --bs-teal: #0E7C6F;
+  --bs-teal: #0B6E62;
   --bs-teal-soft: #E6F7F4;
   --bs-teal-border: #9EDDD3;
-  --bs-crimson: #DC264B;
+  --bs-crimson: #C41E40;
   --bs-crimson-soft: #FDECEF;
-  --bs-crimson-border: rgba(220, 38, 75, 0.36);
+  --bs-crimson-border: rgba(196, 30, 64, 0.38);
   --bs-stage-bg: #EFECE6;
   --bs-stage-dot: rgba(28, 25, 23, 0.065);
   --bs-inline-edit-bg: #18151B;
@@ -120,17 +122,28 @@ textarea:focus-visible,
 .bs-dot.crimson { background: var(--bs-crimson); }
 .bs-dot.accent { background: var(--bs-accent); }
 
-/* Toast (mounted inside fullscreen/player container) */
+/* Toast (mounted inside fullscreen/player container, top-left clear of top-right capsule & badge!) */
 .bs-toast-stack {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  top: 14px;
+  left: 14px;
+  right: auto;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 8px;
   z-index: 95;
   pointer-events: none;
-  max-width: min(396px, calc(100% - 32px));
+  max-width: min(360px, calc(50% - 20px));
+}
+
+:host([data-narrow="1"]) .bs-toast-stack {
+  top: auto;
+  bottom: 48px;
+  left: 8px;
+  right: 8px;
+  max-width: none;
+  align-items: stretch;
 }
 
 .bs-toast {
@@ -418,9 +431,15 @@ textarea:focus-visible,
 }
 
 .bs-capsule-shell.is-narrow {
-  width: 296px;
-  padding: 8px;
-  gap: 7px;
+  width: min(296px, 100%);
+  padding: 7px;
+  gap: 6px;
+}
+
+.bs-capsule-shell.is-ultra-narrow {
+  width: 100%;
+  padding: 6px;
+  gap: 5px;
 }
 
 /* Fixed top status slots (auto-capture, failed return-trip, limit reached) */
@@ -676,8 +695,42 @@ textarea:focus-visible,
 }
 
 .bs-capsule-shell.is-narrow .bs-cap-slot-btn {
+  padding: 0 6px;
+  font-size: 11px;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bs-capsule-shell.is-narrow .bs-split-cta-main {
   padding: 0 7px;
-  font-size: 11.5px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.bs-capsule-shell.is-narrow .bs-split-cta-caret {
+  width: 22px;
+}
+
+.bs-capsule-shell.is-narrow .bs-capsule-main-row {
+  gap: 4px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-cap-slot-btn .bs-icon-slot {
+  display: none !important;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-split-cta-main .bs-icon-slot {
+  display: none !important;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-thumb-wrap {
+  width: 56px;
+  height: 38px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-collapse-btn {
+  width: 38px;
+  font-size: 10px;
 }
 
 /* Unique Sakura Split Primary CTA: [Copy | v] */
@@ -1605,8 +1658,7 @@ textarea:focus-visible,
 .bs-seam-px {
   position: absolute;
   left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 4px;
   background: var(--bs-surface-float);
   color: var(--bs-amber);
   border: 1px solid var(--bs-crimson-border);
@@ -1624,9 +1676,8 @@ textarea:focus-visible,
 .bs-seam-grip {
   position: absolute;
   right: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  background: var(--bs-crimson);
+  top: 4px;
+  background: var(--bs-accent);
   color: #FFFFFF;
   font-size: 10.5px;
   font-weight: 600;
@@ -1638,6 +1689,8 @@ textarea:focus-visible,
 }
 
 .bs-seam-handle.bottom .bs-seam-grip {
+  top: auto;
+  bottom: 4px;
   opacity: 0;
   transition: opacity 0.14s ease;
 }
@@ -1853,12 +1906,13 @@ textarea:focus-visible,
 }
 
 /* =====================================================================
-   PUBLIC UGC A-B FILMSTRIP CLIP BAR (04a & 04c)
+   PUBLIC UGC A-B FILMSTRIP CLIP BAR (04a & 04c: docked right above bottom progress bar!)
    ===================================================================== */
 .bs-clip-bar {
   position: absolute;
   left: 50%;
-  top: 12px;
+  bottom: 52px;
+  top: auto;
   transform: translateX(-50%);
   width: min(760px, calc(100% - 28px));
   background: var(--bs-surface-float);
@@ -1866,13 +1920,13 @@ textarea:focus-visible,
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--bs-border-float);
   border-radius: 14px;
-  padding: 11px 14px;
+  padding: 9px 13px;
   box-shadow: var(--bs-shadow-panel);
   pointer-events: auto;
   z-index: 70;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 6px;
 }
 
 .bs-clip-bar.bs-clip-external {
@@ -1883,15 +1937,16 @@ textarea:focus-visible,
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 9px 12px;
-  gap: 7px;
+  gap: 6px;
   z-index: 2147483001;
 }
 
 .bs-clip-bar.bs-clip-compact {
-  top: 6px;
-  padding: 8px 10px;
-  gap: 6px;
-  max-height: calc(58% - 8px);
+  bottom: 44px;
+  top: auto;
+  padding: 7px 10px;
+  gap: 5px;
+  max-height: calc(56% - 8px);
   overflow-y: auto;
 }
 
@@ -1935,27 +1990,27 @@ textarea:focus-visible,
   background: var(--bs-inset);
   border: 1px solid var(--bs-border);
   border-radius: 10px;
-  padding: 8px 16px 7px;
+  padding: 6px 14px 5px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   box-shadow: var(--bs-shadow-inset);
 }
 
 .bs-range-slider {
   position: relative;
-  height: 46px;
+  height: 54px;
   display: flex;
   align-items: center;
   user-select: none;
   touch-action: none;
-  padding: 20px 6px 4px;
+  padding: 32px 6px 4px;
 }
 
 .bs-range-track {
   position: relative;
   width: 100%;
-  height: 7px;
+  height: 6px;
   border-radius: 999px;
   background: var(--bs-border-strong);
 }
@@ -1978,8 +2033,8 @@ textarea:focus-visible,
 
 .bs-range-playhead {
   position: absolute;
-  top: -5px;
-  bottom: -5px;
+  top: -4px;
+  bottom: -4px;
   width: 2px;
   background: var(--bs-text-primary);
   pointer-events: none;
@@ -1987,12 +2042,12 @@ textarea:focus-visible,
   z-index: 2;
 }
 
-/* Solid A/B Flag Handles */
+/* Solid A/B Flag Handles (strictly below duration pill -> 0 overlap even on 15s/330s short ranges!) */
 .bs-range-thumb {
   position: absolute;
   top: 50%;
-  width: 18px;
-  height: 28px;
+  width: 17px;
+  height: 24px;
   transform: translate(-50%, -62%);
   border: none;
   background: transparent;
@@ -2005,21 +2060,21 @@ textarea:focus-visible,
 }
 
 .bs-flag-head {
-  width: 18px;
-  height: 16px;
+  width: 17px;
+  height: 14px;
   border-radius: 4px;
   background: var(--bs-accent);
   color: #FFFFFF;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  line-height: 16px;
+  line-height: 14px;
   text-align: center;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
 .bs-flag-stem {
   width: 3px;
-  height: 14px;
+  height: 10px;
   border-radius: 2px;
   background: var(--bs-accent);
   border: 0.5px solid rgba(255, 255, 255, 0.75);
@@ -2029,13 +2084,13 @@ textarea:focus-visible,
   background: var(--bs-accent-deep);
 }
 
-/* Centered Amber Duration Move Grip */
+/* Centered Amber Duration Move Grip (strictly above A/B flag heads!) */
 .bs-range-move-grip {
   position: absolute;
-  top: -24px;
+  top: -36px;
   transform: translateX(-50%);
   min-width: 46px;
-  height: 19px;
+  height: 18px;
   border-radius: 6px;
   border: 1px solid var(--bs-amber-border);
   background: var(--bs-amber-soft);
@@ -2048,7 +2103,7 @@ textarea:focus-visible,
   align-items: center;
   justify-content: center;
   cursor: grab;
-  z-index: 3;
+  z-index: 5;
   padding: 0 7px;
 }
 
@@ -2191,7 +2246,7 @@ textarea:focus-visible,
 .bs-progress-pct {
   font-size: 13px;
   font-weight: 700;
-  color: var(--bs-accent);
+  color: var(--bs-accent-fg);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -2377,13 +2432,14 @@ textarea:focus-visible,
 
 @media (max-width: 720px) {
   .bs-clip-bar {
-    top: 8px;
-    padding: 9px 10px;
-    gap: 7px;
+    bottom: 44px;
+    padding: 8px 10px;
+    gap: 5px;
   }
   .bs-stitch-capsule-wrap {
     right: 8px;
     top: 46px;
+    max-width: calc(100% - 16px);
   }
   .bs-wysiwyg-stage {
     padding: 16px 14px 24px;
