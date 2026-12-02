@@ -21,6 +21,7 @@ export interface BoundedBootstrapResult {
 
 export interface BoundedBootstrapHandle {
   ready: Promise<BoundedBootstrapResult>
+  lateRawRecord: Promise<Record<string, unknown> | null>
   userTouchedTheme: boolean
   revealed: boolean
   lockedThemeMode: ThemeMode
@@ -47,9 +48,21 @@ export interface BoundedBootstrapHandle {
     resolveReady = resolve
   })
 
+  let lateRawRecordResolved = false
+  let resolveLateRawRecord!: (record: Record<string, unknown> | null) => void
+  const lateRawRecord = new Promise<Record<string, unknown> | null>((resolve) => {
+    resolveLateRawRecord = resolve
+  })
+  const settleLateRawRecord = (record: Record<string, unknown> | null) => {
+    if (lateRawRecordResolved) return
+    lateRawRecordResolved = true
+    resolveLateRawRecord(record)
+  }
+
   const cachedMode = readCachedThemeMode()
   const handle: BoundedBootstrapHandle = {
     ready,
+    lateRawRecord,
     userTouchedTheme: false,
     revealed: false,
     lockedThemeMode: cachedMode,
@@ -88,6 +101,7 @@ export interface BoundedBootstrapHandle {
 
     if (explicit) {
       applyDocumentTheme(explicit, document, explicit)
+      settleLateRawRecord(null)
       settle({ ...DEFAULT_SETTINGS, themeMode: explicit }, "explicit", explicit)
       return
     }
@@ -114,6 +128,7 @@ export interface BoundedBootstrapHandle {
           window.clearTimeout(guardTimer)
           const settings = resolveSettingsFromStorageRecord(res)
           handle.rawRecord = res ?? null
+          settleLateRawRecord(res ?? null)
           if (!settled) {
             // Arrived within bounded window -> apply authoritative theme BEFORE revealing!
             writeCachedThemeMode(settings.themeMode)
@@ -131,6 +146,7 @@ export interface BoundedBootstrapHandle {
         })
         .catch(() => {
           window.clearTimeout(guardTimer)
+          settleLateRawRecord(null)
           if (!settled) {
             applyDocumentTheme(cachedMode, document)
             reveal()
@@ -138,12 +154,14 @@ export interface BoundedBootstrapHandle {
           }
         })
     } else {
+      settleLateRawRecord(null)
       settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
     }
   } catch {
     const fallback = readCachedThemeMode()
     applyDocumentTheme(fallback, document)
     document.documentElement.style.visibility = ""
+    settleLateRawRecord(null)
     settle({ ...DEFAULT_SETTINGS, themeMode: fallback }, "cache-fallback", fallback)
   }
 })()

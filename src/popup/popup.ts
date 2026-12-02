@@ -4,6 +4,7 @@ import {
   hydrateSettingsStorageCache,
   loadSettingsWithStatus,
   saveSettingsStrict,
+  seedSettingsStorageCacheIfUnhydrated,
   subscribeSettings,
   type BiliShotSettings,
   type DefaultAction,
@@ -209,6 +210,15 @@ async function initPopup(): Promise<void> {
     const boot = await bootstrap.ready
     if (boot.rawRecord) {
       hydrateSettingsStorageCache(boot.rawRecord)
+    } else if (boot.source === "timeout") {
+      // P2-R7-1: When the initial bounded storage read resolves late (e.g. 420ms > 240ms timeout),
+      // silently seed settings.ts's layered mirror baseline (if no live onChanged already ran)
+      // WITHOUT triggering listeners or unlocking this window's theme!
+      void bootstrap.lateRawRecord.then((lateRecord) => {
+        if (lateRecord) {
+          seedSettingsStorageCacheIfUnhydrated(lateRecord)
+        }
+      })
     }
     settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
     windowThemeLocked = boot.source === "timeout" || boot.source === "cache-fallback"
@@ -270,6 +280,12 @@ async function initPopup(): Promise<void> {
   let confirmedSettings: BiliShotSettings = { ...settings }
   const inFlightByField = new Map<keyof BiliShotSettings, number>()
   let nextWriteSeq = 1
+  let saveFailureCount = 0
+  const syncSaveStateDataset = () => {
+    document.documentElement.dataset.inFlightSaves = String(inFlightByField.size)
+    document.documentElement.dataset.saveFailures = String(saveFailureCount)
+  }
+  syncSaveStateDataset()
 
   // P2-R4-2 & P1-R5-1: Field-diff subscription — sync confirmed values from real storage commits
   // (including late timed-out commits or cross-window writes) while preserving this window's theme lock!
@@ -295,6 +311,7 @@ async function initPopup(): Promise<void> {
       if (changedTheme) {
         windowThemeLocked = false
         if (bootstrap) {
+          bootstrap.userTouchedTheme = true
           bootstrap.lockedThemeMode = live.themeMode
         }
       } else {
@@ -317,6 +334,7 @@ async function initPopup(): Promise<void> {
     for (const k of keys) {
       inFlightByField.set(k, seq)
     }
+    syncSaveStateDataset()
 
     // Immediate visual feedback while strict per-field write runs, WITHOUT touching confirmedSettings or cache
     settings = { ...settings, ...patch }
@@ -342,6 +360,7 @@ async function initPopup(): Promise<void> {
         }
       }
       confirmedSettings = nextConfirmed
+      syncSaveStateDataset()
 
       if (patch.themeMode !== undefined) {
         windowThemeLocked = false
@@ -366,6 +385,8 @@ async function initPopup(): Promise<void> {
         }
       }
       settings = rolled
+      saveFailureCount += 1
+      syncSaveStateDataset()
       applyToDom(settings, false)
       // Persistent error state — NEVER auto-reverts to green "Auto-saved"!
       setStatusPill(t("保存失败，请重试", "Could not save", locale), true, false)

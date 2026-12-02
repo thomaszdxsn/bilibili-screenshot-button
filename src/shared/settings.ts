@@ -195,10 +195,12 @@ function getLocalStorageArea(): chrome.storage.StorageArea | null {
   return chrome.storage.local
 }
 
-// P2-R6-2: Separate layered storage mirrors (v2 per-field overrides > legacy aggregate key > defaults)
+// P2-R6-2 & P2-R7-1: Separate layered storage mirrors (v2 per-field overrides > legacy aggregate key > defaults)
 // so live `chrome.storage.onChanged` strictly enforces the exact same precedence as `loadSettings()`,
-// handles v2 deletions cleanly, and never lets a stale slow-write snapshot clobber unrelated fields!
+// handles v2 deletions cleanly, hydrates safely after cold-start timeouts, and never lets a stale snapshot
+// clobber fresher fields or invent phantom diffs!
 let hasHydratedStorageCache = false
+let liveStorageEventSeen = false
 let cachedLegacySettings: Partial<BiliShotSettings> = {}
 const cachedV2Overrides = new Map<keyof BiliShotSettings, unknown>()
 
@@ -210,12 +212,20 @@ function computeEffectiveSettings(): BiliShotSettings {
   return normalizeSettings(merged)
 }
 
-/**
- * Hydrates this JS context's layered settings cache from a raw `chrome.storage.local.get` record
- * (shared by `loadSettingsWithStatus` and `popup.ts` consuming `theme-init.ts` bootstrap record).
- */
-export function hydrateSettingsStorageCache(
-  record: Record<string, unknown> | null | undefined
+function snapshotCacheAsRawRecord(): Record<string, unknown> {
+  const record: Record<string, unknown> = {}
+  if (Object.keys(cachedLegacySettings).length > 0) {
+    record[SETTINGS_STORAGE_KEY] = { ...cachedLegacySettings }
+  }
+  for (const [k, v] of cachedV2Overrides.entries()) {
+    record[getSettingFieldStorageKey(k)] = v
+  }
+  return record
+}
+
+function applyRawRecordToCache(
+  record: Record<string, unknown> | null | undefined,
+  markHydrated: boolean
 ): BiliShotSettings {
   const legacyRaw = record?.[SETTINGS_STORAGE_KEY]
   cachedLegacySettings =
@@ -235,8 +245,36 @@ export function hydrateSettingsStorageCache(
       }
     }
   }
-  hasHydratedStorageCache = true
+  if (markHydrated) {
+    hasHydratedStorageCache = true
+  }
   return computeEffectiveSettings()
+}
+
+/**
+ * Hydrates this JS context's layered settings cache from a raw `chrome.storage.local.get` record
+ * (shared by `loadSettingsWithStatus` and `popup.ts` consuming `theme-init.ts` bootstrap record).
+ */
+export function hydrateSettingsStorageCache(
+  record: Record<string, unknown> | null | undefined
+): BiliShotSettings {
+  return applyRawRecordToCache(record, true)
+}
+
+/**
+ * P2-R7-1: Silently seeds the layered settings cache from a late initial storage read
+ * (e.g. `theme-init.ts`'s read settling after the 240ms reveal timeout) ONLY when this context
+ * has not yet hydrated and has not observed any live `chrome.storage.onChanged` event.
+ * Never triggers subscribers and never overwrites fresher live state.
+ */
+export function seedSettingsStorageCacheIfUnhydrated(
+  record: Record<string, unknown> | null | undefined
+): boolean {
+  if (hasHydratedStorageCache || liveStorageEventSeen || !record || typeof record !== "object") {
+    return false
+  }
+  applyRawRecordToCache(record, true)
+  return true
 }
 
 // P1-R5-1: Per-field serialized write queues!
@@ -381,92 +419,173 @@ export async function saveSettings(
   }
 }
 
-export function subscribeSettings(
-  listener: (
-    settings: BiliShotSettings,
-    changedKeys: Array<keyof BiliShotSettings>
-  ) => void
-): () => void {
+type SettingsListener = (
+  settings: BiliShotSettings,
+  changedKeys: Array<keyof BiliShotSettings>
+) => void
+
+const settingsSubscribers = new Set<SettingsListener>()
+let attachedStorageOnChanged: chrome.storage.StorageChangedEvent | null = null
+let pendingUnhydratedEvents: Array<Record<string, chrome.storage.StorageChange>> = []
+let isHydratingFromOnChanged = false
+
+function applyChangesAndNotifySubscribers(
+  changes: Record<string, chrome.storage.StorageChange>
+): void {
+  const prevEffective = computeEffectiveSettings()
+  let touchedRelevantKey = false
+
+  // 1. Update legacy aggregate mirror (v2 keys still win during computeEffectiveSettings!)
+  const legacyChange = changes[SETTINGS_STORAGE_KEY]
+  if (legacyChange) {
+    touchedRelevantKey = true
+    if (legacyChange.newValue && typeof legacyChange.newValue === "object") {
+      cachedLegacySettings = { ...(legacyChange.newValue as Partial<BiliShotSettings>) }
+    } else {
+      cachedLegacySettings = {}
+    }
+  }
+
+  // 2. Update per-field v2 override mirror (supports both writes AND deletions!)
+  for (const [storageKey, change] of Object.entries(changes)) {
+    const field = FIELD_KEY_TO_SETTING.get(storageKey)
+    if (!field) continue
+    touchedRelevantKey = true
+    if (change.newValue === undefined) {
+      // v2 key removed -> gracefully fall back to legacy aggregate key or DEFAULT_SETTINGS
+      cachedV2Overrides.delete(field)
+    } else {
+      const normalizedVal = normalizeSettings({ [field]: change.newValue })[field]
+      cachedV2Overrides.set(field, normalizedVal)
+    }
+  }
+
+  if (!touchedRelevantKey) return
+
+  const nextEffective = computeEffectiveSettings()
+  const changedKeys = ALL_SETTING_KEYS.filter((k) => prevEffective[k] !== nextEffective[k])
+  if (changedKeys.length === 0) return
+
+  for (const fn of [...settingsSubscribers]) {
+    fn(nextEffective, changedKeys)
+  }
+}
+
+/**
+ * Reconstructs the exact raw storage state immediately BEFORE a batch of `onChanged` events
+ * by walking the batch backwards and restoring each touched key's `oldValue`.
+ * Works identically regardless of which intermediate snapshot `area.get()` observed!
+ */
+function rewindRecordWithBatch(
+  baseRecord: Record<string, unknown>,
+  batch: ReadonlyArray<Record<string, chrome.storage.StorageChange>>
+): Record<string, unknown> {
+  const baseline: Record<string, unknown> = { ...baseRecord }
+  for (let i = batch.length - 1; i >= 0; i -= 1) {
+    for (const [storageKey, change] of Object.entries(batch[i])) {
+      if (storageKey !== SETTINGS_STORAGE_KEY && !FIELD_KEY_TO_SETTING.has(storageKey)) {
+        continue
+      }
+      if (change.oldValue === undefined) {
+        delete baseline[storageKey]
+      } else {
+        baseline[storageKey] = change.oldValue
+      }
+    }
+  }
+  return baseline
+}
+
+function flushUnhydratedEvents(): void {
+  if (isHydratingFromOnChanged || pendingUnhydratedEvents.length === 0) return
+  isHydratingFromOnChanged = true
+
+  const area = getLocalStorageArea()
+  const readPromise = area
+    ? withOptionalTimeout(
+        area.get(ALL_SETTINGS_STORAGE_READ_KEYS as string[]),
+        240,
+        "Storage read timed out"
+      )
+    : Promise.reject(new Error("Storage unavailable"))
+
+  void readPromise
+    .then((latestRecord) => {
+      const batch = pendingUnhydratedEvents.splice(0)
+      const baseline = rewindRecordWithBatch(latestRecord ?? {}, batch)
+      applyRawRecordToCache(baseline, true)
+      for (const eventChanges of batch) {
+        applyChangesAndNotifySubscribers(eventChanges)
+      }
+    })
+    .catch(() => {
+      // Even if `area.get()` fails/hangs, rewind `oldValue` before replaying `newValue`
+      // so untouched keys stay identical before/after and NEVER produce phantom `changedKeys`.
+      const batch = pendingUnhydratedEvents.splice(0)
+      const baseline = rewindRecordWithBatch(snapshotCacheAsRawRecord(), batch)
+      applyRawRecordToCache(baseline, false)
+      for (const eventChanges of batch) {
+        applyChangesAndNotifySubscribers(eventChanges)
+      }
+    })
+    .finally(() => {
+      isHydratingFromOnChanged = false
+      if (pendingUnhydratedEvents.length > 0) {
+        if (hasHydratedStorageCache) {
+          const rest = pendingUnhydratedEvents.splice(0)
+          for (const eventChanges of rest) {
+            applyChangesAndNotifySubscribers(eventChanges)
+          }
+        } else {
+          flushUnhydratedEvents()
+        }
+      }
+    })
+}
+
+const sharedOnChangedHandler = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string
+): void => {
+  if (areaName !== "local") return
+  const hasRelevant =
+    SETTINGS_STORAGE_KEY in changes ||
+    Object.keys(changes).some((k) => FIELD_KEY_TO_SETTING.has(k))
+  if (!hasRelevant) return
+
+  liveStorageEventSeen = true
+
+  // P2-R7-1: For ANY relevant change (legacy v1 OR per-field v2 write/deletion) arriving before
+  // the layered mirror is hydrated, queue & serialize a bounded read -> backward-rewind ->
+  // forward-replay so `changedKeys` reflects ONLY true deltas and never invents phantom diffs or
+  // drops live v2-deletion fallbacks!
+  if (!hasHydratedStorageCache || isHydratingFromOnChanged) {
+    pendingUnhydratedEvents.push(changes)
+    flushUnhydratedEvents()
+    return
+  }
+
+  applyChangesAndNotifySubscribers(changes)
+}
+
+export function subscribeSettings(listener: SettingsListener): () => void {
   if (typeof chrome === "undefined" || !chrome.storage?.onChanged) {
     return () => {}
   }
 
-  const applyChangesAndNotify = (
-    changes: Record<string, chrome.storage.StorageChange>
-  ) => {
-    const prevEffective = computeEffectiveSettings()
-    let touchedRelevantKey = false
-
-    // 1. Update legacy aggregate mirror (v2 keys still win during computeEffectiveSettings!)
-    const legacyChange = changes[SETTINGS_STORAGE_KEY]
-    if (legacyChange) {
-      touchedRelevantKey = true
-      if (legacyChange.newValue && typeof legacyChange.newValue === "object") {
-        cachedLegacySettings = { ...(legacyChange.newValue as Partial<BiliShotSettings>) }
-      } else {
-        cachedLegacySettings = {}
-      }
-    }
-
-    // 2. Update per-field v2 override mirror (supports both writes AND deletions!)
-    for (const [storageKey, change] of Object.entries(changes)) {
-      const field = FIELD_KEY_TO_SETTING.get(storageKey)
-      if (!field) continue
-      touchedRelevantKey = true
-      if (change.newValue === undefined) {
-        // v2 key removed -> gracefully fall back to legacy aggregate key or DEFAULT_SETTINGS
-        cachedV2Overrides.delete(field)
-      } else {
-        const normalizedVal = normalizeSettings({ [field]: change.newValue })[field]
-        cachedV2Overrides.set(field, normalizedVal)
-      }
-    }
-
-    if (!touchedRelevantKey) return
-
-    const nextEffective = computeEffectiveSettings()
-    const changedKeys = ALL_SETTING_KEYS.filter((k) => prevEffective[k] !== nextEffective[k])
-    if (changedKeys.length === 0) return
-
-    listener(nextEffective, changedKeys)
+  settingsSubscribers.add(listener)
+  if (!attachedStorageOnChanged) {
+    attachedStorageOnChanged = chrome.storage.onChanged
+    attachedStorageOnChanged.addListener(sharedOnChangedHandler)
   }
 
-  const handler = (
-    changes: Record<string, chrome.storage.StorageChange>,
-    areaName: string
-  ) => {
-    if (areaName !== "local") return
-    const hasRelevant =
-      SETTINGS_STORAGE_KEY in changes ||
-      Object.keys(changes).some((k) => FIELD_KEY_TO_SETTING.has(k))
-    if (!hasRelevant) return
-
-    // If a legacy-only change arrives before this context ever hydrated v2 overrides, hydrate once first
-    // so we NEVER let a legacy write override an existing v2 key!
-    if (SETTINGS_STORAGE_KEY in changes && !hasHydratedStorageCache) {
-      const area = getLocalStorageArea()
-      if (area) {
-        const prevSnapshot = computeEffectiveSettings()
-        void area
-          .get(ALL_SETTINGS_STORAGE_READ_KEYS as string[])
-          .then((record) => {
-            const nextEffective = hydrateSettingsStorageCache(record)
-            const changedKeys = ALL_SETTING_KEYS.filter(
-              (k) => prevSnapshot[k] !== nextEffective[k]
-            )
-            if (changedKeys.length > 0) {
-              listener(nextEffective, changedKeys)
-            }
-          })
-          .catch(() => {
-            applyChangesAndNotify(changes)
-          })
-        return
-      }
+  return () => {
+    settingsSubscribers.delete(listener)
+    if (settingsSubscribers.size === 0 && attachedStorageOnChanged) {
+      attachedStorageOnChanged.removeListener(sharedOnChangedHandler)
+      attachedStorageOnChanged = null
+      pendingUnhydratedEvents = []
+      isHydratingFromOnChanged = false
     }
-
-    applyChangesAndNotify(changes)
   }
-  chrome.storage.onChanged.addListener(handler)
-  return () => chrome.storage.onChanged.removeListener(handler)
 }

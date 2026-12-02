@@ -2792,7 +2792,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       const extId = String(loaded.id || "")
       expect(extId.length).toBeGreaterThan(10)
 
-      const openPopupSession = async () => {
+      const openPopupSession = async (beforeNavigateScript?: string) => {
         const target = await send("Target.createTarget", { url: "about:blank" })
         const att = await send("Target.attachToTarget", {
           targetId: String(target.targetId),
@@ -2801,6 +2801,13 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         const sid = String(att.sessionId)
         await send("Page.enable", {}, sid)
         await send("Runtime.enable", {}, sid)
+        if (beforeNavigateScript) {
+          await send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            { source: beforeNavigateScript },
+            sid
+          )
+        }
         await send("Page.navigate", { url: `chrome-extension://${extId}/popup.html` }, sid)
         const evalS = async <R>(expression: string): Promise<R> => {
           const out = await send(
@@ -3106,8 +3113,22 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         // Click 2 (before click 1 times out!): false -> true
         el.checked = true;
         el.dispatchEvent(new Event("change"));
-        // Wait for BOTH serialized 240ms reads to time out & settle (> 560ms)
-        await new Promise((r) => setTimeout(r, 620));
+        // Wait deterministically for BOTH serialized 240ms reads to fail and clear in-flight state
+        const tFail = performance.now();
+        while (
+          Number(document.documentElement.dataset.saveFailures || "0") < 2 ||
+          Number(document.documentElement.dataset.inFlightSaves || "0") !== 0
+        ) {
+          if (performance.now() - tFail >= 3000) {
+            throw new Error(
+              "timeout waiting both serialized failures to settle: failures=" +
+                document.documentElement.dataset.saveFailures +
+                " inFlight=" +
+                document.documentElement.dataset.inFlightSaves
+            );
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
         const checkedAfterBothFail = el.checked;
         const pill = document.getElementById("saved-pill");
         const pillErrorImmediately = pill.classList.contains("error");
@@ -3125,6 +3146,242 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(repeatFailResult.pillErrorAfter3s).toBe(true)
       expect(repeatFailResult.pillTextAfter3s).not.toContain("已自动保存")
       expect(repeatFailResult.pillTextAfter3s).not.toContain("Auto-saved")
+
+      // Close earlier popup windows so their `onChanged` handlers don't race `localStorage` during slow-start tests
+      for (const oldWin of [win1, win2, win3, win3b, win4]) {
+        await send("Target.closeTarget", { targetId: oldWin.targetId }).catch(() => undefined)
+      }
+
+      const makeSlowStartInitScript = (cachedTheme: "light" | "dark", delayMs: number) => `(() => {
+        if (location.protocol !== "chrome-extension:") return;
+        try {
+          window.localStorage.setItem("bilishot_theme_mode_v1", ${JSON.stringify(cachedTheme)});
+        } catch {}
+        if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+          const origGet = chrome.storage.local.get.bind(chrome.storage.local);
+          let delayedFirst = false;
+          chrome.storage.local.get = (...args) => {
+            if (!delayedFirst) {
+              delayedFirst = true;
+              return new Promise((resolve, reject) => {
+                setTimeout(() => origGet(...args).then(resolve, reject), ${delayMs});
+              });
+            }
+            return origGet(...args);
+          };
+        }
+      })();`
+
+      // Helper popup used strictly to seed real chrome.storage.local cleanly between slow-start cases
+      const seedStorage = async (
+        toSet: Record<string, unknown>,
+        toRemove: string[] = []
+      ) => {
+        const helper = await openPopupSession()
+        await helper.evalS(`(async () => {
+          await chrome.storage.local.clear();
+          ${toRemove.length > 0 ? `await chrome.storage.local.remove(${JSON.stringify(toRemove)});` : ""}
+          await chrome.storage.local.set(${JSON.stringify(toSet)});
+          return true;
+        })()`)
+        await send("Target.closeTarget", { targetId: helper.targetId }).catch(() => undefined)
+      }
+
+      // === 4) P2-R7-1 Case 1 (420ms slow-start timeout + late settle + unrelated legacy v1 write):
+      // Unrelated v1.includeExternalSubtitle mutation MUST NOT unlock locked "light" Popup theme! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: true }
+      })
+      const win5 = await openPopupSession(makeSlowStartInitScript("light", 420))
+      const r7Case1 = await win5.evalS<{
+        source: string
+        themeAtReveal: string | null
+        themeAfterLateSettle: string | null
+        themeAfterV1False: string | null
+        subCheckedAfterV1False: boolean
+        themeAfterV1True: string | null
+        subCheckedAfterV1True: boolean
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        const themeAtReveal = document.documentElement.dataset.theme || null;
+        const tLate = performance.now();
+        while (!window.__bilishotBootstrap.lateSettings) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettings");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        const themeAfterLateSettle = document.documentElement.dataset.theme || null;
+
+        // Native unrelated v1 write: true -> false (themeMode unchanged as "dark")
+        await chrome.storage.local.set({
+          bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: false }
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        const themeAfterV1False = document.documentElement.dataset.theme || null;
+        const subCheckedAfterV1False = document.getElementById("includeExternalSubtitle").checked;
+
+        // Native unrelated v1 write: false -> true (proves live v1 delta reaches DOM while theme stays locked!)
+        await chrome.storage.local.set({
+          bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: true }
+        });
+        const tSub = performance.now();
+        while (!document.getElementById("includeExternalSubtitle").checked) {
+          if (performance.now() - tSub >= 2000) throw new Error("timeout waiting v1 includeExternalSubtitle=true");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return {
+          source: boot.source,
+          themeAtReveal,
+          themeAfterLateSettle,
+          themeAfterV1False,
+          subCheckedAfterV1False,
+          themeAfterV1True: document.documentElement.dataset.theme || null,
+          subCheckedAfterV1True: document.getElementById("includeExternalSubtitle").checked
+        };
+      })()`)
+      expect(r7Case1.source).toBe("timeout")
+      expect(r7Case1.themeAtReveal).toBe("light")
+      expect(r7Case1.themeAfterLateSettle).toBe("light")
+      expect(r7Case1.themeAfterV1False).toBe("light")
+      expect(r7Case1.subCheckedAfterV1False).toBe(false)
+      expect(r7Case1.themeAfterV1True).toBe("light")
+      expect(r7Case1.subCheckedAfterV1True).toBe(true)
+      await send("Target.closeTarget", { targetId: win5.targetId }).catch(() => undefined)
+
+      // === 5) P2-R7-1 Case 2 (420ms slow-start timeout + late settle + remove("bilishot_setting_v2_themeMode")):
+      // Open Popup MUST live-fall back from "dark" to legacy "light" without reopening! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light" }
+      })
+      const win6 = await openPopupSession(makeSlowStartInitScript("dark", 420))
+      const r7Case2 = await win6.evalS<{
+        source: string
+        themeBeforeRemove: string | null
+        themeAfterRemove: string | null
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        const tLate = performance.now();
+        while (!window.__bilishotBootstrap.lateSettings) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 420ms lateSettings in case 2");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        const themeBeforeRemove = document.documentElement.dataset.theme || null;
+
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+        const tFall = performance.now();
+        while (document.documentElement.dataset.theme !== "light") {
+          if (performance.now() - tFall >= 2000) {
+            throw new Error("timeout waiting live fallback to light after v2 delete; current=" + document.documentElement.dataset.theme);
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return {
+          source: boot.source,
+          themeBeforeRemove,
+          themeAfterRemove: document.documentElement.dataset.theme || null
+        };
+      })()`)
+      expect(r7Case2.source).toBe("timeout")
+      expect(r7Case2.themeBeforeRemove).toBe("dark")
+      expect(r7Case2.themeAfterRemove).toBe("light")
+      await send("Target.closeTarget", { targetId: win6.targetId }).catch(() => undefined)
+
+      // === 6) P2-R7-1 Case 3 (Cold path BEFORE initial slow get settles + unrelated v1 write):
+      // Even when onChanged fires BEFORE the slow initial get() resolves, locked "light" MUST stay locked
+      // AND stale initial get() MUST NOT overwrite fresher hydrated mirror! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: false }
+      })
+      const win7 = await openPopupSession(makeSlowStartInitScript("light", 650))
+      const r7Case3 = await win7.evalS<{
+        lateWasNullBeforeWrite: boolean
+        themeAfterColdV1Write: string | null
+        subCheckedAfterColdV1Write: boolean
+        themeAfterLateGetSettles: string | null
+        subCheckedAfterLateGetSettles: boolean
+      }>(`(async () => {
+        const lateWasNullBeforeWrite = window.__bilishotBootstrap.lateSettings === null;
+        // Write BEFORE initial 650ms get() settles!
+        await chrome.storage.local.set({
+          bilishot_settings_v1: { themeMode: "dark", includeExternalSubtitle: true }
+        });
+        const tSub = performance.now();
+        while (!document.getElementById("includeExternalSubtitle").checked) {
+          if (performance.now() - tSub >= 2000) throw new Error("timeout waiting cold-path v1 includeExternalSubtitle=true");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const themeAfterColdV1Write = document.documentElement.dataset.theme || null;
+        const subCheckedAfterColdV1Write = document.getElementById("includeExternalSubtitle").checked;
+
+        // Now wait until the slow initial 650ms get() settles and verify it never clobbers theme or state!
+        const tLate = performance.now();
+        while (!window.__bilishotBootstrap.lateSettings) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettings in case 3");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        return {
+          lateWasNullBeforeWrite,
+          themeAfterColdV1Write,
+          subCheckedAfterColdV1Write,
+          themeAfterLateGetSettles: document.documentElement.dataset.theme || null,
+          subCheckedAfterLateGetSettles: document.getElementById("includeExternalSubtitle").checked
+        };
+      })()`)
+      expect(r7Case3.lateWasNullBeforeWrite).toBe(true)
+      expect(r7Case3.themeAfterColdV1Write).toBe("light")
+      expect(r7Case3.subCheckedAfterColdV1Write).toBe(true)
+      expect(r7Case3.themeAfterLateGetSettles).toBe("light")
+      expect(r7Case3.subCheckedAfterLateGetSettles).toBe(true)
+      await send("Target.closeTarget", { targetId: win7.targetId }).catch(() => undefined)
+
+      // === 7) P2-R7-1 Case 4 (Cold path BEFORE initial slow get settles + v2_themeMode deletion):
+      // Deleting v2_themeMode while initial get() is STILL pending MUST live-fall back to legacy "light"
+      // AND stale initial get() MUST NOT revert localStorage cache back to "dark"! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light" }
+      })
+      const win8 = await openPopupSession(makeSlowStartInitScript("dark", 650))
+      const r7Case4 = await win8.evalS<{
+        lateWasNullBeforeRemove: boolean
+        themeAfterColdRemove: string | null
+        themeAfterLateGetSettles: string | null
+        cachedThemeAfterLateGetSettles: string | null
+      }>(`(async () => {
+        const lateWasNullBeforeRemove = window.__bilishotBootstrap.lateSettings === null;
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+        const tFall = performance.now();
+        while (document.documentElement.dataset.theme !== "light") {
+          if (performance.now() - tFall >= 2000) {
+            throw new Error("timeout waiting cold-path live fallback to light; current=" + document.documentElement.dataset.theme);
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const themeAfterColdRemove = document.documentElement.dataset.theme || null;
+
+        const tLate = performance.now();
+        while (!window.__bilishotBootstrap.lateSettings) {
+          if (performance.now() - tLate >= 2500) throw new Error("timeout waiting 650ms lateSettings in case 4");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        return {
+          lateWasNullBeforeRemove,
+          themeAfterColdRemove,
+          themeAfterLateGetSettles: document.documentElement.dataset.theme || null,
+          cachedThemeAfterLateGetSettles: window.localStorage.getItem("bilishot_theme_mode_v1")
+        };
+      })()`)
+      expect(r7Case4.lateWasNullBeforeRemove).toBe(true)
+      expect(r7Case4.themeAfterColdRemove).toBe("light")
+      expect(r7Case4.themeAfterLateGetSettles).toBe("light")
+      expect(r7Case4.cachedThemeAfterLateGetSettles).toBe("light")
+      await send("Target.closeTarget", { targetId: win8.targetId }).catch(() => undefined)
     } finally {
       if (proc.exitCode === null) {
         proc.kill("SIGKILL")
@@ -3136,5 +3393,5 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         // ignore
       }
     }
-  }, 60_000)
+  }, 90_000)
 })
