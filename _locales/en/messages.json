@@ -1,0 +1,10 @@
+{
+  "extensionName": {
+    "message": "BiliShot - Screenshot, Subtitle Stitch & Clip for Bilibili",
+    "description": "Extension name in English"
+  },
+  "extensionDescription": {
+    "message": "Take screenshots, turn subtitles into a single image, and save short clips from public Bilibili videos on your device.",
+    "description": "Extension description in English"
+  }
+}

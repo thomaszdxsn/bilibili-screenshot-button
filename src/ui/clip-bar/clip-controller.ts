@@ -1,0 +1,1859 @@
+import {
+  buildClipFilename,
+  downloadBlob,
+  formatClipInputTime,
+  formatDisplayTime,
+  parseDisplayTime
+} from "../../core/exporter"
+import { getVideoMetadata } from "../../core/frame-capturer"
+import {
+  evaluateClipCompliance,
+  MAX_CLIP_DURATION_SEC,
+  validateClipRange,
+  type ComplianceCheckResult
+} from "../../core/clipper/compliance"
+import {
+  cancelPendingClipPermissions,
+  checkClipPermissions,
+  clipDashStreamToMp4,
+  isGrantExpiredError,
+  requestClipPermissions,
+  requestVerifiedPublicMedia,
+  type PublicMediaGrantResponse,
+  type VerifiedPublicMediaGrantResponse
+} from "../../core/clipper/dash-clipper"
+import {
+  pickSupportedRecorderMime,
+  recordVideoClip
+} from "../../core/clipper/recorder-clipper"
+import type { ClipProgress } from "../../core/clipper/types"
+import {
+  formatComplianceReason,
+  formatRangeReason,
+  formatRecordProgress,
+  getUiLocale,
+  t,
+  toFriendlyClipError
+} from "../../shared/i18n"
+import { clampNumber } from "../../shared/settings"
+import type { ToastOptions } from "../../content/player/player-controller"
+
+export interface MediaIdentitySnapshot {
+  videoEl: HTMLVideoElement | null
+  videoSrc?: string
+  href: string
+  videoKey: string
+  bvid: string
+  routeGeneration: number
+}
+
+export interface ClipControllerDeps {
+  getVideo: () => HTMLVideoElement | null
+  getMediaSnapshot: () => MediaIdentitySnapshot
+  getOverlayRoot: () => ShadowRoot
+  isDrmDetected: () => boolean
+  showToast: (
+    message: string,
+    variant?: "success" | "info" | "error",
+    options?: ToastOptions
+  ) => void
+  onOpenStateChange?: (isOpen: boolean) => void
+  /** Injectable hooks for deterministic unit tests */
+  verifyPublicMedia?: (
+    targetWidth: number,
+    targetHeight: number
+  ) => Promise<PublicMediaGrantResponse>
+  checkPermissions?: typeof checkClipPermissions
+  requestPermissions?: typeof requestClipPermissions
+  clipDash?: typeof clipDashStreamToMp4
+  recordWebm?: typeof recordVideoClip
+  downloadClip?: (blob: Blob, filename: string) => void
+}
+
+/**
+ * Computes the default YouTube/Twitch-Clips style "just watched" selection window:
+ * - Freezes `nowSec` and selects `[max(0, now - windowSec), now]` when `now >= 0.5s`
+ * - Falls back to `[0, min(windowSec, duration)]` at the very beginning of the video.
+ */
+export function computeDefaultClipWindow(
+  nowSec: number,
+  durationSec: number,
+  windowSec = 20
+): { startSec: number; endSec: number } {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0
+  const safeNow = Number.isFinite(nowSec) && nowSec > 0 ? nowSec : 0
+  const clampedNow = safeDur > 0 ? Math.min(safeDur, safeNow) : safeNow
+  const span = Math.min(windowSec, MAX_CLIP_DURATION_SEC)
+
+  if (clampedNow >= 0.5) {
+    const endSec = Math.round(clampedNow * 10) / 10
+    const startSec = Math.max(0, Math.round((endSec - span) * 10) / 10)
+    return { startSec, endSec }
+  }
+
+  const endSec =
+    safeDur > 0 ? Math.min(safeDur, Math.max(0.5, span)) : span
+  return { startSec: 0, endSec: Math.round(endSec * 10) / 10 }
+}
+
+/**
+ * Clamps a whole-window shift `[startSec + delta, endSec + delta]` inside `[0, maxDurationSec]`
+ * while preserving the exact selected duration.
+ */
+export function clampMovedClipWindow(
+  startSec: number,
+  endSec: number,
+  deltaSec: number,
+  maxDurationSec: number
+): { startSec: number; endSec: number } {
+  const span = Math.max(0.5, Math.min(MAX_CLIP_DURATION_SEC, endSec - startSec))
+  const maxStart = Math.max(0, maxDurationSec - span)
+  const nextStart = clampNumber(startSec + deltaSec, 0, maxStart)
+  const nextEnd = Math.min(maxDurationSec, nextStart + span)
+  return {
+    startSec: Math.round(nextStart * 10) / 10,
+    endSec: Math.round(nextEnd * 10) / 10
+  }
+}
+
+function isSameMediaSnapshot(
+  a: MediaIdentitySnapshot,
+  b: MediaIdentitySnapshot
+): boolean {
+  if (!a.videoEl || a.videoEl !== b.videoEl) return false
+  if ((a.videoSrc ?? "") !== (b.videoSrc ?? "")) return false
+  if (a.videoKey !== b.videoKey) return false
+  if (a.routeGeneration !== b.routeGeneration) return false
+  if (a.bvid.toLowerCase() !== b.bvid.toLowerCase()) return false
+  return true
+}
+
+interface PreviewRestoreState {
+  video: HTMLVideoElement
+  snapshot: MediaIdentitySnapshot
+  previewGen: number
+  currentTime: number
+  paused: boolean
+  muted: boolean
+  playbackRate: number
+}
+
+interface ClipBarRefs {
+  streamBadge: HTMLSpanElement
+  preset15Btn: HTMLButtonElement
+  preset30Btn: HTMLButtonElement
+  presetFromNowBtn: HTMLButtonElement
+  trackEl: HTMLDivElement
+  selectionEl: HTMLDivElement
+  playheadEl: HTMLDivElement
+  moveGrip: HTMLButtonElement
+  startThumb: HTMLButtonElement
+  endThumb: HTMLButtonElement
+  startInput: HTMLInputElement
+  endInput: HTMLInputElement
+  startErrEl: HTMLSpanElement
+  endErrEl: HTMLSpanElement
+  startMinusBtn: HTMLButtonElement
+  startPlusBtn: HTMLButtonElement
+  startNowBtn: HTMLButtonElement
+  endMinusBtn: HTMLButtonElement
+  endPlusBtn: HTMLButtonElement
+  endNowBtn: HTMLButtonElement
+  previewBtn: HTMLButtonElement
+  loopCheck: HTMLInputElement
+  statusTextEl: HTMLSpanElement
+  retryVerifyBtn: HTMLButtonElement
+  toggleEngineBtn: HTMLButtonElement
+  preNoticeEl: HTMLSpanElement
+  exportBtn: HTMLButtonElement
+  cancelBtn: HTMLButtonElement
+  progressWrap: HTMLDivElement
+  progressFill: HTMLDivElement
+  progressText: HTMLSpanElement
+  noticeWrap: HTMLDivElement
+  noticeText: HTMLSpanElement
+  noticeActionBtn: HTMLButtonElement
+  detailsWrap: HTMLDetailsElement
+  detailsPre: HTMLPreElement
+}
+
+export class ClipBarController {
+  private open = false
+  private anchorNowSec = 0
+  private startSec = 0
+  private endSec = 20
+  private startDraftError: string | null = null
+  private endDraftError: string | null = null
+  private startInputDirty = false
+  private endInputDirty = false
+  private busy = false
+  private verifyingMedia = false
+  private verifyGeneration = 0
+  private verifiedMedia: {
+    snapshot: MediaIdentitySnapshot
+    grant: VerifiedPublicMediaGrantResponse
+  } | null = null
+  private verificationError: string | null = null
+  private verificationDetail: string | null = null
+  private hasQuickSavePerm: boolean | null = null
+
+  private jobGeneration = 0
+  private activeJobController: AbortController | null = null
+  private activePermissionWaiterId: string | null = null
+  private barEl: HTMLDivElement | null = null
+  private refs: ClipBarRefs | null = null
+  private progress: (ClipProgress & { indeterminate?: boolean }) | null = null
+  private noticeMessage: string | null = null
+  private noticeDetail: string | null = null
+  private preferredEngine: "dash" | "recorder" = "dash"
+
+  // Preview playback & live playhead state
+  private previewing = false
+  private loopPreview = false
+  private previewGeneration = 0
+  private previewRestore: PreviewRestoreState | null = null
+  private previewTimer: number | null = null
+  private playheadBoundVideo: HTMLVideoElement | null = null
+  private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
+  private layoutResizeObserver: ResizeObserver | null = null
+  private readonly onViewportLayoutBound = () => this.updateBarDockingLayout()
+
+  constructor(private readonly deps: ClipControllerDeps) {}
+
+  public isOpen(): boolean {
+    return this.open
+  }
+
+  public isBusy(): boolean {
+    return this.busy
+  }
+
+  public getRange(): { startSec: number; endSec: number } {
+    return { startSec: this.startSec, endSec: this.endSec }
+  }
+
+  public getVerifiedGrant(): VerifiedPublicMediaGrantResponse | null {
+    if (!this.verifiedMedia) return null
+    const cur = this.deps.getMediaSnapshot()
+    return isSameMediaSnapshot(this.verifiedMedia.snapshot, cur)
+      ? this.verifiedMedia.grant
+      : null
+  }
+
+  public getPreferredEngine(): "dash" | "recorder" {
+    return this.preferredEngine
+  }
+
+  public getComplianceStatus(): ComplianceCheckResult {
+    const video = this.deps.getVideo()
+    return evaluateClipCompliance({
+      url: window.location.href,
+      hasMediaKeys: Boolean(
+        video && (video as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
+      ),
+      isDrmFlag: this.deps.isDrmDetected(),
+      hasPlayableVideo: Boolean(video && video.readyState >= 1)
+    })
+  }
+
+  public toggle(): void {
+    if (this.open) {
+      this.close()
+      return
+    }
+    this.show()
+  }
+
+  public show(): void {
+    const locale = getUiLocale()
+    const compliance = this.getComplianceStatus()
+    if (!compliance.allowed) {
+      this.deps.showToast(
+        formatComplianceReason(compliance.reasonCode, locale),
+        "info"
+      )
+      return
+    }
+
+    const video = this.deps.getVideo()
+    const duration =
+      video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+    const now =
+      video && Number.isFinite(video.currentTime) ? video.currentTime : 0
+
+    // Freeze current playback time and default to "just watched 20s" ([max(0, now - 20), now])!
+    this.anchorNowSec = now
+    const win = computeDefaultClipWindow(now, duration, 20)
+    this.startSec = win.startSec
+    this.endSec = win.endSec
+    this.startDraftError = null
+    this.endDraftError = null
+    this.startInputDirty = false
+    this.endInputDirty = false
+
+    this.noticeMessage = null
+    this.noticeDetail = null
+    this.progress = null
+    this.verificationError = null
+    this.verificationDetail = null
+    this.open = true
+    this.attachPlayheadVideoListener(video)
+    this.deps.onOpenStateChange?.(true)
+    this.ensureBarMounted()
+    this.attachLayoutObservers()
+    this.syncDom(true)
+    this.updateBarDockingLayout()
+    void this.verifyCurrentMediaNow()
+    void this.refreshQuickSavePermissionHint()
+  }
+
+  private resolvePlayerContainerElement(): HTMLElement | null {
+    const root = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
+    const hostParent = root?.host?.parentElement ?? null
+    if (hostParent) return hostParent
+    const video = this.deps.getVideo()
+    if (video && typeof video.closest === "function") {
+      return (
+        video.closest<HTMLElement>(".bpx-player-container") ||
+        video.closest<HTMLElement>(".bpx-player-primary-area") ||
+        video.closest<HTMLElement>("#bilibili-player") ||
+        video.parentElement
+      )
+    }
+    return null
+  }
+
+  private attachLayoutObservers(): void {
+    this.detachLayoutObservers()
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", this.onViewportLayoutBound, { passive: true })
+      window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
+    }
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => this.updateBarDockingLayout())
+      const container = this.resolvePlayerContainerElement()
+      if (container) ro.observe(container)
+      if (this.barEl) ro.observe(this.barEl)
+      this.layoutResizeObserver = ro
+    }
+  }
+
+  private detachLayoutObservers(): void {
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("resize", this.onViewportLayoutBound)
+      window.removeEventListener("scroll", this.onViewportLayoutBound, true)
+    }
+    if (this.layoutResizeObserver) {
+      this.layoutResizeObserver.disconnect()
+      this.layoutResizeObserver = null
+    }
+  }
+
+  private updateBarDockingLayout(): void {
+    if (!this.open || !this.barEl) return
+    if (
+      typeof this.barEl.getBoundingClientRect !== "function" ||
+      typeof window === "undefined" ||
+      typeof window.innerHeight !== "number"
+    ) {
+      return
+    }
+    const container = this.resolvePlayerContainerElement()
+    if (!container || typeof container.getBoundingClientRect !== "function") return
+
+    const cRect = container.getBoundingClientRect()
+    if (cRect.width <= 0 || cRect.height <= 0) return
+
+    const barRect = this.barEl.getBoundingClientRect()
+    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 185)
+    const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
+
+    // Keep internal top-docking ONLY when player has enough width & height so the Clip Bar stays
+    // strictly above the bottom 38% subtitle + native control bar safe zone.
+    const fitsSafelyInside =
+      cRect.height >= 360 &&
+      cRect.width >= 560 &&
+      12 + naturalBarH <= cRect.height * 0.62
+
+    if (fitsSafelyInside) {
+      this.barEl.classList.remove("bs-clip-external")
+      this.barEl.classList.remove("bs-clip-compact")
+      this.barEl.style.left = ""
+      this.barEl.style.top = ""
+      this.barEl.style.bottom = ""
+      this.barEl.style.maxHeight = ""
+      return
+    }
+
+    if (!isFullscreen) {
+      const gap = 8
+      const edgeMargin = 8
+      const minExternalHeight = 72
+      const topBelow = Math.ceil(cRect.bottom + gap)
+      const availBelow = Math.floor(window.innerHeight - topBelow - edgeMargin)
+      const availAbove = Math.floor(cRect.top - gap - edgeMargin)
+
+      if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
+        this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.add("bs-clip-external")
+        const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
+        const left = clampNumber(
+          cRect.left + (cRect.width - barW) / 2,
+          12,
+          Math.max(12, window.innerWidth - barW - 12)
+        )
+        const dockBelow = availBelow >= naturalBarH || availBelow >= availAbove
+        this.barEl.style.left = `${Math.round(left)}px`
+        if (dockBelow) {
+          // Strict invariant: NEVER pull top above cRect.bottom + gap; constrain maxHeight to available space below.
+          this.barEl.style.top = `${topBelow}px`
+          this.barEl.style.bottom = ""
+          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availBelow)}px`
+        } else {
+          // Strict invariant: pin bottom edge above cRect.top - gap; constrain maxHeight to available space above.
+          this.barEl.style.top = "auto"
+          this.barEl.style.bottom = `${Math.ceil(window.innerHeight - cRect.top + gap)}px`
+          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
+        }
+        return
+      }
+    }
+
+    // Fallback when in fullscreen or zero space outside player: compact scrollable bar above subtitle band
+    this.barEl.classList.remove("bs-clip-external")
+    this.barEl.classList.add("bs-clip-compact")
+    this.barEl.style.left = ""
+    this.barEl.style.top = ""
+    this.barEl.style.bottom = ""
+    this.barEl.style.maxHeight = ""
+  }
+
+  private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
+    this.detachPlayheadVideoListener()
+    if (!video || typeof video.addEventListener !== "function") return
+    this.playheadBoundVideo = video
+    video.addEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
+    video.addEventListener("seeked", this.onPlayheadTimeUpdateBound)
+  }
+
+  private detachPlayheadVideoListener(): void {
+    if (!this.playheadBoundVideo) return
+    if (typeof this.playheadBoundVideo.removeEventListener === "function") {
+      this.playheadBoundVideo.removeEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
+      this.playheadBoundVideo.removeEventListener("seeked", this.onPlayheadTimeUpdateBound)
+    }
+    this.playheadBoundVideo = null
+  }
+
+  private async refreshQuickSavePermissionHint(): Promise<void> {
+    const checkPerms = this.deps.checkPermissions ?? checkClipPermissions
+    try {
+      const res = await checkPerms()
+      this.hasQuickSavePerm = res.granted
+      this.syncDom()
+    } catch {
+      // ignore
+    }
+  }
+
+  private canRecordLocally(): boolean {
+    return Boolean(pickSupportedRecorderMime(true) || pickSupportedRecorderMime(false))
+  }
+
+  public async verifyCurrentMediaNow(): Promise<VerifiedPublicMediaGrantResponse | null> {
+    const locale = getUiLocale()
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video) {
+      this.verificationError = t(
+        "还没找到可保存的视频画面，请等视频开始播放",
+        "Video player not ready yet.",
+        locale
+      )
+      this.syncDom()
+      return null
+    }
+
+    const existing = this.getVerifiedGrant()
+    if (existing) {
+      return existing
+    }
+
+    const myVerifyGen = ++this.verifyGeneration
+    this.verifyingMedia = true
+    this.verificationError = null
+    this.verificationDetail = null
+    this.syncDom()
+
+    const verifier = this.deps.verifyPublicMedia ?? requestVerifiedPublicMedia
+    try {
+      const res = await verifier(video.videoWidth, video.videoHeight)
+      if (myVerifyGen !== this.verifyGeneration) return null
+      if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
+
+      if (!res.ok) {
+        if (locale === "en" && res.reason && /[\u4e00-\u9fff]/.test(res.reason)) {
+          console.warn("[BiliShot] Public media verification failed:", res.reason)
+        }
+        const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
+        this.verifiedMedia = null
+        this.verificationError = friendly.summary
+        this.verificationDetail = friendly.detail ?? null
+        if (res.isComplianceBlock) {
+          this.deps.showToast(friendly.summary, "info")
+          this.close({ restorePreview: false })
+        }
+        return null
+      }
+
+      this.verifiedMedia = { snapshot, grant: res }
+      this.verificationError = null
+      this.verificationDetail = null
+      this.preferredEngine = res.hasDash && res.playInfo ? "dash" : "recorder"
+      return res
+    } catch (err) {
+      if (myVerifyGen !== this.verifyGeneration) return null
+      const friendly = toFriendlyClipError(err, locale)
+      this.verifiedMedia = null
+      this.verificationError = friendly.summary
+      this.verificationDetail = friendly.detail ?? null
+      return null
+    } finally {
+      if (myVerifyGen === this.verifyGeneration) {
+        this.verifyingMedia = false
+        this.syncDom()
+      }
+    }
+  }
+
+  public stopPreview(restoreState = true): void {
+    this.previewGeneration++
+    if (this.previewTimer !== null) {
+      window.clearInterval(this.previewTimer)
+      this.previewTimer = null
+    }
+    this.previewing = false
+    const snap = this.previewRestore
+    this.previewRestore = null
+    if (
+      restoreState &&
+      snap &&
+      snap.video.isConnected !== false &&
+      !this.deps.isDrmDetected() &&
+      isSameMediaSnapshot(snap.snapshot, this.deps.getMediaSnapshot())
+    ) {
+      snap.video.playbackRate = snap.playbackRate
+      snap.video.muted = snap.muted
+      if (snap.paused) {
+        snap.video.pause()
+      }
+      if (Number.isFinite(snap.currentTime)) {
+        snap.video.currentTime = snap.currentTime
+      }
+      if (!snap.paused) {
+        void snap.video.play().catch(() => {})
+      }
+    }
+    this.syncDom()
+  }
+
+  public togglePreview(): void {
+    if (this.busy) return
+    if (this.previewing) {
+      this.stopPreview(true)
+      return
+    }
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video) return
+    const val = validateClipRange(this.startSec, this.endSec, this.getEffectiveDuration())
+    if (!val.valid) return
+
+    const previewGen = ++this.previewGeneration
+    this.previewRestore = {
+      video,
+      snapshot,
+      previewGen,
+      currentTime: video.currentTime,
+      paused: video.paused,
+      muted: video.muted,
+      playbackRate: video.playbackRate
+    }
+    this.previewing = true
+    video.currentTime = this.startSec
+    void video.play().catch(() => {})
+
+    this.previewTimer = window.setInterval(() => {
+      if (!this.previewing || !this.previewRestore || this.previewRestore.previewGen !== previewGen) {
+        return
+      }
+      const curSnapshot = this.deps.getMediaSnapshot()
+      const v = curSnapshot.videoEl
+      if (
+        !v ||
+        v !== this.previewRestore.video ||
+        this.deps.isDrmDetected() ||
+        !isSameMediaSnapshot(this.previewRestore.snapshot, curSnapshot)
+      ) {
+        this.stopPreview(false)
+        return
+      }
+      this.syncPlayheadPosition()
+      if (v.currentTime >= this.endSec - 0.04) {
+        if (this.loopPreview) {
+          v.currentTime = this.startSec
+          void v.play().catch(() => {})
+        } else {
+          this.stopPreview(true)
+        }
+      }
+    }, 60)
+
+    this.syncDom()
+  }
+
+  public close(options: { restorePreview?: boolean } = {}): void {
+    this.stopPreview(options.restorePreview ?? true)
+    this.detachPlayheadVideoListener()
+    this.detachLayoutObservers()
+    this.verifyGeneration++
+    this.verifyingMedia = false
+    this.cancelActiveJob()
+    const wasOpen = this.open
+    this.open = false
+    this.noticeMessage = null
+    this.noticeDetail = null
+    this.verificationError = null
+    this.verificationDetail = null
+    this.progress = null
+    if (this.barEl) {
+      this.barEl.remove()
+      this.barEl = null
+      this.refs = null
+    }
+    if (wasOpen) {
+      this.deps.onOpenStateChange?.(false)
+    }
+  }
+
+  public onVideoRouteChanged(): void {
+    this.verifiedMedia = null
+    this.verifyGeneration++
+    this.stopPreview(false)
+    if (this.busy || this.open) {
+      this.close({ restorePreview: false })
+    }
+  }
+
+  public onDrmOrMediaInvalidated(reason?: string): void {
+    this.verifiedMedia = null
+    this.verifyGeneration++
+    this.stopPreview(false)
+    if (this.busy || this.open) {
+      this.close({ restorePreview: false })
+      if (reason) {
+        this.deps.showToast(reason, "info")
+      }
+    }
+  }
+
+  public applyPreset(kind: "last15" | "last30" | "fromNow"): void {
+    if (this.busy) return
+    const video = this.deps.getVideo()
+    const dur = this.getEffectiveDuration()
+    if (kind === "last15") {
+      const w = computeDefaultClipWindow(this.anchorNowSec, dur, 15)
+      this.startSec = w.startSec
+      this.endSec = w.endSec
+    } else if (kind === "last30") {
+      const w = computeDefaultClipWindow(this.anchorNowSec, dur, 30)
+      this.startSec = w.startSec
+      this.endSec = w.endSec
+    } else {
+      const now =
+        !this.previewing && video && Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : this.anchorNowSec
+      const safeStart = Math.max(0, Math.round(now * 10) / 10)
+      const safeEnd =
+        dur > 0 ? Math.min(dur, safeStart + 20) : safeStart + 20
+      this.startSec = safeStart
+      this.endSec = Math.round(safeEnd * 10) / 10
+    }
+    this.startDraftError = null
+    this.endDraftError = null
+    this.syncDom(true)
+  }
+
+  public setStartToCurrent(): void {
+    if (this.busy) return
+    const video = this.deps.getVideo()
+    if (!video) return
+    const dur = this.getEffectiveDuration()
+    this.startSec = Math.max(0, Math.round(video.currentTime * 10) / 10)
+    if (this.endSec <= this.startSec) {
+      this.endSec = dur > 0 ? Math.min(dur, this.startSec + 15) : this.startSec + 15
+    }
+    this.startDraftError = null
+    this.syncDom(true)
+  }
+
+  public setEndToCurrent(): void {
+    if (this.busy) return
+    const video = this.deps.getVideo()
+    if (!video) return
+    const dur = this.getEffectiveDuration()
+    const cur =
+      dur > 0
+        ? Math.min(dur, Math.max(0, Math.round(video.currentTime * 10) / 10))
+        : Math.max(0, Math.round(video.currentTime * 10) / 10)
+    this.endSec = cur
+    if (this.endSec <= this.startSec) {
+      this.startSec = Math.max(0, Math.round((this.endSec - 15) * 10) / 10)
+    }
+    this.endDraftError = null
+    this.syncDom(true)
+  }
+
+  public destroy(): void {
+    this.close()
+  }
+
+  private getEffectiveDuration(): number {
+    const video = this.deps.getVideo()
+    const grant = this.getVerifiedGrant()
+    const vDur = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+    const gDur = grant?.authoritativeDurationSec ?? 0
+    if (gDur > 0 && vDur > 0) return Math.min(gDur, vDur)
+    return gDur || vDur
+  }
+
+  private hasVerifiedDash(): boolean {
+    const grant = this.getVerifiedGrant()
+    return Boolean(grant && grant.hasDash && grant.playInfo)
+  }
+
+  private getStatusBadgeText(): string {
+    const locale = getUiLocale()
+    if (this.verifyingMedia) {
+      return t("正在检查能否保存此视频…", "Checking video…", locale)
+    }
+    const grant = this.getVerifiedGrant()
+    if (!grant) {
+      return t("暂时无法确认能否保存", "Unable to check right now", locale)
+    }
+    if (this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo) {
+      const dur = Math.max(1, Math.round(this.endSec - this.startSec))
+      return t(`边播边录（约 ${dur} 秒）`, `Record while playing (~${dur}s)`, locale)
+    }
+    const track = grant.playInfo.dash?.video[0]
+    const h = track?.height ?? this.deps.getVideo()?.videoHeight
+    const safeH =
+      typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384 ? ` · ${h}p` : ""
+    return t(`快速保存${safeH}`, `Quick Save${safeH}`, locale)
+  }
+
+  private isJobOwner(
+    gen: number,
+    controller: AbortController,
+    initialSnapshot: MediaIdentitySnapshot
+  ): boolean {
+    if (
+      gen !== this.jobGeneration ||
+      this.activeJobController !== controller ||
+      controller.signal.aborted
+    ) {
+      return false
+    }
+    return isSameMediaSnapshot(initialSnapshot, this.deps.getMediaSnapshot())
+  }
+
+  private cancelActiveJob(): void {
+    this.jobGeneration++
+    if (this.activePermissionWaiterId) {
+      const wid = this.activePermissionWaiterId
+      this.activePermissionWaiterId = null
+      cancelPendingClipPermissions(wid)
+    }
+    if (this.activeJobController) {
+      this.activeJobController.abort()
+      this.activeJobController = null
+    }
+    this.busy = false
+    this.progress = null
+  }
+
+  private adjustPoint(which: "start" | "end", delta: number): void {
+    if (this.busy) return
+    const dur = this.getEffectiveDuration()
+    const maxDur = dur > 0 ? dur : Number.POSITIVE_INFINITY
+    if (which === "start") {
+      this.startSec = Math.round(clampNumber(this.startSec + delta, 0, maxDur) * 10) / 10
+      this.startDraftError = null
+    } else {
+      this.endSec = Math.round(clampNumber(this.endSec + delta, 0, maxDur) * 10) / 10
+      this.endDraftError = null
+    }
+    this.syncDom(true)
+  }
+
+  private verifyVideoMatchesPublicGrant(
+    video: HTMLVideoElement,
+    grant: VerifiedPublicMediaGrantResponse,
+    initialSnapshot: MediaIdentitySnapshot
+  ): { ok: true } | { ok: false; reason: string } {
+    const locale = getUiLocale()
+    if (grant.isPublicUgc !== true) {
+      return {
+        ok: false,
+        reason: t("只能保存公开投稿的片段，这条视频不支持保存", "Only public videos can be clipped.", locale)
+      }
+    }
+    const curSnapshot = this.deps.getMediaSnapshot()
+    if (!isSameMediaSnapshot(initialSnapshot, curSnapshot)) {
+      return {
+        ok: false,
+        reason: t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.", locale)
+      }
+    }
+    if (curSnapshot.bvid.toLowerCase() !== grant.bvid.toLowerCase()) {
+      return {
+        ok: false,
+        reason: t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.", locale)
+      }
+    }
+    const compliance = this.getComplianceStatus()
+    if (!compliance.allowed) {
+      return {
+        ok: false,
+        reason: formatComplianceReason(compliance.reasonCode, locale)
+      }
+    }
+    if (video.isConnected === false || video.readyState < 2) {
+      return {
+        ok: false,
+        reason: t("还没找到可保存的画面，请等正片开始后再试", "Wait for playback to start and try again.", locale)
+      }
+    }
+    if (
+      grant.authoritativeDurationSec > 0 &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0
+    ) {
+      const allowedDrift = Math.max(5, grant.authoritativeDurationSec * 0.05)
+      if (Math.abs(video.duration - grant.authoritativeDurationSec) > allowedDrift) {
+        return {
+          ok: false,
+          reason: t(
+            "视频时长与正片不一致，请等正片开始后再试",
+            "Video length does not match main playback. Wait for the main video to start.",
+            locale
+          )
+        }
+      }
+    }
+    return { ok: true }
+  }
+
+  public async exportClip(forceRecorder = false): Promise<void> {
+    await this.startExport(forceRecorder)
+  }
+
+  private async startExport(forceRecorder = false): Promise<void> {
+    const locale = getUiLocale()
+    if (this.busy) return
+    if (this.previewing) {
+      this.stopPreview(true)
+    }
+
+    const compliance = this.getComplianceStatus()
+    if (!compliance.allowed) {
+      this.deps.showToast(
+        formatComplianceReason(compliance.reasonCode, locale),
+        "error"
+      )
+      this.close({ restorePreview: false })
+      return
+    }
+
+    const initialSnapshot = this.deps.getMediaSnapshot()
+    const video = initialSnapshot.videoEl
+    if (!video) {
+      this.deps.showToast(
+        t("还没找到视频画面，请等视频开始播放", "Video player not ready.", locale),
+        "error"
+      )
+      return
+    }
+
+    // Independently verify public UGC identity via Background SW before ANY engine!
+    let grant = this.getVerifiedGrant()
+    if (!grant) {
+      grant = await this.verifyCurrentMediaNow()
+      if (!grant || !isSameMediaSnapshot(initialSnapshot, this.deps.getMediaSnapshot())) {
+        if (this.verificationError) {
+          this.deps.showToast(this.verificationError, "error", {
+            detail: this.verificationDetail ?? undefined
+          })
+        }
+        return
+      }
+    }
+
+    const sourceCheck = this.verifyVideoMatchesPublicGrant(video, grant, initialSnapshot)
+    if (!sourceCheck.ok) {
+      this.deps.showToast(sourceCheck.reason, "error")
+      return
+    }
+
+    const effectiveDuration = this.getEffectiveDuration()
+    const validation = validateClipRange(this.startSec, this.endSec, effectiveDuration)
+    if (!validation.valid) {
+      this.deps.showToast(
+        formatRangeReason(validation.reasonCode, locale),
+        "error"
+      )
+      return
+    }
+
+    const myGen = ++this.jobGeneration
+    const controller = new AbortController()
+    const waiterId = `w_${myGen}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    this.activeJobController = controller
+    this.busy = true
+    this.noticeMessage = null
+    this.noticeDetail = null
+
+    const useRecorder =
+      forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
+
+    const checkPerms = this.deps.checkPermissions ?? checkClipPermissions
+    const reqPerms = this.deps.requestPermissions ?? requestClipPermissions
+    const runDash = this.deps.clipDash ?? clipDashStreamToMp4
+    const runRecorder = this.deps.recordWebm ?? recordVideoClip
+    const doDownload = this.deps.downloadClip ?? downloadBlob
+
+    try {
+      if (!useRecorder && grant.playInfo) {
+        this.progress = {
+          phase: "permission",
+          percent: 0,
+          indeterminate: true,
+          message: t("准备片段…", "Preparing clip…", locale)
+        }
+        this.syncDom()
+
+        this.activePermissionWaiterId = waiterId
+        let perm = await checkPerms()
+        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+        this.activePermissionWaiterId = null
+        this.hasQuickSavePerm = perm.granted
+
+        if (!perm.granted) {
+          this.progress = {
+            phase: "permission",
+            percent: 0,
+            indeterminate: true,
+            message: t("等待浏览器确认快速保存权限…", "Waiting for browser permission…", locale)
+          }
+          this.syncDom()
+          this.activePermissionWaiterId = waiterId
+          perm = await reqPerms(waiterId, this.canRecordLocally())
+          if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+          this.activePermissionWaiterId = null
+          this.hasQuickSavePerm = perm.granted
+        }
+
+        const postPermCompliance = this.getComplianceStatus()
+        if (!postPermCompliance.allowed) {
+          this.deps.showToast(
+            formatComplianceReason(postPermCompliance.reasonCode, locale),
+            "info"
+          )
+          this.close({ restorePreview: false })
+          return
+        }
+
+        if (!perm.granted) {
+          if (perm.preferRecorder && this.canRecordLocally()) {
+            this.preferredEngine = "recorder"
+            this.busy = false
+            this.activeJobController = null
+            this.progress = null
+            this.syncDom()
+            await this.startExport(true)
+            return
+          }
+          if (this.canRecordLocally()) {
+            this.preferredEngine = "recorder"
+            this.noticeMessage = t(
+              "没有授权，无法快速保存。你仍可截图或拼长图；也可点主按钮边播边录。",
+              "Permission not granted for Quick Save. Screenshots & Stitch still work, or click Save to record while playing.",
+              locale
+            )
+          } else {
+            this.noticeMessage = t(
+              "还没允许快速保存。你仍可随时截图或拼长图。",
+              "Quick Save permission not granted. You can still take screenshots or stitch subtitles.",
+              locale
+            )
+          }
+          return
+        }
+
+        let activeGrant: VerifiedPublicMediaGrantResponse = grant
+        let result: Awaited<ReturnType<typeof clipDashStreamToMp4>> | null = null
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+          if (!activeGrant.playInfo) {
+            throw new Error(t("暂时无法快速保存", "Quick Save unavailable", locale))
+          }
+          try {
+            result = await runDash({
+              grantId: activeGrant.grantId,
+              playInfo: activeGrant.playInfo,
+              videoWidth: video.videoWidth,
+              videoHeight: video.videoHeight,
+              startSec: this.startSec,
+              endSec: this.endSec,
+              signal: controller.signal,
+              onProgress: (p) => {
+                if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+                this.progress = {
+                  ...p,
+                  message: this.humanizeDashProgress(p, locale)
+                }
+                this.syncDom()
+              }
+            })
+            break
+          } catch (dashErr) {
+            if (attempt === 0 && isGrantExpiredError(dashErr)) {
+              this.verifiedMedia = null
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              const retryCompliance = this.getComplianceStatus()
+              if (!retryCompliance.allowed) {
+                this.deps.showToast(
+                  formatComplianceReason(retryCompliance.reasonCode, locale),
+                  "info"
+                )
+                this.close({ restorePreview: false })
+                return
+              }
+              this.progress = {
+                phase: "permission",
+                percent: 0,
+                indeterminate: true,
+                message: t("正在重新连接 B 站…", "Reconnecting to Bilibili…", locale)
+              }
+              this.syncDom()
+              const refreshed = await this.verifyCurrentMediaNow()
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              if (!refreshed || !refreshed.hasDash || !refreshed.playInfo) {
+                throw new Error(this.verificationError || t("请重试", "Please try again.", locale))
+              }
+              const postRefreshCheck = this.verifyVideoMatchesPublicGrant(
+                video,
+                refreshed,
+                initialSnapshot
+              )
+              if (!postRefreshCheck.ok) {
+                throw new Error(postRefreshCheck.reason)
+              }
+              const retryPerm = await checkPerms()
+              if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+              if (!retryPerm.granted) {
+                this.hasQuickSavePerm = false
+                if (this.canRecordLocally()) this.preferredEngine = "recorder"
+                this.noticeMessage = t(
+                  "还没允许快速保存，请重试或改用边播边录。",
+                  "Quick Save permission was revoked. Retry or record while playing.",
+                  locale
+                )
+                return
+              }
+              activeGrant = refreshed
+              continue
+            }
+            throw dashErr
+          }
+        }
+
+        if (!result || !this.isJobOwner(myGen, controller, initialSnapshot)) return
+
+        const meta = getVideoMetadata()
+        const filename = buildClipFilename(
+          meta.title,
+          result.actualStartSec,
+          result.actualEndSec,
+          result.ext
+        )
+        doDownload(result.blob, filename)
+        const snappedNote =
+          Math.abs(result.actualStartSec - this.startSec) >= 0.8
+            ? t(
+                `（实际保存 ${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
+                  result.actualEndSec
+                )}）`,
+                ` (saved ${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
+                  result.actualEndSec
+                )})`,
+                locale
+              )
+            : ""
+        this.deps.showToast(
+          t(
+            `视频已交给浏览器保存：${filename}${snappedNote}`,
+            `Sent clip to browser downloads: ${filename}${snappedNote}`,
+            locale
+          ),
+          "success"
+        )
+      } else {
+        const preRecordCheck = this.verifyVideoMatchesPublicGrant(video, grant, initialSnapshot)
+        if (!preRecordCheck.ok) {
+          this.deps.showToast(preRecordCheck.reason, "error")
+          return
+        }
+
+        const result = await runRecorder({
+          video,
+          startSec: this.startSec,
+          endSec: this.endSec,
+          signal: controller.signal,
+          onProgress: (p) => {
+            if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+            this.progress = {
+              ...p,
+              message: formatRecordProgress(p.elapsedSec, p.totalSec, p.percent, locale)
+            }
+            this.syncDom()
+          }
+        })
+
+        if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+
+        const meta = getVideoMetadata()
+        const filename = buildClipFilename(
+          meta.title,
+          result.actualStartSec,
+          result.actualEndSec,
+          result.ext
+        )
+        doDownload(result.blob, filename)
+        this.deps.showToast(
+          t(
+            `视频已交给浏览器保存：${filename}`,
+            `Sent clip to browser downloads: ${filename}`,
+            locale
+          ),
+          "success"
+        )
+      }
+    } catch (err) {
+      if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+      if (err instanceof DOMException && err.name === "AbortError") {
+        this.deps.showToast(t("已取消保存片段", "Clip cancelled", locale), "info")
+      } else {
+        const friendly = toFriendlyClipError(err, locale)
+        this.noticeDetail = friendly.detail ?? null
+        if (!useRecorder && this.canRecordLocally()) {
+          this.preferredEngine = "recorder"
+          this.noticeMessage = t(
+            "暂时无法快速保存，可重试或改用边播边录。",
+            "Quick Save failed. Try again or record while playing.",
+            locale
+          )
+        } else {
+          this.noticeMessage = friendly.summary
+          this.deps.showToast(friendly.summary, "error", { detail: friendly.detail })
+        }
+      }
+    } finally {
+      if (myGen === this.jobGeneration && this.activeJobController === controller) {
+        if (this.activePermissionWaiterId === waiterId) {
+          this.activePermissionWaiterId = null
+        }
+        this.busy = false
+        this.activeJobController = null
+        this.progress = null
+        this.syncDom()
+      }
+    }
+  }
+
+  private humanizeDashProgress(p: ClipProgress, locale: "zh" | "en"): string {
+    if (p.phase === "index") return t("准备片段…", "Preparing clip…", locale)
+    if (p.phase === "fetch") return t("读取所选部分…", "Reading selected part…", locale)
+    if (p.phase === "mux") {
+      return p.percent >= 100
+        ? t("准备保存…", "Ready to save…", locale)
+        : t("正在生成视频…", "Creating video…", locale)
+    }
+    return t("准备片段…", "Preparing clip…", locale)
+  }
+
+  // ---- Incremental DOM Construction & Sync (NEVER destroys inputs or Cancel button!) ----
+
+  private ensureBarMounted(): void {
+    if (this.barEl && this.barEl.isConnected && this.refs) return
+    const root = this.deps.getOverlayRoot()
+    const locale = getUiLocale()
+
+    const bar = document.createElement("div")
+    bar.className = "bs-clip-bar"
+    bar.setAttribute("role", "region")
+    bar.setAttribute("aria-label", t("保存一段视频", "Save video clip", locale))
+    bar.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation()
+        this.close()
+        return
+      }
+      e.stopPropagation()
+    })
+
+    // Header
+    const head = document.createElement("div")
+    head.className = "bs-clip-head"
+    const titleSpan = document.createElement("span")
+    titleSpan.className = "bs-clip-title"
+    titleSpan.append(document.createTextNode(t("✂️ 保存一段视频 ", "✂️ Save clip ", locale)))
+    const titleSmall = document.createElement("small")
+    titleSmall.textContent = t("最长 5 分钟 · MP4", "Up to 5 min · MP4", locale)
+    titleSpan.appendChild(titleSmall)
+
+    const headRight = document.createElement("div")
+    headRight.className = "bs-clip-head-right"
+    const streamBadge = document.createElement("span")
+    streamBadge.className = "bs-clip-stream"
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-clip-close"
+    closeBtn.title = t("关闭", "Close", locale)
+    closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
+    closeBtn.textContent = "✕"
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.close()
+    })
+    headRight.append(streamBadge, closeBtn)
+    head.append(titleSpan, headRight)
+
+    // Preset Row ("刚看完 15 秒 / 刚看完 30 秒 / 从此开始")
+    const presetRow = document.createElement("div")
+    presetRow.className = "bs-preset-row"
+    const makePresetBtn = (label: string, kind: "last15" | "last30" | "fromNow") => {
+      const b = document.createElement("button")
+      b.type = "button"
+      b.className = "bs-preset-btn"
+      b.textContent = label
+      b.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.applyPreset(kind)
+      })
+      return b
+    }
+    const preset15Btn = makePresetBtn(t("刚看完 15 秒", "Last 15s", locale), "last15")
+    const preset30Btn = makePresetBtn(t("刚看完 30 秒", "Last 30s", locale), "last30")
+    const presetFromNowBtn = makePresetBtn(t("从此开始", "From here", locale), "fromNow")
+    presetRow.append(preset15Btn, preset30Btn, presetFromNowBtn)
+
+    // Visual Dual-Handle Range Slider with outward non-overlapping thumbs + dedicated move grip
+    const sliderWrap = document.createElement("div")
+    sliderWrap.className = "bs-range-slider"
+    const trackEl = document.createElement("div")
+    trackEl.className = "bs-range-track"
+    const selectionEl = document.createElement("div")
+    selectionEl.className = "bs-range-selection"
+    selectionEl.title = t("拖动可整体平移选区", "Drag to shift selected range", locale)
+    const playheadEl = document.createElement("div")
+    playheadEl.className = "bs-range-playhead"
+    const moveGrip = document.createElement("button")
+    moveGrip.type = "button"
+    moveGrip.className = "bs-range-move-grip"
+    moveGrip.dataset.role = "clip-move-grip"
+    moveGrip.textContent = "⋮⋮"
+    moveGrip.title = t("拖动整体平移选区（方向键可微调）", "Drag to move range (or use arrow keys)", locale)
+    moveGrip.setAttribute("aria-label", t("整体平移选区把手", "Move clip range handle", locale))
+    const startThumb = document.createElement("button")
+    startThumb.type = "button"
+    startThumb.className = "bs-range-thumb start"
+    startThumb.dataset.role = "clip-start-thumb"
+    startThumb.setAttribute("role", "slider")
+    startThumb.setAttribute("aria-label", t("开始时间把手", "Start time handle", locale))
+    const endThumb = document.createElement("button")
+    endThumb.type = "button"
+    endThumb.className = "bs-range-thumb end"
+    endThumb.dataset.role = "clip-end-thumb"
+    endThumb.setAttribute("role", "slider")
+    endThumb.setAttribute("aria-label", t("结束时间把手", "End time handle", locale))
+    trackEl.append(selectionEl, playheadEl, moveGrip, startThumb, endThumb)
+    sliderWrap.appendChild(trackEl)
+
+    this.bindSliderPointer(startThumb, trackEl, "start")
+    this.bindSliderPointer(endThumb, trackEl, "end")
+    this.bindSliderPointer(selectionEl, trackEl, "move")
+    this.bindSliderPointer(moveGrip, trackEl, "move")
+    this.bindThumbKeyboard(startThumb, "start")
+    this.bindThumbKeyboard(endThumb, "end")
+    moveGrip.addEventListener("keydown", (e) => {
+      if (this.busy) return
+      const dur = this.getEffectiveDuration()
+      if (dur <= 0) return
+      const step = e.shiftKey ? 5 : 1
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault()
+        e.stopPropagation()
+        const delta = e.key === "ArrowLeft" ? -step : step
+        const next = clampMovedClipWindow(this.startSec, this.endSec, delta, dur)
+        this.startSec = next.startSec
+        this.endSec = next.endSec
+        this.startDraftError = null
+        this.endDraftError = null
+        this.syncDom(true)
+      }
+    })
+
+    // Start & End Numeric Inputs with bound <label> + inline field error
+    const points = document.createElement("div")
+    points.className = "bs-clip-points"
+
+    const buildPointGroup = (which: "start" | "end", labelTxt: string, inputId: string) => {
+      const grp = document.createElement("div")
+      grp.className = "bs-point-group"
+      const lbl = document.createElement("label")
+      lbl.className = "bs-point-label"
+      lbl.htmlFor = inputId
+      lbl.textContent = labelTxt
+
+      const input = document.createElement("input")
+      input.type = "text"
+      input.id = inputId
+      input.className = "bs-time-input"
+
+      input.addEventListener("input", () => {
+        if (which === "start") this.startInputDirty = true
+        else this.endInputDirty = true
+      })
+
+      const commitDraft = (force = false) => {
+        const isDirty = which === "start" ? this.startInputDirty : this.endInputDirty
+        if (!force && !isDirty) {
+          return
+        }
+        const parsed = parseDisplayTime(input.value)
+        const dur = this.getEffectiveDuration()
+        if (parsed === null || (dur > 0 && parsed > dur + 0.05)) {
+          const errMsg = t("请填写视频以内的时间，如 01:25", "Enter valid time, e.g. 01:25", locale)
+          if (which === "start") this.startDraftError = errMsg
+          else this.endDraftError = errMsg
+          // Keep user's typed draft intact; only update error text!
+          this.syncDom(false)
+          return
+        }
+        if (which === "start") {
+          this.startSec = Math.round(parsed * 10) / 10
+          this.startDraftError = null
+          this.startInputDirty = false
+        } else {
+          this.endSec = Math.round(parsed * 10) / 10
+          this.endDraftError = null
+          this.endInputDirty = false
+        }
+        this.syncDom(true)
+      }
+
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault()
+          e.stopPropagation()
+          commitDraft(true)
+        }
+      })
+      input.addEventListener("blur", () => commitDraft(false))
+
+      const minusBtn = document.createElement("button")
+      minusBtn.type = "button"
+      minusBtn.className = "bs-step-btn"
+      minusBtn.textContent = "-1s"
+      minusBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.adjustPoint(which, -1)
+      })
+
+      const plusBtn = document.createElement("button")
+      plusBtn.type = "button"
+      plusBtn.className = "bs-step-btn"
+      plusBtn.textContent = "+1s"
+      plusBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.adjustPoint(which, 1)
+      })
+
+      const nowBtn = document.createElement("button")
+      nowBtn.type = "button"
+      nowBtn.className = "bs-step-btn accent"
+      nowBtn.textContent = t("设为播放位置", "Set to current", locale)
+      nowBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        if (which === "start") this.setStartToCurrent()
+        else this.setEndToCurrent()
+      })
+
+      const errEl = document.createElement("span")
+      errEl.className = "bs-inline-field-err"
+      errEl.hidden = true
+
+      grp.append(lbl, input, minusBtn, plusBtn, nowBtn, errEl)
+      return { grp, input, minusBtn, plusBtn, nowBtn, errEl }
+    }
+
+    const startGrp = buildPointGroup("start", t("开始", "Start", locale), "bs-clip-start")
+    const endGrp = buildPointGroup("end", t("结束", "End", locale), "bs-clip-end")
+
+    // Preview + Loop controls
+    const previewWrap = document.createElement("div")
+    previewWrap.className = "bs-point-group"
+    const previewBtn = document.createElement("button")
+    previewBtn.type = "button"
+    previewBtn.className = "bs-step-btn accent"
+    previewBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.togglePreview()
+    })
+    const loopLabel = document.createElement("label")
+    loopLabel.className = "bs-check"
+    const loopCheck = document.createElement("input")
+    loopCheck.type = "checkbox"
+    loopCheck.checked = this.loopPreview
+    loopCheck.addEventListener("change", () => {
+      this.loopPreview = loopCheck.checked
+    })
+    const loopSpan = document.createElement("span")
+    loopSpan.textContent = t("循环试看", "Loop", locale)
+    loopLabel.append(loopCheck, loopSpan)
+    previewWrap.append(previewBtn, loopLabel)
+
+    points.append(startGrp.grp, endGrp.grp, previewWrap)
+
+    // Footer: status + single primary CTA / Cancel
+    const foot = document.createElement("div")
+    foot.className = "bs-clip-foot"
+    const statusDiv = document.createElement("div")
+    statusDiv.className = "bs-clip-status"
+    const statusTextEl = document.createElement("span")
+    const retryVerifyBtn = document.createElement("button")
+    retryVerifyBtn.type = "button"
+    retryVerifyBtn.className = "bs-link-btn"
+    retryVerifyBtn.textContent = t("重试", "Retry", locale)
+    retryVerifyBtn.hidden = true
+    retryVerifyBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      void this.verifyCurrentMediaNow()
+    })
+    const toggleEngineBtn = document.createElement("button")
+    toggleEngineBtn.type = "button"
+    toggleEngineBtn.className = "bs-link-btn"
+    toggleEngineBtn.hidden = true
+    toggleEngineBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.preferredEngine = this.preferredEngine === "recorder" ? "dash" : "recorder"
+      this.noticeMessage = null
+      this.syncDom()
+    })
+    const preNoticeEl = document.createElement("span")
+    preNoticeEl.className = "bs-progress-text"
+    preNoticeEl.hidden = true
+    statusDiv.append(statusTextEl, retryVerifyBtn, toggleEngineBtn, preNoticeEl)
+
+    const actionsDiv = document.createElement("div")
+    actionsDiv.className = "bs-clip-actions"
+    const cancelBtn = document.createElement("button")
+    cancelBtn.type = "button"
+    cancelBtn.className = "bs-btn danger-ghost"
+    cancelBtn.textContent = t("取消", "Cancel", locale)
+    cancelBtn.hidden = true
+    cancelBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.cancelActiveJob()
+      this.deps.showToast(t("已取消保存片段", "Clip cancelled", locale), "info")
+      this.syncDom()
+    })
+
+    const exportBtn = document.createElement("button")
+    exportBtn.type = "button"
+    exportBtn.className = "bs-btn primary"
+    exportBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return
+      e.stopPropagation()
+      void this.startExport(false)
+    })
+    actionsDiv.append(cancelBtn, exportBtn)
+    foot.append(statusDiv, actionsDiv)
+
+    // Progress bar (persistent node -> never destroys Cancel!)
+    const progressWrap = document.createElement("div")
+    progressWrap.className = "bs-clip-progress"
+    progressWrap.hidden = true
+    const progressTrack = document.createElement("div")
+    progressTrack.className = "bs-progress-track"
+    const progressFill = document.createElement("div")
+    progressFill.className = "bs-progress-fill"
+    progressTrack.appendChild(progressFill)
+    const progressText = document.createElement("span")
+    progressText.className = "bs-progress-text"
+    progressWrap.append(progressTrack, progressText)
+
+    // Notice / Retry banner (single clear secondary notice, never duplicates main Save CTA)
+    const noticeWrap = document.createElement("div")
+    noticeWrap.className = "bs-clip-fallback"
+    noticeWrap.hidden = true
+    const noticeText = document.createElement("span")
+    const noticeActionBtn = document.createElement("button")
+    noticeActionBtn.type = "button"
+    noticeActionBtn.className = "bs-step-btn accent"
+    noticeActionBtn.hidden = true
+    noticeActionBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return
+      e.stopPropagation()
+      this.preferredEngine = "dash"
+      this.noticeMessage = null
+      void this.startExport(false)
+    })
+    noticeWrap.append(noticeText, noticeActionBtn)
+
+    // Optional collapsible technical details
+    const detailsWrap = document.createElement("details")
+    detailsWrap.className = "bs-clip-details"
+    detailsWrap.hidden = true
+    const detailsSummary = document.createElement("summary")
+    detailsSummary.textContent = t("查看详情", "View details", locale)
+    const detailsPre = document.createElement("pre")
+    detailsWrap.append(detailsSummary, detailsPre)
+
+    bar.append(head, presetRow, sliderWrap, points, foot, progressWrap, noticeWrap, detailsWrap)
+    root.appendChild(bar)
+    this.barEl = bar
+    this.refs = {
+      streamBadge,
+      preset15Btn,
+      preset30Btn,
+      presetFromNowBtn,
+      trackEl,
+      selectionEl,
+      playheadEl,
+      moveGrip,
+      startThumb,
+      endThumb,
+      startInput: startGrp.input,
+      endInput: endGrp.input,
+      startErrEl: startGrp.errEl,
+      endErrEl: endGrp.errEl,
+      startMinusBtn: startGrp.minusBtn,
+      startPlusBtn: startGrp.plusBtn,
+      startNowBtn: startGrp.nowBtn,
+      endMinusBtn: endGrp.minusBtn,
+      endPlusBtn: endGrp.plusBtn,
+      endNowBtn: endGrp.nowBtn,
+      previewBtn,
+      loopCheck,
+      statusTextEl,
+      retryVerifyBtn,
+      toggleEngineBtn,
+      preNoticeEl,
+      exportBtn,
+      cancelBtn,
+      progressWrap,
+      progressFill,
+      progressText,
+      noticeWrap,
+      noticeText,
+      noticeActionBtn,
+      detailsWrap,
+      detailsPre
+    }
+  }
+
+  private bindThumbKeyboard(thumb: HTMLButtonElement, which: "start" | "end"): void {
+    thumb.addEventListener("keydown", (e) => {
+      if (this.busy) return
+      const step = e.shiftKey ? 5 : 1
+      if (e.key === "ArrowLeft") {
+        e.preventDefault()
+        e.stopPropagation()
+        this.adjustPoint(which, -step)
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault()
+        e.stopPropagation()
+        this.adjustPoint(which, step)
+      }
+    })
+  }
+
+  private bindSliderPointer(
+    handle: HTMLElement,
+    trackEl: HTMLElement,
+    mode: "start" | "end" | "move"
+  ): void {
+    handle.addEventListener("pointerdown", (startEv: PointerEvent) => {
+      if (this.busy) return
+      const dur = this.getEffectiveDuration()
+      if (dur <= 0) return
+      startEv.preventDefault()
+      startEv.stopPropagation()
+
+      const rect = trackEl.getBoundingClientRect()
+      const trackW = Math.max(20, rect.width)
+      const initX = startEv.clientX
+      const initStart = this.startSec
+      const initEnd = this.endSec
+      const pointerId = startEv.pointerId
+
+      try {
+        handle.setPointerCapture(pointerId)
+      } catch {
+        // ignore
+      }
+
+      const onMove = (moveEv: PointerEvent) => {
+        if (moveEv.pointerId !== pointerId) return
+        const deltaSec = ((moveEv.clientX - initX) / trackW) * dur
+        if (mode === "move") {
+          const next = clampMovedClipWindow(initStart, initEnd, deltaSec, dur)
+          this.startSec = next.startSec
+          this.endSec = next.endSec
+        } else if (mode === "start") {
+          const minS = Math.max(0, initEnd - MAX_CLIP_DURATION_SEC)
+          const maxS = Math.max(minS, initEnd - 0.5)
+          this.startSec = Math.round(clampNumber(initStart + deltaSec, minS, maxS) * 10) / 10
+        } else {
+          const minE = Math.min(dur, initStart + 0.5)
+          const maxE = Math.min(dur, initStart + MAX_CLIP_DURATION_SEC)
+          this.endSec = Math.round(clampNumber(initEnd + deltaSec, minE, maxE) * 10) / 10
+        }
+        this.startDraftError = null
+        this.endDraftError = null
+        this.syncDom(true)
+      }
+
+      const onEnd = (endEv: PointerEvent) => {
+        if (endEv.pointerId !== pointerId) return
+        window.removeEventListener("pointermove", onMove)
+        window.removeEventListener("pointerup", onEnd)
+        window.removeEventListener("pointercancel", onEnd)
+        try {
+          if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId)
+        } catch {
+          // ignore
+        }
+      }
+
+      window.addEventListener("pointermove", onMove)
+      window.addEventListener("pointerup", onEnd)
+      window.addEventListener("pointercancel", onEnd)
+    })
+  }
+
+  private syncPlayheadPosition(): void {
+    if (!this.refs) return
+    const dur = this.getEffectiveDuration()
+    const video = this.deps.getVideo()
+    if (dur > 0 && video && Number.isFinite(video.currentTime)) {
+      const pct = clampNumber((video.currentTime / dur) * 100, 0, 100)
+      this.refs.playheadEl.style.left = `${pct}%`
+      this.refs.playheadEl.hidden = false
+    } else {
+      this.refs.playheadEl.hidden = true
+    }
+  }
+
+  private syncDom(syncInputValues = false): void {
+    if (!this.open || !this.refs) return
+    const r = this.refs
+    const locale = getUiLocale()
+    const grant = this.getVerifiedGrant()
+    const dur = this.getEffectiveDuration()
+    const validation = validateClipRange(this.startSec, this.endSec, dur > 0 ? dur : undefined)
+    const hasDash = this.hasVerifiedDash()
+    const canRecord = this.canRecordLocally()
+    const isRecorder = this.preferredEngine === "recorder" || !hasDash
+
+    r.streamBadge.textContent = this.getStatusBadgeText()
+
+    // Range slider geometry
+    if (dur > 0) {
+      const startPct = clampNumber((this.startSec / dur) * 100, 0, 100)
+      const endPct = clampNumber((this.endSec / dur) * 100, startPct, 100)
+      const midPct = clampNumber((startPct + endPct) / 2, 3, 97)
+      r.selectionEl.style.left = `${startPct}%`
+      r.selectionEl.style.width = `${Math.max(0.4, endPct - startPct)}%`
+      r.moveGrip.style.left = `${midPct}%`
+      r.startThumb.style.left = `${startPct}%`
+      r.endThumb.style.left = `${endPct}%`
+      r.startThumb.setAttribute("aria-valuemin", "0")
+      r.startThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
+      r.startThumb.setAttribute("aria-valuenow", String(Math.round(this.startSec * 10) / 10))
+      r.startThumb.setAttribute("aria-valuetext", formatClipInputTime(this.startSec))
+      r.endThumb.setAttribute("aria-valuemin", "0")
+      r.endThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
+      r.endThumb.setAttribute("aria-valuenow", String(Math.round(this.endSec * 10) / 10))
+      r.endThumb.setAttribute("aria-valuetext", formatClipInputTime(this.endSec))
+    }
+    this.syncPlayheadPosition()
+
+    // Inputs: update only when syncInputValues=true and input is not being actively typed with an error
+    if (syncInputValues && !this.startDraftError) {
+      r.startInput.value = formatClipInputTime(this.startSec)
+      this.startInputDirty = false
+    }
+    if (syncInputValues && !this.endDraftError) {
+      r.endInput.value = formatClipInputTime(this.endSec)
+      this.endInputDirty = false
+    }
+    r.startErrEl.hidden = !this.startDraftError
+    r.startErrEl.textContent = this.startDraftError || ""
+    r.endErrEl.hidden = !this.endDraftError
+    r.endErrEl.textContent = this.endDraftError || ""
+
+    const controlsDisabled = this.busy
+    for (const el of [
+      r.preset15Btn,
+      r.preset30Btn,
+      r.presetFromNowBtn,
+      r.moveGrip,
+      r.startThumb,
+      r.endThumb,
+      r.startInput,
+      r.endInput,
+      r.startMinusBtn,
+      r.startPlusBtn,
+      r.startNowBtn,
+      r.endMinusBtn,
+      r.endPlusBtn,
+      r.endNowBtn,
+      r.loopCheck
+    ]) {
+      el.disabled = controlsDisabled
+    }
+
+    r.previewBtn.disabled = this.busy || !validation.valid
+    r.previewBtn.textContent = this.previewing
+      ? t("■ 停止试看", "■ Stop preview", locale)
+      : t("▶ 试看所选片段", "▶ Preview clip", locale)
+
+    // Status line
+    if (this.verificationError) {
+      r.statusTextEl.className = "bs-clip-err"
+      r.statusTextEl.textContent = this.verificationError
+      r.retryVerifyBtn.hidden = false
+    } else if (validation.valid) {
+      r.statusTextEl.className = ""
+      r.statusTextEl.textContent = t(
+        `已选时长：${formatClipInputTime(validation.durationSec)}`,
+        `Selected: ${formatClipInputTime(validation.durationSec)}`,
+        locale
+      )
+      r.retryVerifyBtn.hidden = true
+    } else {
+      r.statusTextEl.className = "bs-clip-err"
+      r.statusTextEl.textContent = formatRangeReason(validation.reasonCode, locale)
+      r.retryVerifyBtn.hidden = true
+    }
+
+    if (hasDash && canRecord && !this.busy) {
+      r.toggleEngineBtn.hidden = false
+      r.toggleEngineBtn.textContent = isRecorder
+        ? t("切回快速保存", "Use Quick Save", locale)
+        : t("改用边播边录", "Record while playing", locale)
+    } else {
+      r.toggleEngineBtn.hidden = true
+    }
+
+    // Pre-notice (tell user BEFORE clicking what will happen)
+    if (!this.busy && grant && validation.valid) {
+      if (!isRecorder && this.hasQuickSavePerm === false) {
+        r.preNoticeEl.hidden = false
+        r.preNoticeEl.textContent = t(
+          "首次快速保存需要浏览器授权",
+          "First Quick Save asks for browser permission",
+          locale
+        )
+      } else if (isRecorder && canRecord) {
+        const secs = Math.max(1, Math.round(validation.durationSec))
+        r.preNoticeEl.hidden = false
+        r.preNoticeEl.textContent = t(
+          `会从起点播放约 ${secs} 秒，请保留此页`,
+          `Plays for ~${secs}s from start; keep this tab open`,
+          locale
+        )
+      } else {
+        r.preNoticeEl.hidden = true
+      }
+    } else {
+      r.preNoticeEl.hidden = true
+    }
+
+    // Single primary CTA vs Cancel (never duplicates CTA!)
+    r.cancelBtn.hidden = !this.busy
+    r.exportBtn.hidden = this.busy
+    if (!this.busy) {
+      const secs = Math.max(1, Math.round(validation.durationSec || 20))
+      r.exportBtn.textContent = this.verifyingMedia
+        ? t("正在检查…", "Checking…", locale)
+        : isRecorder
+          ? t(`💾 边播边录（约 ${secs} 秒）`, `💾 Record (~${secs}s)`, locale)
+          : t("💾 保存片段", "💾 Save clip", locale)
+      r.exportBtn.disabled =
+        this.verifyingMedia ||
+        !validation.valid ||
+        Boolean(this.verificationError) ||
+        Boolean(this.startDraftError) ||
+        Boolean(this.endDraftError) ||
+        !grant ||
+        (isRecorder && !canRecord)
+    }
+
+    // Progress bar (indeterminate while waiting for permission/reconnecting!)
+    if (this.progress) {
+      r.progressWrap.hidden = false
+      const isIndet = Boolean(this.progress.indeterminate)
+      r.progressFill.classList.toggle("indeterminate", isIndet)
+      const safePct = Math.max(0, Math.min(100, Math.round(this.progress.percent)))
+      if (!isIndet) {
+        r.progressFill.style.width = `${safePct}%`
+      }
+      r.progressText.textContent = isIndet
+        ? this.progress.message
+        : `${safePct}% · ${this.progress.message}`
+    } else {
+      r.progressWrap.hidden = true
+    }
+
+    // Notice banner (never duplicates recorder CTA since primary CTA already switched to recorder!)
+    if (this.noticeMessage) {
+      r.noticeWrap.hidden = false
+      r.noticeText.textContent = this.noticeMessage
+      if (hasDash && isRecorder) {
+        r.noticeActionBtn.hidden = false
+        r.noticeActionBtn.textContent = t("重试快速保存", "Retry Quick Save", locale)
+      } else {
+        r.noticeActionBtn.hidden = true
+      }
+    } else {
+      r.noticeWrap.hidden = true
+    }
+
+    // Optional technical details disclosure
+    const detail = this.noticeDetail || this.verificationDetail
+    if (detail) {
+      r.detailsWrap.hidden = false
+      r.detailsPre.textContent = detail
+    } else {
+      r.detailsWrap.hidden = true
+    }
+
+    this.updateBarDockingLayout()
+  }
+}

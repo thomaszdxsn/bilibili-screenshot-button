@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BiliShot</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="BiliShot" class="logo" />
+          <div>
+            <h1>BiliShot</h1>
+            <p class="subtitle" id="subtitleText"></p>
+          </div>
+        </div>
+        <span class="saved-pill" id="saved-pill" role="status" aria-live="polite"></span>
+      </header>
+
+      <section class="group quick-guide" aria-labelledby="guideHeading">
+        <div class="section-head" id="guideHeading"></div>
+        <ul class="guide-list" id="guideList"></ul>
+        <div class="quick-action-row">
+          <span class="label-inline" id="cameraActionLabel"></span>
+          <div class="segmented" role="radiogroup" id="cameraActionGroup">
+            <button type="button" class="seg-btn" id="actSaveBtn" data-action="save"></button>
+            <button type="button" class="seg-btn" id="actCopyBtn" data-action="copy"></button>
+          </div>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="section-head" id="settingsHeading"></div>
+
+        <label class="field">
+          <span class="label" id="formatLabel"></span>
+          <select id="defaultFormat">
+            <option value="png" id="optPng"></option>
+            <option value="jpeg" id="optJpg"></option>
+          </select>
+        </label>
+
+        <label class="field" id="qualityRow" hidden>
+          <span class="label">
+            <span id="qualityLabel"></span>
+            <strong id="jpegQualityVal">90%</strong>
+          </span>
+          <input type="range" id="jpegQuality" min="70" max="98" step="1" value="90" />
+        </label>
+        <span class="hint" id="copyPngHint"></span>
+
+        <label class="field">
+          <span class="label" id="filenameLabel"></span>
+          <select id="filenameTemplate">
+            <option value="{title}_{time}" id="optTplTitle"></option>
+            <option value="{bvid}_{time}" id="optTplBvid"></option>
+            <option value="bilibili_{timestamp}" id="optTplTime"></option>
+          </select>
+          <span class="preview" id="filenamePreview"></span>
+        </label>
+      </section>
+
+      <section class="group">
+        <label class="toggle-row">
+          <span>
+            <strong id="shortcutsTitle"></strong>
+            <small id="shortcutsSub"></small>
+          </span>
+          <input type="checkbox" id="shortcutsEnabled" />
+        </label>
+
+        <div class="shortcuts-grid" id="shortcutsGrid"></div>
+      </section>
+
+      <section class="group">
+        <label class="toggle-row">
+          <span>
+            <strong id="subtitleToggleTitle"></strong>
+            <small id="subtitleToggleSub"></small>
+          </span>
+          <input type="checkbox" id="includeExternalSubtitle" />
+        </label>
+
+        <label class="field" id="subtitleStyleRow">
+          <span class="label" id="subtitleStyleLabel"></span>
+          <select id="subtitleRenderStyle">
+            <option value="outline" id="optSubOutline"></option>
+            <option value="capsule" id="optSubCapsule"></option>
+          </select>
+          <span class="hint" id="subtitleDisabledNote" hidden></span>
+        </label>
+      </section>
+
+      <footer class="footer" id="footerNote"></footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

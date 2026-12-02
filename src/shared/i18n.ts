@@ -1,0 +1,429 @@
+// Unified bilingual (zh-CN / en) human-friendly copy & platform shortcut formatter.
+// All user-facing text uses structured reason codes (no Chinese leakage in English mode,
+// no fragile substring precedence bugs, and zero internal jargon in visible copy).
+
+import type {
+  ClipRangeReasonCode,
+  ComplianceReasonCode
+} from "../core/clipper/compliance"
+
+export type UiLocale = "zh" | "en"
+
+let localeOverride: UiLocale | null = null
+
+export function setLocaleOverride(locale: UiLocale | null): void {
+  localeOverride = locale
+}
+
+export function getUiLocale(): UiLocale {
+  if (localeOverride) return localeOverride
+  try {
+    if (typeof chrome !== "undefined" && typeof chrome.i18n?.getUILanguage === "function") {
+      const lang = chrome.i18n.getUILanguage().toLowerCase()
+      return lang.startsWith("zh") ? "zh" : "en"
+    }
+  } catch {
+    // ignore
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.language === "string") {
+    return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en"
+  }
+  return "zh"
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const plat = (
+    nav.userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    ""
+  ).toLowerCase()
+  return plat.includes("mac")
+}
+
+export interface PlatformKeys {
+  paste: string
+  saveShot: string
+  copyShot: string
+  addStitch: string
+  openClip: string
+}
+
+export function getPlatformKeys(mac = isMacPlatform()): PlatformKeys {
+  if (mac) {
+    return {
+      paste: "⌘V",
+      saveShot: "⌥S",
+      copyShot: "⌥C",
+      addStitch: "⇧S",
+      openClip: "⌥X"
+    }
+  }
+  return {
+    paste: "Ctrl+V",
+    saveShot: "Alt+S",
+    copyShot: "Alt+C",
+    addStitch: "Shift+S",
+    openClip: "Alt+X"
+  }
+}
+
+export function t(zh: string, en: string, locale: UiLocale = getUiLocale()): string {
+  return locale === "zh" ? zh : en
+}
+
+export function formatComplianceReason(
+  code?: ComplianceReasonCode,
+  locale: UiLocale = getUiLocale()
+): string {
+  switch (code) {
+    case "PROTECTED_STREAM":
+      return t(
+        "试看、付费或受保护的视频不能保存片段。你仍可在支持的视频上截图或做长图",
+        "Preview, paid, or protected videos cannot be clipped. You can still take screenshots or stitch supported videos.",
+        locale
+      )
+    case "VIDEO_NOT_READY":
+      return t(
+        "还没找到可保存的画面，请等视频开始播放后再试",
+        "Video frame isn't ready yet. Wait for playback to start and try again.",
+        locale
+      )
+    case "UNSUPPORTED_PAGE":
+    default:
+      return t(
+        "只能保存公开投稿的片段，这条视频不支持保存。你仍可在支持的视频上截图或做长图",
+        "Only public user-uploaded videos can be clipped. You can still take screenshots or stitch supported videos.",
+        locale
+      )
+  }
+}
+
+export function formatRangeReason(
+  code?: ClipRangeReasonCode,
+  locale: UiLocale = getUiLocale()
+): string {
+  switch (code) {
+    case "END_BEFORE_START":
+      return t("结束要晚于开始", "End time must be after start time.", locale)
+    case "TOO_SHORT":
+      return t("片段时长至少需要 0.5 秒", "Clip must be at least 0.5 seconds long.", locale)
+    case "OVER_MAX_DURATION":
+      return t(
+        "保存的片段不能超过 5 分钟，请缩短后重试",
+        "Saved clips cannot exceed 5 minutes. Please shorten the selection.",
+        locale
+      )
+    case "SNAPPED_OVER_MAX":
+      return t(
+        "保存时需要多带前后一点，选中的片段太长，请稍微缩短",
+        "Saving needs slight padding at the edges, making this clip exceed 5 minutes. Please shorten it slightly.",
+        locale
+      )
+    case "START_OVER_VIDEO":
+    case "END_OVER_VIDEO":
+    case "NEGATIVE_TIME":
+    case "INVALID_TIME":
+    default:
+      return t(
+        "请填写视频以内的时间，例如 01:25",
+        "Enter a time within the video, e.g. 01:25.",
+        locale
+      )
+  }
+}
+
+export function formatVerifyReason(
+  code?: string,
+  locale: UiLocale = getUiLocale()
+): string | null {
+  switch (code) {
+    case "NETWORK_ERROR":
+      return t(
+        "B 站暂时没有响应，请重试",
+        "Bilibili did not respond in time. Please try again.",
+        locale
+      )
+    case "PROTECTED_OR_PAID":
+      return t(
+        "试看、付费或受保护的视频不能保存片段",
+        "Preview, paid, or protected videos cannot be clipped.",
+        locale
+      )
+    case "UNSUPPORTED_PAGE":
+    case "NO_PUBLIC_STREAM":
+      return t(
+        "只能保存公开投稿的片段，这条视频不支持保存",
+        "Only public user-uploaded videos can be clipped. This video is not supported.",
+        locale
+      )
+    default:
+      return null
+  }
+}
+
+export function formatRecordProgress(
+  elapsedSec: number | undefined,
+  totalSec: number | undefined,
+  percent: number,
+  locale: UiLocale = getUiLocale()
+): string {
+  if (percent >= 100) {
+    return t("准备保存…", "Ready to save…", locale)
+  }
+  if (typeof elapsedSec === "number" && typeof totalSec === "number" && totalSec > 0) {
+    return t(
+      `正在播放并录制：第 ${Math.round(elapsedSec)} 秒，共 ${Math.round(totalSec)} 秒`,
+      `Recording while playing: ${Math.round(elapsedSec)}s of ${Math.round(totalSec)}s`,
+      locale
+    )
+  }
+  return t("正在定位到起点并准备录制…", "Seeking to start and preparing recording…", locale)
+}
+
+export interface FriendlyErrorInfo {
+  summary: string
+  detail?: string
+}
+
+const CJK_RE = /[\u4e00-\u9fff]/
+
+function buildLocalizedDetail(
+  raw: string,
+  locale: UiLocale,
+  reasonCode?: string,
+  fallbackEnglish?: string
+): string | undefined {
+  if (!raw && !reasonCode) return undefined
+  if (locale === "zh") {
+    return raw || reasonCode
+  }
+  // English UI MUST NEVER leak raw Chinese diagnostic strings into View details.
+  const httpMatch = raw.match(/HTTP\s+(\d{3})/i)
+  const httpPrefix = httpMatch ? `HTTP ${httpMatch[1]}` : ""
+  const codeMatch = raw.match(/code\s*[:=]?\s*(-?\d+)/i)
+  const codePrefix = codeMatch ? `API code ${codeMatch[1]}` : ""
+
+  if (reasonCode === "NETWORK_ERROR") {
+    if (httpPrefix) return `${httpPrefix} — Bilibili verification service unavailable`
+    return "Network or timeout error while contacting Bilibili verification service"
+  }
+  if (reasonCode === "PROTECTED_OR_PAID") {
+    return codePrefix
+      ? `${codePrefix} — Protected, paid, preview, or DRM-restricted stream`
+      : "Protected, paid, preview, or DRM-restricted stream"
+  }
+  if (reasonCode === "UNSUPPORTED_PAGE") {
+    return "Non-public or unsupported page route"
+  }
+  if (reasonCode === "NO_PUBLIC_STREAM") {
+    return "No public playable stream metadata returned"
+  }
+
+  if (raw && !CJK_RE.test(raw)) {
+    return raw
+  }
+  if (httpPrefix) {
+    return `${httpPrefix} — ${fallbackEnglish || "Request failed"}`
+  }
+  if (codePrefix) {
+    return `${codePrefix} — ${fallbackEnglish || "Operation rejected"}`
+  }
+  return fallbackEnglish || undefined
+}
+
+/**
+ * Translates structured reason codes or runtime errors into calm, bilingual human-friendly copy.
+ * Network/HTTP errors are ALWAYS checked before generic content keywords so HTTP 503 is never
+ * misclassified as "unsupported video".
+ */
+export function toFriendlyClipError(
+  err: unknown,
+  locale: UiLocale = getUiLocale(),
+  reasonCode?: string
+): FriendlyErrorInfo {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : ""
+  const fromCode = formatVerifyReason(reasonCode, locale)
+  if (fromCode) {
+    return {
+      summary: fromCode,
+      detail: buildLocalizedDetail(raw, locale, reasonCode)
+    }
+  }
+
+  const lower = raw.toLowerCase()
+  if (!raw) {
+    return {
+      summary: t("暂时无法完成操作，请重试", "Could not complete this action. Please try again.", locale)
+    }
+  }
+
+  // 1) Network / HTTP / timeout FIRST (before any generic keywords like "公开投稿"!)
+  if (
+    lower.includes("http ") ||
+    lower.includes("timeout") ||
+    lower.includes("etimedout") ||
+    lower.includes("network") ||
+    raw.includes("无法连接") ||
+    raw.includes("超时") ||
+    raw.includes("请求失败")
+  ) {
+    return {
+      summary: t("B 站暂时没有响应，请重试", "Bilibili did not respond in time. Please try again.", locale),
+      detail: buildLocalizedDetail(raw, locale, "NETWORK_ERROR", "Upstream request failed or timed out")
+    }
+  }
+
+  // 2) Duration ceiling
+  if (lower.includes("300") || raw.includes("5 分钟") || raw.includes("上限")) {
+    return {
+      summary: t(
+        "保存的片段不能超过 5 分钟，请缩短后重试",
+        "Saved clips cannot exceed 5 minutes. Please shorten the selection and try again.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Clip duration exceeds 300s limit")
+    }
+  }
+
+  // 3) Permission
+  if (raw.includes("权限") || lower.includes("permission")) {
+    return {
+      summary: t("还没允许快速保存", "Quick Save permission has not been granted yet.", locale),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Optional host permission not granted")
+    }
+  }
+
+  // 4) Protected / paid / preview / DRM
+  if (raw.includes("试看") || raw.includes("付费") || raw.includes("加密") || lower.includes("drm")) {
+    return {
+      summary: t(
+        "试看、付费或受保护的视频不能保存片段",
+        "Preview, paid, or protected videos cannot be clipped.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "PROTECTED_OR_PAID")
+    }
+  }
+
+  // 5) Unsupported non-UGC route
+  if (raw.includes("重定向") || raw.includes("番剧") || raw.includes("公开投稿")) {
+    return {
+      summary: t(
+        "只能保存公开投稿的片段，这条视频不支持保存",
+        "Only public user-uploaded videos can be clipped. This video is not supported.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "UNSUPPORTED_PAGE")
+    }
+  }
+
+  // 6) Recording interruption / source swap / unsupported browser / incomplete blob
+  if (raw.includes("手动拖动")) {
+    return {
+      summary: t(
+        "播放进度被拖动，录制已停止，请重试",
+        "Playback position moved during recording. Please try again.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Manual seek interrupted recording")
+    }
+  }
+
+  if (raw.includes("切换") || raw.includes("不一致")) {
+    return {
+      summary: t(
+        "视频已切换或尚未进入正片，请重新选择片段",
+        "Video changed or main playback hasn't started yet. Please reselect the clip.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Media source or duration mismatch")
+    }
+  }
+
+  if (raw.includes("无法录制") || raw.includes("浏览器不支持") || lower.includes("chrome")) {
+    return {
+      summary: t(
+        "这个浏览器无法录制视频，可更新 Chrome 或尝试快速保存",
+        "This browser cannot record clips locally. Update Chrome or try Quick Save.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Local MediaRecorder unavailable")
+    }
+  }
+
+  if (raw.includes("无法解析") || raw.includes("不完整") || raw.includes("为空")) {
+    return {
+      summary: t(
+        "录制的视频不完整，没有保存。请重试，或试着选短一点",
+        "The recorded clip was incomplete and not saved. Try again or pick a shorter range.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Recorded output failed integrity check")
+    }
+  }
+
+  if (raw.includes("帧尚未就绪") || raw.includes("未捕获") || raw.includes("开始播放")) {
+    return {
+      summary: t(
+        "还没找到可录制的画面，请等视频开始后再试",
+        "Video frame isn't ready yet. Wait for playback to start and try again.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Video element not ready for capture")
+    }
+  }
+
+  return {
+    summary: t(
+      "暂时无法快速保存，可重试或改用边播边录",
+      "Quick Save failed. Try again or record while playing.",
+      locale
+    ),
+    detail: buildLocalizedDetail(raw, locale, undefined, "Clip export failed")
+  }
+}
+
+export function toFriendlyImageError(
+  err: unknown,
+  kind: "capture" | "copy" | "stitch",
+  locale: UiLocale = getUiLocale()
+): FriendlyErrorInfo {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : ""
+  const lower = raw.toLowerCase()
+
+  if (lower.includes("ready") || raw.includes("加载") || raw.includes("未就绪")) {
+    return {
+      summary: t("等画面出现后，再截图", "Wait for the video frame to appear, then capture.", locale),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Video frame not decoded yet")
+    }
+  }
+
+  if (kind === "copy") {
+    if (raw.includes("不支持") || lower.includes("clipboarditem") || lower.includes("not supported")) {
+      return {
+        summary: t(
+          "这个浏览器无法复制图片，你仍可以保存图片",
+          "This browser cannot copy images directly. You can still save the image.",
+          locale
+        ),
+        detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard image write unsupported")
+      }
+    }
+    return {
+      summary: t(
+        "没能复制。点一下视频页面后重试，或保存图片",
+        "Could not copy. Click the video page and retry, or save the image.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, undefined, "Clipboard write rejected")
+    }
+  }
+
+  return {
+    summary: t("没能生成图片，请重试", "Could not create the image. Please try again.", locale),
+    detail: buildLocalizedDetail(raw, locale, undefined, "Image encoding failed")
+  }
+}

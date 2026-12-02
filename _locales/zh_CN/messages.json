@@ -1,0 +1,10 @@
+{
+  "extensionName": {
+    "message": "BiliShot - B站高清截图、字幕台词拼图与片段截取",
+    "description": "Extension name in Simplified Chinese"
+  },
+  "extensionDescription": {
+    "message": "在 B 站一键截图、把多句台词拼成长图、保存公开视频的小片段。图片和视频都在你的设备上生成。",
+    "description": "Extension description in Simplified Chinese"
+  }
+}
