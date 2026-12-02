@@ -81,22 +81,24 @@ describe("split button insert anchor + visual-gap math", () => {
     expect(SPLIT_CHEV_INNER_INSET_PX).toBe(2)
 
     const cases = [
-      { name: "auto 10px + volume 7px", left: 10, vol: 7 },
-      { name: "subtitle 5px + volume 7px", left: 5, vol: 7 },
-      { name: "no left sibling", left: 0, vol: 7 },
-      { name: "missing volume uses default inset", left: 5, vol: SPLIT_DEFAULT_VOLUME_INNER_INSET_PX }
+      { name: "字幕 5px+0 inset + volume 10px", left: 5, vol: 10, marginLeft: 5, marginRight: 2 },
+      { name: "倍速 0+11 inset + volume 10px", left: 11, vol: 10, marginLeft: -1, marginRight: 2 },
+      { name: "auto 10px + volume 9px fallback", left: 10, vol: 9, marginLeft: 0, marginRight: 3 },
+      { name: "no left sibling + default volume", left: 0, vol: SPLIT_DEFAULT_VOLUME_INNER_INSET_PX, marginLeft: 10, marginRight: 3 }
     ]
     for (const c of cases) {
       const m = computeSplitButtonHorizontalMargins({
-        leftSiblingMarginRightPx: c.left,
+        leftSiblingTrailingGapPx: c.left,
         volumeInnerLeftInsetPx: c.vol
       })
+      expect(m.marginLeftPx, c.name).toBe(c.marginLeft)
+      expect(m.marginRightPx, c.name).toBe(c.marginRight)
+      expect(m.leftVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
+      expect(m.rightVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
       expect(m.leftVisualGapPx, c.name).toBeGreaterThanOrEqual(SPLIT_MIN_VISUAL_GAP_PX)
       expect(m.leftVisualGapPx, c.name).toBeLessThanOrEqual(SPLIT_MAX_VISUAL_GAP_PX)
       expect(m.rightVisualGapPx, c.name).toBeGreaterThanOrEqual(SPLIT_MIN_VISUAL_GAP_PX)
       expect(m.rightVisualGapPx, c.name).toBeLessThanOrEqual(SPLIT_MAX_VISUAL_GAP_PX)
-      expect(m.leftVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
-      expect(m.rightVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
     }
   })
 })
@@ -131,10 +133,18 @@ const FIXTURE_HTML = `<!doctype html>
   <div class="bpx-player-video-wrap"><video style="width:100%;height:360px"></video></div>
   <div class="bpx-player-control-bottom-right" id="bar" style="display:flex;align-items:center;height:35px;padding:0 12px;color:#fff;font:13px sans-serif">
     <div class="bpx-player-ctrl-btn bpx-player-ctrl-quality" style="height:22px;line-height:22px;margin:0 10px 0 0">自动</div>
-    <div class="bpx-player-ctrl-btn bpx-player-ctrl-playbackrate" style="height:22px;line-height:22px;margin:0">1.0x</div>
-    <div class="bpx-player-ctrl-btn bpx-player-ctrl-subtitle" style="height:22px;line-height:22px;margin:0 5px">字幕</div>
-    <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" aria-label="音量" style="width:36px;height:22px;display:flex;align-items:center;justify-content:center;margin:0">
-      <svg width="22" height="22" viewBox="0 0 22 22"><path fill="#fff" d="M3 8h4l5-4v14l-5-4H3z"/></svg>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-playbackrate" style="width:50px;height:22px;margin:0;display:flex;align-items:center;justify-content:center;font:13px/22px sans-serif"><span style="display:inline-block;width:28px;text-align:center">倍速</span></div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-subtitle" style="width:28px;height:22px;line-height:22px;margin:0 5px;text-align:center">字幕</div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-eplist" style="width:0;height:22px;overflow:hidden;margin:0;padding:0;flex:0 0 0"></div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" aria-label="音量" style="width:36px;height:22px;margin:0;position:relative">
+      <div class="bpx-player-ctrl-btn-icon bpx-player-ctrl-volume-icon" style="width:36px;height:22px">
+        <span class="bpx-common-svg-icon" style="display:block;width:100%;height:100%">
+          <svg viewBox="0 0 88 88" style="width:100%;height:100%">
+            <defs><clipPath id="volClip"><rect width="88" height="88"></rect></clipPath></defs>
+            <path fill="#fff" d="M24.444 22 H63.556 V66 H24.444 Z"></path>
+          </svg>
+        </span>
+      </div>
     </div>
     <div class="bpx-player-ctrl-btn bpx-player-ctrl-setting" style="width:36px;height:22px;display:flex;align-items:center;justify-content:center">⚙</div>
     <div class="bpx-player-ctrl-btn" style="width:36px;height:22px"></div>
@@ -145,8 +155,13 @@ const FIXTURE_HTML = `<!doctype html>
 type ChromeEvalResult = {
   beforeVolume: boolean
   textContinuous: boolean
+  skippedEplist: boolean
   leftGap: number
   rightGap: number
+  gapDelta: number
+  noSubLeftGap: number
+  noSubRightGap: number
+  noSubGapDelta: number
   vDelta: number
   wrapHeight: number
   tipPresent: boolean
@@ -285,7 +300,7 @@ async function runChromeEvaluate(chromePath: string, expression: string): Promis
 }
 
 describe("Real Chromium control-bar insertion, gap, alignment, menu & onboarding", () => {
-  it("injects before volume with 10–14px visual gaps, ≤1px vertical center, tip + menu bridge", async () => {
+  it("injects before volume with 12–14.5px painted-glyph gaps, ≤1px vertical center, tip + menu bridge", async () => {
     const chromePath = findChromeBinary()
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
@@ -302,6 +317,37 @@ type HarnessCtrl = {
   openMicroMenu: (el: HTMLElement, opts: { pinned: boolean; byKeyboard: boolean }) => void
   ensureInjected: () => void
 };
+function textEdge(el: HTMLElement, side: "left" | "right"): number {
+  const box = el.getBoundingClientRect();
+  let edge = side === "left" ? Infinity : -Infinity;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    if (node.textContent && node.textContent.trim()) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const r = range.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.width < box.width - 0.5) {
+        edge = side === "left" ? Math.min(edge, r.left) : Math.max(edge, r.right);
+      }
+    }
+    node = walker.nextNode();
+  }
+  if (!Number.isFinite(edge) || edge === -Infinity) return side === "left" ? box.left : box.right;
+  return edge;
+}
+function paintedPathEdge(el: HTMLElement, side: "left" | "right"): number {
+  const box = el.getBoundingClientRect();
+  let edge = side === "left" ? Infinity : -Infinity;
+  for (const shape of Array.from(el.querySelectorAll("path, circle, ellipse, rect, polygon, polyline"))) {
+    if (shape.closest("defs, clipPath, mask")) continue;
+    const r = shape.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0 && r.width < box.width - 0.5)) continue;
+    edge = side === "left" ? Math.min(edge, r.left) : Math.max(edge, r.right);
+  }
+  if (!Number.isFinite(edge) || edge === -Infinity) return side === "left" ? box.left : box.right;
+  return edge;
+}
 (window as unknown as { __run: () => Promise<unknown> }).__run = async () => {
   const ctrl = new BiliShotPlayerController();
   const priv = ctrl as unknown as HarnessCtrl;
@@ -312,20 +358,18 @@ type HarnessCtrl = {
   const camSvg = wrap.querySelector(".bpx-player-ctrl-bilishot-cam svg") as SVGElement;
   const chevSvg = wrap.querySelector(".bpx-player-ctrl-bilishot-more svg") as SVGElement;
   const volume = document.querySelector(".bpx-player-ctrl-volume") as HTMLElement;
-  const volSvg = volume.querySelector("svg") as SVGElement;
   const subtitle = document.querySelector(".bpx-player-ctrl-subtitle") as HTMLElement;
   const quality = document.querySelector(".bpx-player-ctrl-quality") as HTMLElement;
   const setting = document.querySelector(".bpx-player-ctrl-setting") as HTMLElement;
+  const eplist = document.querySelector(".bpx-player-ctrl-eplist") as HTMLElement;
   const host = document.getElementById("bilishot-overlay-host");
   const tip = host?.shadowRoot?.querySelector(".bs-onboard-tip") as HTMLElement | null;
   const wrapRect = wrap.getBoundingClientRect();
   const volRect = volume.getBoundingClientRect();
   const camRect = camSvg.getBoundingClientRect();
   const chevRect = chevSvg.getBoundingClientRect();
-  const subRect = subtitle.getBoundingClientRect();
-  const volIcon = volSvg.getBoundingClientRect();
-  const leftGap = camRect.left - subRect.right;
-  const rightGap = volIcon.left - chevRect.right;
+  const leftGap = camRect.left - textEdge(subtitle, "right");
+  const rightGap = paintedPathEdge(volume, "left") - chevRect.right;
   const vDelta = Math.abs((wrapRect.top + wrapRect.height / 2) - (volRect.top + volRect.height / 2));
   const rate = document.querySelector(".bpx-player-ctrl-playbackrate") as HTMLElement;
   const tipPresent = Boolean(tip) && !tip?.hidden;
@@ -334,8 +378,10 @@ type HarnessCtrl = {
   const result: Record<string, unknown> = {
     beforeVolume: wrap.nextElementSibling === volume,
     textContinuous: rate.previousElementSibling === quality && subtitle.previousElementSibling === rate,
+    skippedEplist: wrap.previousElementSibling === eplist && eplist.getBoundingClientRect().width === 0,
     leftGap,
     rightGap,
+    gapDelta: Math.abs(leftGap - rightGap),
     vDelta,
     wrapHeight: wrapRect.height,
     tipPresent,
@@ -344,6 +390,13 @@ type HarnessCtrl = {
     menuItemCount: menu ? menu.querySelectorAll(".bs-menu-item").length : 0,
     children: [...(document.getElementById("bar") as HTMLElement).children].map((el) => el.className)
   };
+  subtitle.remove();
+  priv.ensureInjected();
+  const noSubLeftGap = camSvg.getBoundingClientRect().left - textEdge(rate, "right");
+  const noSubRightGap = paintedPathEdge(volume, "left") - chevSvg.getBoundingClientRect().right;
+  result.noSubLeftGap = noSubLeftGap;
+  result.noSubRightGap = noSubRightGap;
+  result.noSubGapDelta = Math.abs(noSubLeftGap - noSubRightGap);
   volume.remove();
   priv.ensureInjected();
   result.afterVolumeRemovedNext = wrap.nextElementSibling ? (wrap.nextElementSibling as HTMLElement).className : "";
@@ -370,10 +423,17 @@ type HarnessCtrl = {
 
     expect(result.beforeVolume).toBe(true)
     expect(result.textContinuous).toBe(true)
-    expect(result.leftGap).toBeGreaterThanOrEqual(10)
-    expect(result.leftGap).toBeLessThanOrEqual(14)
-    expect(result.rightGap).toBeGreaterThanOrEqual(10)
-    expect(result.rightGap).toBeLessThanOrEqual(14)
+    expect(result.skippedEplist).toBe(true)
+    expect(result.leftGap).toBeGreaterThanOrEqual(12)
+    expect(result.leftGap).toBeLessThanOrEqual(14.5)
+    expect(result.rightGap).toBeGreaterThanOrEqual(12)
+    expect(result.rightGap).toBeLessThanOrEqual(14.5)
+    expect(result.gapDelta).toBeLessThanOrEqual(2)
+    expect(result.noSubLeftGap).toBeGreaterThanOrEqual(12)
+    expect(result.noSubLeftGap).toBeLessThanOrEqual(14.5)
+    expect(result.noSubRightGap).toBeGreaterThanOrEqual(12)
+    expect(result.noSubRightGap).toBeLessThanOrEqual(14.5)
+    expect(result.noSubGapDelta).toBeLessThanOrEqual(2)
     expect(result.vDelta).toBeLessThanOrEqual(1)
     expect(result.wrapHeight).toBe(22)
     expect(result.tipPresent).toBe(true)
