@@ -1,0 +1,410 @@
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { describe, expect, it } from "vitest"
+import * as esbuild from "esbuild"
+import {
+  computeSplitButtonHorizontalMargins,
+  resolveSplitButtonInsertAnchor,
+  SPLIT_CAM_INNER_INSET_PX,
+  SPLIT_CHEV_INNER_INSET_PX,
+  SPLIT_DEFAULT_VOLUME_INNER_INSET_PX,
+  SPLIT_INSERT_ANCHOR_SELECTORS,
+  SPLIT_MAX_VISUAL_GAP_PX,
+  SPLIT_MIN_VISUAL_GAP_PX,
+  SPLIT_TARGET_VISUAL_GAP_PX
+} from "../src/content/player/split-button-layout"
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+type FakeNode = {
+  className: string
+  parentElement: FakeNode | null
+  querySelector: () => null
+  getAttribute: () => null
+}
+
+function makeEl(className: string): FakeNode {
+  return {
+    className,
+    parentElement: null,
+    querySelector: () => null,
+    getAttribute: () => null
+  }
+}
+
+describe("split button insert anchor + visual-gap math", () => {
+  it("prefers volume, then setting, then quality, walking aria-label up to the ctrl child", () => {
+    const volume = makeEl("bpx-player-ctrl-btn bpx-player-ctrl-volume")
+    const setting = makeEl("bpx-player-ctrl-btn bpx-player-ctrl-setting")
+    const quality = makeEl("bpx-player-ctrl-btn bpx-player-ctrl-quality")
+    const innerVolumeIcon = makeEl("icon")
+    const nodes: Record<string, FakeNode | null> = {
+      ".bpx-player-ctrl-volume": volume,
+      '[aria-label="音量"]': innerVolumeIcon,
+      ".bpx-player-ctrl-setting": setting,
+      ".bpx-player-ctrl-quality": quality,
+      '.bpx-player-ctrl-btn[aria-label="清晰度"]': quality
+    }
+    const controlRight = {
+      querySelector: (sel: string) => (nodes[sel] as unknown as HTMLElement | null) ?? null
+    }
+    const parent = controlRight as unknown as FakeNode
+    volume.parentElement = parent
+    setting.parentElement = parent
+    quality.parentElement = parent
+    innerVolumeIcon.parentElement = volume
+
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBe(volume as unknown as HTMLElement)
+
+    nodes[".bpx-player-ctrl-volume"] = null
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBe(volume as unknown as HTMLElement)
+
+    nodes['[aria-label="音量"]'] = null
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBe(setting as unknown as HTMLElement)
+
+    nodes[".bpx-player-ctrl-setting"] = null
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBe(quality as unknown as HTMLElement)
+
+    nodes[".bpx-player-ctrl-quality"] = null
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBe(quality as unknown as HTMLElement)
+
+    nodes['.bpx-player-ctrl-btn[aria-label="清晰度"]'] = null
+    expect(resolveSplitButtonInsertAnchor(controlRight)).toBeNull()
+  })
+
+  it("keeps camera↔text and chevron↔volume visual gaps inside 10–14px for real Bilibili margins", () => {
+    expect(SPLIT_INSERT_ANCHOR_SELECTORS[0]).toBe(".bpx-player-ctrl-volume")
+    expect(SPLIT_CAM_INNER_INSET_PX).toBe(4)
+    expect(SPLIT_CHEV_INNER_INSET_PX).toBe(2)
+
+    const cases = [
+      { name: "auto 10px + volume 7px", left: 10, vol: 7 },
+      { name: "subtitle 5px + volume 7px", left: 5, vol: 7 },
+      { name: "no left sibling", left: 0, vol: 7 },
+      { name: "missing volume uses default inset", left: 5, vol: SPLIT_DEFAULT_VOLUME_INNER_INSET_PX }
+    ]
+    for (const c of cases) {
+      const m = computeSplitButtonHorizontalMargins({
+        leftSiblingMarginRightPx: c.left,
+        volumeInnerLeftInsetPx: c.vol
+      })
+      expect(m.leftVisualGapPx, c.name).toBeGreaterThanOrEqual(SPLIT_MIN_VISUAL_GAP_PX)
+      expect(m.leftVisualGapPx, c.name).toBeLessThanOrEqual(SPLIT_MAX_VISUAL_GAP_PX)
+      expect(m.rightVisualGapPx, c.name).toBeGreaterThanOrEqual(SPLIT_MIN_VISUAL_GAP_PX)
+      expect(m.rightVisualGapPx, c.name).toBeLessThanOrEqual(SPLIT_MAX_VISUAL_GAP_PX)
+      expect(m.leftVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
+      expect(m.rightVisualGapPx, c.name).toBe(SPLIT_TARGET_VISUAL_GAP_PX)
+    }
+  })
+})
+
+function findChromeBinary(): string | null {
+  const candidates = [
+    process.env.CHROME_PATH,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser"
+  ].filter((p): p is string => Boolean(p))
+  for (const c of candidates) {
+    if (existsSync(c)) return c
+  }
+  for (const cmd of ["google-chrome", "chromium", "chromium-browser"]) {
+    try {
+      const resolved = execFileSync("which", [cmd], { encoding: "utf8" }).trim()
+      if (resolved && existsSync(resolved)) return resolved
+    } catch {
+      // ignore
+    }
+  }
+  return null
+}
+
+const FIXTURE_HTML = `<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:#111">
+<div id="bilibili-player" class="bpx-player-container" style="position:relative;width:800px;height:420px;background:#000">
+  <div class="bpx-player-video-wrap"><video style="width:100%;height:360px"></video></div>
+  <div class="bpx-player-control-bottom-right" id="bar" style="display:flex;align-items:center;height:35px;padding:0 12px;color:#fff;font:13px sans-serif">
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-quality" style="height:22px;line-height:22px;margin:0 10px 0 0">自动</div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-playbackrate" style="height:22px;line-height:22px;margin:0">1.0x</div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-subtitle" style="height:22px;line-height:22px;margin:0 5px">字幕</div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" aria-label="音量" style="width:36px;height:22px;display:flex;align-items:center;justify-content:center;margin:0">
+      <svg width="22" height="22" viewBox="0 0 22 22"><path fill="#fff" d="M3 8h4l5-4v14l-5-4H3z"/></svg>
+    </div>
+    <div class="bpx-player-ctrl-btn bpx-player-ctrl-setting" style="width:36px;height:22px;display:flex;align-items:center;justify-content:center">⚙</div>
+    <div class="bpx-player-ctrl-btn" style="width:36px;height:22px"></div>
+  </div>
+</div>
+</body></html>`
+
+type ChromeEvalResult = {
+  beforeVolume: boolean
+  textContinuous: boolean
+  leftGap: number
+  rightGap: number
+  vDelta: number
+  wrapHeight: number
+  tipPresent: boolean
+  menuPresent: boolean
+  menuBridgeHeight: string
+  menuItemCount: number
+  children: string[]
+  afterVolumeRemovedNext: string
+  afterSettingRemovedNext: string
+}
+
+async function runChromeEvaluate(chromePath: string, expression: string): Promise<ChromeEvalResult> {
+  const userData = mkdtempSync(join(tmpdir(), "bilishot-split-e2e-"))
+  const proc = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--window-size=1200,800",
+      "--remote-debugging-pipe",
+      `--user-data-dir=${userData}`,
+      "about:blank"
+    ],
+    { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] }
+  )
+  const pipeWrite = proc.stdio[3] as NodeJS.WritableStream | null
+  const pipeRead = proc.stdio[4] as NodeJS.ReadableStream | null
+  if (!pipeWrite || !pipeRead) {
+    proc.kill("SIGKILL")
+    rmSync(userData, { recursive: true, force: true })
+    throw new Error("Failed to open Chrome --remote-debugging-pipe streams")
+  }
+  let stderrBuf = ""
+  proc.stderr?.on("data", (d) => {
+    stderrBuf += d.toString()
+  })
+  try {
+    let nextId = 1
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+    let rawBuf: Buffer = Buffer.alloc(0)
+    pipeRead.on("data", (chunk: Buffer) => {
+      rawBuf = Buffer.concat([rawBuf, chunk])
+      let nulIdx: number
+      while ((nulIdx = rawBuf.indexOf(0)) !== -1) {
+        const text = rawBuf.subarray(0, nulIdx).toString("utf8")
+        rawBuf = rawBuf.subarray(nulIdx + 1)
+        const msg = JSON.parse(text) as { id?: number; result?: unknown; error?: { message?: string } }
+        if (msg.id && pending.has(msg.id)) {
+          const p = pending.get(msg.id)!
+          pending.delete(msg.id)
+          if (msg.error) p.reject(new Error(msg.error.message || "CDP error"))
+          else p.resolve(msg.result)
+        }
+      }
+    })
+    proc.once("exit", (code) => {
+      for (const p of pending.values()) {
+        p.reject(new Error(`Chrome exited early (${String(code)}): ${stderrBuf}`))
+      }
+      pending.clear()
+    })
+    const cdp = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
+      new Promise<Record<string, unknown>>((resolveP, reject) => {
+        const id = nextId++
+        const timer = setTimeout(() => {
+          pending.delete(id)
+          reject(new Error(`CDP call timed out: ${method} (${stderrBuf})`))
+        }, 25_000)
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer)
+            resolveP(v as Record<string, unknown>)
+          },
+          reject: (e) => {
+            clearTimeout(timer)
+            reject(e)
+          }
+        })
+        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params }
+        pipeWrite.write(`${JSON.stringify(payload)}\0`)
+      })
+
+    const targetRes = await cdp("Target.createTarget", { url: "about:blank" })
+    const targetId = String(targetRes.targetId || "")
+    const attachRes = await cdp("Target.attachToTarget", { targetId, flatten: true })
+    const sessionId = String(attachRes.sessionId || "")
+    await cdp("Page.enable", {}, sessionId)
+    await cdp("Runtime.enable", {}, sessionId)
+    await cdp(
+      "Page.navigate",
+      { url: "data:text/html;charset=utf-8," + encodeURIComponent(FIXTURE_HTML) },
+      sessionId
+    )
+    await cdp(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const start = Date.now();
+          while (!document.getElementById("bar") && Date.now() - start < 5000) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          if (!document.getElementById("bar")) throw new Error("fixture bar missing");
+          return true;
+        })()`
+      },
+      sessionId
+    )
+
+    const evalOut = await cdp(
+      "Runtime.evaluate",
+      { awaitPromise: true, returnByValue: true, expression },
+      sessionId
+    )
+    if (evalOut.exceptionDetails) {
+      throw new Error(`Chrome evaluate failed: ${JSON.stringify(evalOut.exceptionDetails)}`)
+    }
+    const remote = evalOut.result as { value?: ChromeEvalResult }
+    if (!remote.value) {
+      throw new Error(`Chrome evaluate returned empty: ${JSON.stringify(evalOut)}`)
+    }
+    return remote.value
+  } finally {
+    if (proc.exitCode === null) {
+      proc.kill("SIGKILL")
+      await new Promise<void>((r) => proc.once("exit", () => r()))
+    }
+    try {
+      rmSync(userData, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+    } catch {
+      // profile lock
+    }
+  }
+}
+
+describe("Real Chromium control-bar insertion, gap, alignment, menu & onboarding", () => {
+  it("injects before volume with 10–14px visual gaps, ≤1px vertical center, tip + menu bridge", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const iife = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+type HarnessCtrl = {
+  splitWrapEl: HTMLElement | null
+  onboardInitialDelayDone: boolean
+  maybeShowOnboardingTip: (el: HTMLElement) => void
+  openMicroMenu: (el: HTMLElement, opts: { pinned: boolean; byKeyboard: boolean }) => void
+  ensureInjected: () => void
+};
+(window as unknown as { __run: () => Promise<unknown> }).__run = async () => {
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as HarnessCtrl;
+  priv.onboardInitialDelayDone = true;
+  await ctrl.init();
+  if (priv.splitWrapEl) priv.maybeShowOnboardingTip(priv.splitWrapEl);
+  const wrap = document.querySelector(".bpx-player-ctrl-bilishot-split") as HTMLElement;
+  const camSvg = wrap.querySelector(".bpx-player-ctrl-bilishot-cam svg") as SVGElement;
+  const chevSvg = wrap.querySelector(".bpx-player-ctrl-bilishot-more svg") as SVGElement;
+  const volume = document.querySelector(".bpx-player-ctrl-volume") as HTMLElement;
+  const volSvg = volume.querySelector("svg") as SVGElement;
+  const subtitle = document.querySelector(".bpx-player-ctrl-subtitle") as HTMLElement;
+  const quality = document.querySelector(".bpx-player-ctrl-quality") as HTMLElement;
+  const setting = document.querySelector(".bpx-player-ctrl-setting") as HTMLElement;
+  const host = document.getElementById("bilishot-overlay-host");
+  const tip = host?.shadowRoot?.querySelector(".bs-onboard-tip") as HTMLElement | null;
+  const wrapRect = wrap.getBoundingClientRect();
+  const volRect = volume.getBoundingClientRect();
+  const camRect = camSvg.getBoundingClientRect();
+  const chevRect = chevSvg.getBoundingClientRect();
+  const subRect = subtitle.getBoundingClientRect();
+  const volIcon = volSvg.getBoundingClientRect();
+  const leftGap = camRect.left - subRect.right;
+  const rightGap = volIcon.left - chevRect.right;
+  const vDelta = Math.abs((wrapRect.top + wrapRect.height / 2) - (volRect.top + volRect.height / 2));
+  const rate = document.querySelector(".bpx-player-ctrl-playbackrate") as HTMLElement;
+  const tipPresent = Boolean(tip) && !tip?.hidden;
+  priv.openMicroMenu(wrap, { pinned: true, byKeyboard: true });
+  const menu = host?.shadowRoot?.querySelector(".bs-micro-menu") as HTMLElement | null;
+  const result: Record<string, unknown> = {
+    beforeVolume: wrap.nextElementSibling === volume,
+    textContinuous: rate.previousElementSibling === quality && subtitle.previousElementSibling === rate,
+    leftGap,
+    rightGap,
+    vDelta,
+    wrapHeight: wrapRect.height,
+    tipPresent,
+    menuPresent: Boolean(menu),
+    menuBridgeHeight: menu ? getComputedStyle(menu, "::after").height : "",
+    menuItemCount: menu ? menu.querySelectorAll(".bs-menu-item").length : 0,
+    children: [...(document.getElementById("bar") as HTMLElement).children].map((el) => el.className)
+  };
+  volume.remove();
+  priv.ensureInjected();
+  result.afterVolumeRemovedNext = wrap.nextElementSibling ? (wrap.nextElementSibling as HTMLElement).className : "";
+  setting.remove();
+  priv.ensureInjected();
+  result.afterSettingRemovedNext = wrap.nextElementSibling ? (wrap.nextElementSibling as HTMLElement).className : "";
+  return result;
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const result = await runChromeEvaluate(
+      chromePath,
+      `${iife.outputFiles[0].text}\nwindow.__run()`
+    )
+
+    expect(result.beforeVolume).toBe(true)
+    expect(result.textContinuous).toBe(true)
+    expect(result.leftGap).toBeGreaterThanOrEqual(10)
+    expect(result.leftGap).toBeLessThanOrEqual(14)
+    expect(result.rightGap).toBeGreaterThanOrEqual(10)
+    expect(result.rightGap).toBeLessThanOrEqual(14)
+    expect(result.vDelta).toBeLessThanOrEqual(1)
+    expect(result.wrapHeight).toBe(22)
+    expect(result.tipPresent).toBe(true)
+    expect(result.menuPresent).toBe(true)
+    expect(result.menuItemCount).toBeGreaterThanOrEqual(3)
+    expect(result.menuBridgeHeight).toBe("18px")
+    expect(result.afterVolumeRemovedNext).toContain("bpx-player-ctrl-setting")
+    expect(result.afterSettingRemovedNext).toContain("bpx-player-ctrl-quality")
+    expect(result.children.some((c) => c.includes("bpx-player-ctrl-bilishot-split"))).toBe(true)
+  }, 45_000)
+})
+
+describe("BiliShot icon assets", () => {
+  it("ships exact-size PNGs without the misspelled v0.0.1 wordmark bytes", () => {
+    const files: Array<[string, number, number]> = [
+      ["assets/icon.png", 512, 512],
+      ["assets/icons/icon16.png", 16, 16],
+      ["assets/icons/icon32.png", 32, 32],
+      ["assets/icons/icon48.png", 48, 48],
+      ["assets/icons/icon128.png", 128, 128]
+    ]
+    for (const [rel, w, h] of files) {
+      const buf = readFileSync(resolve(ROOT, rel))
+      expect(buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true)
+      const ihdr = buf.indexOf(Buffer.from("IHDR"))
+      expect(ihdr).toBeGreaterThan(0)
+      expect(buf.readUInt32BE(ihdr + 4)).toBe(w)
+      expect(buf.readUInt32BE(ihdr + 8)).toBe(h)
+      const ascii = buf.toString("latin1").toLowerCase()
+      expect(ascii).not.toContain("biilll")
+      expect(ascii).not.toContain("shieil")
+    }
+  })
+})

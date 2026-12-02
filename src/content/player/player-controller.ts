@@ -36,6 +36,13 @@ import {
 } from "../../ui/clip-bar/clip-controller"
 import { StitchWorkbenchController } from "../../ui/stitch-drawer/stitch-controller"
 import { OVERLAY_SHADOW_CSS } from "./overlay-styles"
+import {
+  applySplitButtonHorizontalMargins,
+  resolveSplitButtonInsertAnchor,
+  SPLIT_CAM_BTN_WIDTH_PX,
+  SPLIT_CHEV_BTN_WIDTH_PX,
+  SPLIT_MIN_WIDTH_PX
+} from "./split-button-layout"
 
 const CONTROL_BTN_ATTR = "data-bilishot-btn"
 const OVERLAY_HOST_ID = "bilishot-overlay-host"
@@ -849,7 +856,7 @@ export class BiliShotPlayerController {
     wrap.style.height = `${targetH}px`
     wrap.style.lineHeight = `${targetH}px`
     wrap.style.width = "auto"
-    wrap.style.minWidth = "44px"
+    wrap.style.minWidth = `${SPLIT_MIN_WIDTH_PX}px`
     wrap.style.verticalAlign = "middle"
 
     // Always overwrite/clear alignment & vertical margins so stale offsets never linger
@@ -874,6 +881,7 @@ export class BiliShotPlayerController {
     wrap.style.alignSelf = nextAlignSelf
     wrap.style.marginTop = nextMarginTop
     wrap.style.marginBottom = nextMarginBottom
+    applySplitButtonHorizontalMargins(wrap)
   }
 
   private ensureInjected(): void {
@@ -897,6 +905,15 @@ export class BiliShotPlayerController {
     const existing = controlRight.querySelector<HTMLElement>(`[${CONTROL_BTN_ATTR}="1"]`)
     if (existing) {
       this.splitWrapEl = existing as HTMLDivElement
+      const existingAnchor = resolveSplitButtonInsertAnchor(controlRight)
+      if (
+        existingAnchor &&
+        existing.parentElement === controlRight &&
+        existing !== existingAnchor &&
+        existing.nextElementSibling !== existingAnchor
+      ) {
+        controlRight.insertBefore(existing, existingAnchor)
+      }
       this.syncSplitButtonAlignment(existing, controlRight)
       if (this.onboardTipEl && this.onboardAnchorEl !== existing) {
         this.teardownOnboardingTipUi()
@@ -925,13 +942,13 @@ export class BiliShotPlayerController {
     wrap.style.display = "inline-flex"
     wrap.style.alignItems = "center"
     wrap.style.width = "auto"
-    wrap.style.minWidth = "44px"
+    wrap.style.minWidth = `${SPLIT_MIN_WIDTH_PX}px`
     wrap.style.height = "22px"
     wrap.style.lineHeight = "22px"
     wrap.style.marginTop = "0px"
-    wrap.style.marginRight = "2px"
+    wrap.style.marginRight = "0px"
     wrap.style.marginBottom = "0px"
-    wrap.style.marginLeft = "2px"
+    wrap.style.marginLeft = "0px"
 
     const camBtn = document.createElement("button")
     camBtn.type = "button"
@@ -940,7 +957,7 @@ export class BiliShotPlayerController {
     camBtn.style.alignItems = "center"
     camBtn.style.justifyContent = "center"
     camBtn.style.cursor = "pointer"
-    camBtn.style.width = "28px"
+    camBtn.style.width = `${SPLIT_CAM_BTN_WIDTH_PX}px`
     camBtn.style.height = "100%"
     camBtn.style.lineHeight = "0"
     camBtn.style.padding = "0"
@@ -962,7 +979,7 @@ export class BiliShotPlayerController {
     chevBtn.style.alignItems = "center"
     chevBtn.style.justifyContent = "center"
     chevBtn.style.cursor = "pointer"
-    chevBtn.style.width = "16px"
+    chevBtn.style.width = `${SPLIT_CHEV_BTN_WIDTH_PX}px`
     chevBtn.style.height = "100%"
     chevBtn.style.lineHeight = "0"
     chevBtn.style.padding = "0"
@@ -1051,12 +1068,8 @@ export class BiliShotPlayerController {
 
     wrap.append(camBtn, chevBtn)
 
-    const anchor =
-      controlRight.querySelector<HTMLElement>('.bpx-player-ctrl-btn[aria-label="清晰度"]') ||
-      controlRight.querySelector<HTMLElement>(".bpx-player-ctrl-quality") ||
-      controlRight.querySelector<HTMLElement>(".bpx-player-ctrl-volume")
-
-    if (anchor && anchor.parentElement === controlRight) {
+    const anchor = resolveSplitButtonInsertAnchor(controlRight)
+    if (anchor && (anchor.parentElement === controlRight || !anchor.parentElement)) {
       controlRight.insertBefore(wrap, anchor)
     } else {
       controlRight.insertBefore(wrap, controlRight.firstChild)
