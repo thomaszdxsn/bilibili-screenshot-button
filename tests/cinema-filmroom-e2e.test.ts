@@ -1795,6 +1795,7 @@ w.__checkUltraShort930x235 = async () => {
   const dockBtn = shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement;
   const expRect = exportBtn.getBoundingClientRect();
   const expandRect = expandBtn.getBoundingClientRect();
+  const microCollapsedHeightPx = Math.round(bar2.height);
   const microSaveVisibleFirstScreen =
     expRect.width > 0 && expRect.height > 0 && expRect.top >= bar2.top - 1 && expRect.bottom <= bar2.bottom + 1;
   const microExpandVisibleFirstScreen =
@@ -1827,6 +1828,7 @@ w.__checkUltraShort930x235 = async () => {
     shrinkOverlapsProg,
     reopenOverlapsSub,
     reopenOverlapsProg,
+    microCollapsedHeightPx,
     microSaveVisibleFirstScreen,
     microExpandVisibleFirstScreen,
     expandedAttr,
@@ -1980,6 +1982,7 @@ w.__checkUltraShort930x235 = async () => {
           shrinkOverlapsProg: boolean
           reopenOverlapsSub: boolean
           reopenOverlapsProg: boolean
+          microCollapsedHeightPx: number
           microSaveVisibleFirstScreen: boolean
           microExpandVisibleFirstScreen: boolean
           expandedAttr: string | null
@@ -2019,6 +2022,7 @@ w.__checkUltraShort930x235 = async () => {
       expect(res.step4.shrinkOverlapsProg).toBe(false)
       expect(res.step4.reopenOverlapsSub).toBe(false)
       expect(res.step4.reopenOverlapsProg).toBe(false)
+      expect(res.step4.microCollapsedHeightPx).toBeLessThanOrEqual(56)
       expect(res.step4.microSaveVisibleFirstScreen).toBe(true)
       expect(res.step4.microExpandVisibleFirstScreen).toBe(true)
       expect(res.step4.expandedAttr).toBe("true")
@@ -2418,9 +2422,10 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
-          const waitUntil = async (pred, timeoutMs = 2000) => {
+          const waitUntil = async (pred, timeoutMs = 2000, label = "condition") => {
             const t0 = performance.now();
-            while (!pred() && performance.now() - t0 < timeoutMs) {
+            while (!pred()) {
+              if (performance.now() - t0 >= timeoutMs) throw new Error("waitUntil timeout: " + label);
               await new Promise((r) => setTimeout(r, 15));
             }
           };
@@ -2534,9 +2539,10 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
             document.body.innerHTML = ${JSON.stringify(
               popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
             )};
-            const waitUntil = async (pred, timeoutMs = 2000) => {
+            const waitUntil = async (pred, timeoutMs = 2000, label = "condition") => {
               const t0 = performance.now();
-              while (!pred() && performance.now() - t0 < timeoutMs) {
+              while (!pred()) {
+                if (performance.now() - t0 >= timeoutMs) throw new Error("waitUntil timeout: " + label);
                 await new Promise((r) => setTimeout(r, 15));
               }
             };
@@ -2634,9 +2640,10 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           document.body.innerHTML = ${JSON.stringify(
             popupHtml.slice(popupHtml.indexOf("<body>") + 6, popupHtml.indexOf("<script src=\"popup.js\""))
           )};
-          const waitUntil = async (pred, timeoutMs = 3000) => {
+          const waitUntil = async (pred, timeoutMs = 3000, label = "condition") => {
             const t0 = performance.now();
-            while (!pred() && performance.now() - t0 < timeoutMs) {
+            while (!pred()) {
+              if (performance.now() - t0 >= timeoutMs) throw new Error("waitUntil timeout: " + label);
               await new Promise((r) => setTimeout(r, 15));
             }
           };
@@ -2872,13 +2879,30 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       await win1.evalS(`(async () => {
         window.__releaseWin1Get?.();
         const t0 = performance.now();
-        while (performance.now() - t0 < 2000) {
+        while (true) {
           const r = await chrome.storage.local.get("bilishot_setting_v2_defaultAction");
           if (r.bilishot_setting_v2_defaultAction === "copy") break;
+          if (performance.now() - t0 >= 2500) throw new Error("timeout waiting for win1 copy commit");
           await new Promise((r) => setTimeout(r, 15));
         }
+        // Let onChanged & persist completion microtasks settle in both open windows
+        await new Promise((r) => setTimeout(r, 80));
         return true;
       })()`)
+
+      // P2-R6-1: Verify BOTH STILL-OPEN windows (win1 AND win2) WITHOUT closing/reopening!
+      const liveWin1 = await win1.evalS<{ copyActive: boolean; shortcutsChecked: boolean }>(`({
+        copyActive: document.getElementById("actCopyBtn").getAttribute("aria-checked") === "true",
+        shortcutsChecked: document.getElementById("shortcutsEnabled").checked
+      })`)
+      const liveWin2 = await win2.evalS<{ copyActive: boolean; shortcutsChecked: boolean }>(`({
+        copyActive: document.getElementById("actCopyBtn").getAttribute("aria-checked") === "true",
+        shortcutsChecked: document.getElementById("shortcutsEnabled").checked
+      })`)
+      expect(liveWin1.copyActive).toBe(true)
+      expect(liveWin1.shortcutsChecked).toBe(false)
+      expect(liveWin2.copyActive).toBe(true)
+      expect(liveWin2.shortcutsChecked).toBe(false)
 
       // Verify in fresh win3 (re-open persistence check): BOTH copy AND shortcutsEnabled=false survived!
       const win3 = await openPopupSession()
@@ -2901,6 +2925,122 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(dualResult.domCopyActive).toBe(true)
       expect(dualResult.domShortcutsChecked).toBe(false)
 
+      // === 1.5) P2-R6-1: Same-window 650ms slow write (below 1.2s timeout) MUST NOT revert faster unrelated commit in live UI! ===
+      const slow650Res = await win3.evalS<{
+        domShortcutsAfterSlowResolve: boolean
+        domSaveActiveAfterSlowResolve: boolean
+        storedShortcuts: unknown
+        storedAction: unknown
+      }>(`(async () => {
+        // Seed shortcutsEnabled=true & defaultAction="copy" first cleanly
+        const el = document.getElementById("shortcutsEnabled");
+        el.checked = true;
+        el.dispatchEvent(new Event("change"));
+        const tInit = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_shortcutsEnabled");
+          if (r.bilishot_setting_v2_shortcutsEnabled === true) break;
+          if (performance.now() - tInit >= 2000) throw new Error("timeout seeding shortcutsEnabled=true");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        // Delay ONLY the next set() (defaultAction="save") by 650ms (below 1200ms UI timeout)
+        const origSet = chrome.storage.local.set.bind(chrome.storage.local);
+        let delayed650 = false;
+        chrome.storage.local.set = (obj) => {
+          if (!delayed650 && "bilishot_setting_v2_defaultAction" in obj) {
+            delayed650 = true;
+            return new Promise((resolve, reject) => {
+              setTimeout(() => origSet(obj).then(resolve, reject), 650);
+            });
+          }
+          return origSet(obj);
+        };
+
+        // Start 650ms slow Save click, then immediately toggle shortcutsEnabled OFF (commits first!)
+        document.getElementById("actSaveBtn").click();
+        await new Promise((r) => setTimeout(r, 40));
+        el.checked = false;
+        el.dispatchEvent(new Event("change"));
+
+        // Wait until shortcutsEnabled=false commits first
+        const tFast = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_shortcutsEnabled");
+          if (r.bilishot_setting_v2_shortcutsEnabled === false) break;
+          if (performance.now() - tFast >= 2000) throw new Error("timeout waiting fast shortcutsEnabled=false");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        // Now wait until 650ms slow defaultAction="save" also finishes & resolves its persist() handler!
+        const tSlow = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_defaultAction");
+          if (r.bilishot_setting_v2_defaultAction === "save") break;
+          if (performance.now() - tSlow >= 2500) throw new Error("timeout waiting 650ms slow save");
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        chrome.storage.local.set = origSet;
+
+        const finalAll = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+        return {
+          domShortcutsAfterSlowResolve: el.checked,
+          domSaveActiveAfterSlowResolve: document.getElementById("actSaveBtn").getAttribute("aria-checked") === "true",
+          storedShortcuts: finalAll.bilishot_setting_v2_shortcutsEnabled,
+          storedAction: finalAll.bilishot_setting_v2_defaultAction
+        };
+      })()`)
+      expect(slow650Res.storedAction).toBe("save")
+      expect(slow650Res.storedShortcuts).toBe(false)
+      expect(slow650Res.domSaveActiveAfterSlowResolve).toBe(true)
+      expect(slow650Res.domShortcutsAfterSlowResolve).toBe(false)
+
+      // === 1.8) P2-R6-2: Live mixed-storage v2 precedence — legacy bilishot_settings_v1 write MUST NOT override v2_themeMode="light" in open Popup or on reopen! ===
+      const v2PrecRes = await win3.evalS<{
+        themeBeforeLegacyWrite: string | null
+        themeAfterLegacyWrite: string | null
+        themeAfterV2Delete: string | null
+      }>(`(async () => {
+        // Set authoritative v2_themeMode = "light" via real click
+        document.querySelector('button[data-theme-mode="light"]').click();
+        const t0 = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_themeMode");
+          if (r.bilishot_setting_v2_themeMode === "light" && document.documentElement.dataset.theme === "light") break;
+          if (performance.now() - t0 >= 2000) throw new Error("timeout setting v2 light");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const themeBeforeLegacyWrite = document.documentElement.dataset.theme || null;
+
+        // Write conflicting themeMode="dark" ONLY to legacy aggregate key bilishot_settings_v1!
+        await chrome.storage.local.set({ bilishot_settings_v1: { themeMode: "dark" } });
+        await new Promise((r) => setTimeout(r, 100));
+        const themeAfterLegacyWrite = document.documentElement.dataset.theme || null;
+
+        // Removing v2_themeMode MUST gracefully fall back to legacy "dark"!
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+        const t1 = performance.now();
+        while (document.documentElement.dataset.theme !== "dark") {
+          if (performance.now() - t1 >= 2000) throw new Error("timeout waiting v2 deletion fallback to legacy dark");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const themeAfterV2Delete = document.documentElement.dataset.theme || null;
+
+        // Restore v2_themeMode="light" for subsequent checks
+        await chrome.storage.local.set({ bilishot_setting_v2_themeMode: "light" });
+        await new Promise((r) => setTimeout(r, 60));
+        return { themeBeforeLegacyWrite, themeAfterLegacyWrite, themeAfterV2Delete };
+      })()`)
+      expect(v2PrecRes.themeBeforeLegacyWrite).toBe("light")
+      expect(v2PrecRes.themeAfterLegacyWrite).toBe("light")
+      expect(v2PrecRes.themeAfterV2Delete).toBe("dark")
+
+      // Re-open fresh popup to verify v2="light" still wins over legacy="dark" on cold boot
+      const win3b = await openPopupSession()
+      const reopenV2Theme = await win3b.evalS<string | null>(`document.documentElement.dataset.theme || null`)
+      expect(reopenV2Theme).toBe("light")
+
       // === 2) Same-window 1450ms late timed-out write MUST NOT overwrite newer unrelated setting! ===
       const lateWriteResult = await win3.evalS<{
         actionAfter: unknown
@@ -2917,10 +3057,11 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           }
           return origSet(obj);
         };
-        // Click Save (triggers 1450ms delayed set -> 1200ms UI timeout)
-        document.getElementById("actSaveBtn").click();
+        // Click Copy (triggers 1450ms delayed set -> 1200ms UI timeout)
+        document.getElementById("actCopyBtn").click();
         const t0 = performance.now();
-        while (!document.getElementById("saved-pill").classList.contains("error") && performance.now() - t0 < 2000) {
+        while (!document.getElementById("saved-pill").classList.contains("error")) {
+          if (performance.now() - t0 >= 2500) throw new Error("timeout waiting 1200ms write timeout error pill");
           await new Promise((r) => setTimeout(r, 20));
         }
         // Immediately re-enable shortcuts (native fast write) BEFORE first write finishes at 1450ms!
@@ -2928,11 +3069,12 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         el.checked = true;
         el.dispatchEvent(new Event("change"));
         const t1 = performance.now();
-        while (performance.now() - t1 < 2500) {
+        while (true) {
           const cur = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
-          if (cur.bilishot_setting_v2_defaultAction === "save" && cur.bilishot_setting_v2_shortcutsEnabled === true) {
+          if (cur.bilishot_setting_v2_defaultAction === "copy" && cur.bilishot_setting_v2_shortcutsEnabled === true) {
             break;
           }
+          if (performance.now() - t1 >= 2500) throw new Error("timeout waiting late copy & fast shortcuts=true");
           await new Promise((r) => setTimeout(r, 25));
         }
         // Wait an extra beat to confirm late write never reverted shortcuts back to false!
@@ -2943,7 +3085,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           shortcutsAfter: finalAll.bilishot_setting_v2_shortcutsEnabled
         };
       })()`)
-      expect(lateWriteResult.actionAfter).toBe("save")
+      expect(lateWriteResult.actionAfter).toBe("copy")
       expect(lateWriteResult.shortcutsAfter).toBe(true)
 
       // === 3) P2-R5-2: Repeat rapid failures (true -> false -> true) roll back to confirmed `true` AND error pill stays red > 3.0s! ===
@@ -2954,7 +3096,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         pillErrorAfter3s: boolean
         pillTextAfter3s: string
       }>(`(async () => {
-        // Now hang chrome.storage.local.get so both rapid clicks fail after 240ms
+        // Now hang chrome.storage.local.get so both rapid clicks fail after 240ms each (serialized on same field!)
         chrome.storage.local.get = () => new Promise(() => {});
         const el = document.getElementById("shortcutsEnabled");
         // Click 1: true -> false
@@ -2964,8 +3106,8 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         // Click 2 (before click 1 times out!): false -> true
         el.checked = true;
         el.dispatchEvent(new Event("change"));
-        // Wait for BOTH 240ms reads to time out & roll back
-        await new Promise((r) => setTimeout(r, 420));
+        // Wait for BOTH serialized 240ms reads to time out & settle (> 560ms)
+        await new Promise((r) => setTimeout(r, 620));
         const checkedAfterBothFail = el.checked;
         const pill = document.getElementById("saved-pill");
         const pillErrorImmediately = pill.classList.contains("error");

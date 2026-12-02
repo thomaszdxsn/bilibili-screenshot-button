@@ -16,6 +16,7 @@ export interface BoundedBootstrapResult {
   settings: BiliShotSettings
   source: "explicit" | "storage" | "cache-fallback" | "timeout"
   lockedThemeMode: ThemeMode
+  rawRecord?: Record<string, unknown>
 }
 
 export interface BoundedBootstrapHandle {
@@ -24,6 +25,7 @@ export interface BoundedBootstrapHandle {
   revealed: boolean
   lockedThemeMode: ThemeMode
   lateSettings: BiliShotSettings | null
+  rawRecord: Record<string, unknown> | null
 }
 
 // Pre-first-paint Single Bounded Bootstrap for popup.html and permission.html (MV3 CSP compliant).
@@ -51,7 +53,8 @@ export interface BoundedBootstrapHandle {
     userTouchedTheme: false,
     revealed: false,
     lockedThemeMode: cachedMode,
-    lateSettings: null
+    lateSettings: null,
+    rawRecord: null
   }
   win.__bilishotBootstrap = handle
 
@@ -59,18 +62,22 @@ export interface BoundedBootstrapHandle {
   const settle = (
     settings: BiliShotSettings,
     source: BoundedBootstrapResult["source"],
-    lockedMode: ThemeMode
+    lockedMode: ThemeMode,
+    rawRecord?: Record<string, unknown>
   ) => {
     if (settled) return
     settled = true
     handle.revealed = true
     handle.lockedThemeMode = lockedMode
+    if (rawRecord) {
+      handle.rawRecord = rawRecord
+    }
     win.__bilishotThemeBootstrap = {
       mode: lockedMode,
       source,
       settled: true
     }
-    resolveReady({ settings, source, lockedThemeMode: lockedMode })
+    resolveReady({ settings, source, lockedThemeMode: lockedMode, rawRecord })
   }
 
   try {
@@ -106,12 +113,13 @@ export interface BoundedBootstrapHandle {
         .then((res) => {
           window.clearTimeout(guardTimer)
           const settings = resolveSettingsFromStorageRecord(res)
+          handle.rawRecord = res ?? null
           if (!settled) {
             // Arrived within bounded window -> apply authoritative theme BEFORE revealing!
             writeCachedThemeMode(settings.themeMode)
             applyDocumentTheme(settings.themeMode, document)
             reveal()
-            settle(settings, "storage", settings.themeMode)
+            settle(settings, "storage", settings.themeMode, res)
           } else {
             // Window already revealed on timeout -> NEVER flash/flip current window theme!
             // Store authoritative baseline for partial patches & update future cache unless user wrote theme.

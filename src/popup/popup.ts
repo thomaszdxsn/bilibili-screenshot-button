@@ -1,6 +1,7 @@
 import { buildScreenshotFilename } from "../core/exporter"
 import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
+  hydrateSettingsStorageCache,
   loadSettingsWithStatus,
   saveSettingsStrict,
   subscribeSettings,
@@ -206,6 +207,9 @@ async function initPopup(): Promise<void> {
   let windowThemeLocked = false
   if (bootstrap) {
     const boot = await bootstrap.ready
+    if (boot.rawRecord) {
+      hydrateSettingsStorageCache(boot.rawRecord)
+    }
     settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
     windowThemeLocked = boot.source === "timeout" || boot.source === "cache-fallback"
   } else {
@@ -325,6 +329,9 @@ async function initPopup(): Promise<void> {
         writeTimeoutMs: 1200
       })
 
+      // P2-R6-1: Commit ONLY the target `keys` written by this patch into `confirmedSettings` & UI!
+      // Unrelated fields are maintained strictly by live `chrome.storage.onChanged` so a slow write
+      // response NEVER reverts a faster concurrent commit in this window or another popup window.
       const nextConfirmed = { ...confirmedSettings }
       const nextDisplay = { ...settings }
       for (const k of keys) {
@@ -343,16 +350,6 @@ async function initPopup(): Promise<void> {
           bootstrap.lockedThemeMode = saved.themeMode
         }
         writeCachedThemeMode(saved.themeMode)
-      }
-
-      if (!windowThemeLocked) {
-        for (const k of Object.keys(saved) as Array<keyof BiliShotSettings>) {
-          if (!inFlightByField.has(k)) {
-            ;(nextConfirmed as Record<string, unknown>)[k] = saved[k]
-            ;(nextDisplay as Record<string, unknown>)[k] = saved[k]
-          }
-        }
-        confirmedSettings = nextConfirmed
       }
 
       settings = nextDisplay

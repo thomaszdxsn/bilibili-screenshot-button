@@ -2039,6 +2039,7 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-amber-pill,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-film-well,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-seg-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-points,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-foot {

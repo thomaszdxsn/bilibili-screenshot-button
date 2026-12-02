@@ -195,8 +195,49 @@ function getLocalStorageArea(): chrome.storage.StorageArea | null {
   return chrome.storage.local
 }
 
-// Last authoritative snapshot observed in this JS context (used to merge single-field onChanged diffs synchronously).
-let lastObservedAuthoritativeSettings: BiliShotSettings | null = null
+// P2-R6-2: Separate layered storage mirrors (v2 per-field overrides > legacy aggregate key > defaults)
+// so live `chrome.storage.onChanged` strictly enforces the exact same precedence as `loadSettings()`,
+// handles v2 deletions cleanly, and never lets a stale slow-write snapshot clobber unrelated fields!
+let hasHydratedStorageCache = false
+let cachedLegacySettings: Partial<BiliShotSettings> = {}
+const cachedV2Overrides = new Map<keyof BiliShotSettings, unknown>()
+
+function computeEffectiveSettings(): BiliShotSettings {
+  const merged: Partial<BiliShotSettings> = { ...cachedLegacySettings }
+  for (const [k, v] of cachedV2Overrides.entries()) {
+    ;(merged as Record<string, unknown>)[k] = v
+  }
+  return normalizeSettings(merged)
+}
+
+/**
+ * Hydrates this JS context's layered settings cache from a raw `chrome.storage.local.get` record
+ * (shared by `loadSettingsWithStatus` and `popup.ts` consuming `theme-init.ts` bootstrap record).
+ */
+export function hydrateSettingsStorageCache(
+  record: Record<string, unknown> | null | undefined
+): BiliShotSettings {
+  const legacyRaw = record?.[SETTINGS_STORAGE_KEY]
+  cachedLegacySettings =
+    legacyRaw && typeof legacyRaw === "object"
+      ? { ...(legacyRaw as Partial<BiliShotSettings>) }
+      : {}
+  cachedV2Overrides.clear()
+  if (record && typeof record === "object") {
+    for (const key of ALL_SETTING_KEYS) {
+      const storageKey = getSettingFieldStorageKey(key)
+      if (
+        Object.prototype.hasOwnProperty.call(record, storageKey) &&
+        record[storageKey] !== undefined
+      ) {
+        const normalizedVal = normalizeSettings({ [key]: record[storageKey] })[key]
+        cachedV2Overrides.set(key, normalizedVal)
+      }
+    }
+  }
+  hasHydratedStorageCache = true
+  return computeEffectiveSettings()
+}
 
 // P1-R5-1: Per-field serialized write queues!
 // - Different fields never block or overwrite each other (physically isolated chrome.storage.local keys).
@@ -254,8 +295,7 @@ export async function loadSettingsWithStatus(timeoutMs?: number): Promise<{
       timeoutMs,
       "Storage read timed out"
     )
-    const resolved = resolveSettingsFromStorageRecord(result)
-    lastObservedAuthoritativeSettings = resolved
+    const resolved = hydrateSettingsStorageCache(result)
     return {
       settings: resolved,
       fromStorage: true,
@@ -273,13 +313,13 @@ export async function loadSettings(): Promise<BiliShotSettings> {
 }
 
 /**
- * P1-R5-1 & P1-R4-1: Strict per-field isolated persistence.
- * - Writes ONLY the independent per-field key(s) in `patch` (`bilishot_setting_v2_<field>`),
- *   making cross-window & late-write clobbering of unrelated preferences physically impossible!
+ * P1-R5-1, P1-R4-1 & P2-R6-1: Strict per-field isolated persistence.
+ * - Writes ONLY the independent per-field key(s) in `patch` (`bilishot_setting_v2_<field>`).
  * - Before writing, verifies storage reachability with a bounded authoritative read; if `get()`
  *   rejects or hangs, aborts with 0 bytes written so failed fallback UI never mutates storage.
- * - Per-field queue locks wait for the real underlying `set()` completion (never released early
- *   by a UI timeout), preventing same-field late writes from inverting newer user intent.
+ * - After `area.set(payload)` succeeds, updates ONLY the written `keys` in `cachedV2Overrides`
+ *   (NEVER overwrites other cached fields with the pre-write read snapshot!), so slow writes
+ *   never revert faster concurrent commits in memory or UI.
  */
 export async function saveSettingsStrict(
   patch: Partial<BiliShotSettings>,
@@ -305,14 +345,19 @@ export async function saveSettingsStrict(
       "Storage read unavailable"
     )
     const current = resolveSettingsFromStorageRecord(rawResult)
-    const next = normalizeSettings({ ...current, ...patch })
+    const normalizedPatch = normalizeSettings({ ...current, ...patch })
     const payload: Record<string, unknown> = {}
     for (const k of keys) {
-      payload[getSettingFieldStorageKey(k)] = next[k]
+      payload[getSettingFieldStorageKey(k)] = normalizedPatch[k]
     }
     await area.set(payload)
-    lastObservedAuthoritativeSettings = next
-    return next
+    // P2-R6-1: Do NOT overwrite other keys in local cache with the pre-write read snapshot,
+    // and let `chrome.storage.onChanged` remain the single live broadcaster for all subscribers.
+    const result = computeEffectiveSettings()
+    for (const k of keys) {
+      ;(result as unknown as Record<string, unknown>)[k] = normalizedPatch[k]
+    }
+    return result
   })
 
   // Prevent unhandled rejection when caller times out before underlyingOp settles
@@ -345,54 +390,82 @@ export function subscribeSettings(
   if (typeof chrome === "undefined" || !chrome.storage?.onChanged) {
     return () => {}
   }
+
+  const applyChangesAndNotify = (
+    changes: Record<string, chrome.storage.StorageChange>
+  ) => {
+    const prevEffective = computeEffectiveSettings()
+    let touchedRelevantKey = false
+
+    // 1. Update legacy aggregate mirror (v2 keys still win during computeEffectiveSettings!)
+    const legacyChange = changes[SETTINGS_STORAGE_KEY]
+    if (legacyChange) {
+      touchedRelevantKey = true
+      if (legacyChange.newValue && typeof legacyChange.newValue === "object") {
+        cachedLegacySettings = { ...(legacyChange.newValue as Partial<BiliShotSettings>) }
+      } else {
+        cachedLegacySettings = {}
+      }
+    }
+
+    // 2. Update per-field v2 override mirror (supports both writes AND deletions!)
+    for (const [storageKey, change] of Object.entries(changes)) {
+      const field = FIELD_KEY_TO_SETTING.get(storageKey)
+      if (!field) continue
+      touchedRelevantKey = true
+      if (change.newValue === undefined) {
+        // v2 key removed -> gracefully fall back to legacy aggregate key or DEFAULT_SETTINGS
+        cachedV2Overrides.delete(field)
+      } else {
+        const normalizedVal = normalizeSettings({ [field]: change.newValue })[field]
+        cachedV2Overrides.set(field, normalizedVal)
+      }
+    }
+
+    if (!touchedRelevantKey) return
+
+    const nextEffective = computeEffectiveSettings()
+    const changedKeys = ALL_SETTING_KEYS.filter((k) => prevEffective[k] !== nextEffective[k])
+    if (changedKeys.length === 0) return
+
+    listener(nextEffective, changedKeys)
+  }
+
   const handler = (
     changes: Record<string, chrome.storage.StorageChange>,
     areaName: string
   ) => {
     if (areaName !== "local") return
+    const hasRelevant =
+      SETTINGS_STORAGE_KEY in changes ||
+      Object.keys(changes).some((k) => FIELD_KEY_TO_SETTING.has(k))
+    if (!hasRelevant) return
 
-    const changedSet = new Set<keyof BiliShotSettings>()
-    const merged: Partial<BiliShotSettings> = {
-      ...(lastObservedAuthoritativeSettings ?? DEFAULT_SETTINGS)
-    }
-
-    // 1. Legacy aggregate key changes (if an external tool/test writes bilishot_settings_v1 directly)
-    const legacyChange = changes[SETTINGS_STORAGE_KEY]
-    if (legacyChange?.newValue && typeof legacyChange.newValue === "object") {
-      const nextLegacy = normalizeSettings(legacyChange.newValue as Partial<BiliShotSettings>)
-      const prevLegacy =
-        legacyChange.oldValue && typeof legacyChange.oldValue === "object"
-          ? normalizeSettings(legacyChange.oldValue as Partial<BiliShotSettings>)
-          : null
-      for (const k of ALL_SETTING_KEYS) {
-        if (!prevLegacy || prevLegacy[k] !== nextLegacy[k]) {
-          changedSet.add(k)
-          ;(merged as Record<string, unknown>)[k] = nextLegacy[k]
-        }
+    // If a legacy-only change arrives before this context ever hydrated v2 overrides, hydrate once first
+    // so we NEVER let a legacy write override an existing v2 key!
+    if (SETTINGS_STORAGE_KEY in changes && !hasHydratedStorageCache) {
+      const area = getLocalStorageArea()
+      if (area) {
+        const prevSnapshot = computeEffectiveSettings()
+        void area
+          .get(ALL_SETTINGS_STORAGE_READ_KEYS as string[])
+          .then((record) => {
+            const nextEffective = hydrateSettingsStorageCache(record)
+            const changedKeys = ALL_SETTING_KEYS.filter(
+              (k) => prevSnapshot[k] !== nextEffective[k]
+            )
+            if (changedKeys.length > 0) {
+              listener(nextEffective, changedKeys)
+            }
+          })
+          .catch(() => {
+            applyChangesAndNotify(changes)
+          })
+        return
       }
     }
 
-    // 2. Per-field v2 key changes (always authoritative & isolated!)
-    for (const [storageKey, change] of Object.entries(changes)) {
-      const field = FIELD_KEY_TO_SETTING.get(storageKey)
-      if (!field) continue
-      if (change.newValue === undefined) continue
-      const normalizedField = normalizeSettings({ [field]: change.newValue })[field]
-      const hadOld = change.oldValue !== undefined
-      const normalizedOld = hadOld
-        ? normalizeSettings({ [field]: change.oldValue })[field]
-        : undefined
-      if (!hadOld || normalizedOld !== normalizedField) {
-        changedSet.add(field)
-      }
-      ;(merged as Record<string, unknown>)[field] = normalizedField
-    }
-
-    if (changedSet.size === 0) return
-
-    const next = normalizeSettings(merged)
-    lastObservedAuthoritativeSettings = next
-    listener(next, Array.from(changedSet))
+    applyChangesAndNotify(changes)
   }
   chrome.storage.onChanged.addListener(handler)
   return () => chrome.storage.onChanged.removeListener(handler)
