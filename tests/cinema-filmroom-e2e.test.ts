@@ -2794,7 +2794,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
 
       const openPopupSession = async (
         beforeNavigateScript?: string,
-        options?: { emulateDarkScheme?: boolean }
+        options?: { emulateDarkScheme?: boolean; waitForReady?: boolean }
       ) => {
         const target = await send("Target.createTarget", { url: "about:blank" })
         const att = await send("Target.attachToTarget", {
@@ -2830,17 +2830,19 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           }
           return (out.result as { value: R }).value
         }
-        const t0 = Date.now()
-        while (Date.now() - t0 < 5000) {
-          try {
-            const ok = await evalS<boolean>(
-              `location.protocol === "chrome-extension:" && document.documentElement.dataset.popupReady === "1"`
-            )
-            if (ok) break
-          } catch {
-            // Navigation context swap in flight; retry cleanly
+        if (options?.waitForReady !== false) {
+          const t0 = Date.now()
+          while (Date.now() - t0 < 5000) {
+            try {
+              const ok = await evalS<boolean>(
+                `location.protocol === "chrome-extension:" && document.documentElement.dataset.popupReady === "1"`
+              )
+              if (ok) break
+            } catch {
+              // Navigation context swap in flight; retry cleanly
+            }
+            await new Promise((r) => setTimeout(r, 25))
           }
-          await new Promise((r) => setTimeout(r, 25))
         }
         return { sid, targetId: String(target.targetId), evalS }
       }
@@ -3180,6 +3182,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
           window.localStorage.setItem("bilishot_theme_mode_v1", ${JSON.stringify(cachedTheme)});
         } catch {}
         window.__bilishotTestGetStats = { started: 0, resolved: 0, rejected: 0 };
+        window.__bilishotInitialGetSampled = false;
         if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
           const origGet = chrome.storage.local.get.bind(chrome.storage.local);
           const secondCfg = ${JSON.stringify(secondGet)};
@@ -3192,14 +3195,20 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
               const nativeP = origGet(...args);
               return new Promise((resolve, reject) => {
                 nativeP.then(
-                  (val) => setTimeout(() => {
-                    window.__bilishotTestGetStats.resolved += 1;
-                    resolve(val);
-                  }, ${delayMs}),
-                  (err) => setTimeout(() => {
-                    window.__bilishotTestGetStats.rejected += 1;
-                    reject(err);
-                  }, ${delayMs})
+                  (val) => {
+                    window.__bilishotInitialGetSampled = true;
+                    setTimeout(() => {
+                      window.__bilishotTestGetStats.resolved += 1;
+                      resolve(val);
+                    }, ${delayMs});
+                  },
+                  (err) => {
+                    window.__bilishotInitialGetSampled = true;
+                    setTimeout(() => {
+                      window.__bilishotTestGetStats.rejected += 1;
+                      reject(err);
+                    }, ${delayMs});
+                  }
                 );
               });
             }
@@ -3697,6 +3706,256 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       expect(r8Hang.cachedThemeAfter).toBe("light")
       expect(r8Hang.subsequentLiveUpdateWorked).toBe(true)
       await send("Target.closeTarget", { targetId: win11.targetId }).catch(() => undefined)
+
+      // Helper to wait until a newly opened popup has sampled its native initial get() while STILL hidden (pre-reveal)
+      const waitUntilSampledPreReveal = async (
+        win: Awaited<ReturnType<typeof openPopupSession>>
+      ): Promise<boolean> => {
+        const t0 = Date.now()
+        while (Date.now() - t0 < 5000) {
+          try {
+            const state = await win.evalS<{ sampled: boolean; revealed: boolean }>(
+              `({
+                sampled: location.protocol === "chrome-extension:" && window.__bilishotInitialGetSampled === true,
+                revealed: Boolean(window.__bilishotBootstrap && window.__bilishotBootstrap.revealed)
+              })`
+            )
+            if (state.sampled) return state.revealed
+          } catch {
+            // navigation context swap
+          }
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        throw new Error("timeout waiting for Window B initial get() sampling")
+      }
+
+      const waitUntilPopupReady = async (
+        win: Awaited<ReturnType<typeof openPopupSession>>
+      ): Promise<void> => {
+        const t0 = Date.now()
+        while (Date.now() - t0 < 5000) {
+          try {
+            const ok = await win.evalS<boolean>(
+              `location.protocol === "chrome-extension:" && document.documentElement.dataset.popupReady === "1"`
+            )
+            if (ok) return
+          } catch {
+            // retry
+          }
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        throw new Error("timeout waiting for popupReady=1")
+      }
+
+      // === 11) P2-R9-1 Case 1 (Dual-window pre-reveal, 180ms hidden wait < 240ms watchdog):
+      // Window A clicks Light AFTER Window B sampled S0=Dark and BEFORE Window B reveals!
+      // Window B MUST reveal as Light, NEVER overwrite shared localStorage back to Dark, and match A + reopen! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "dark" }
+      })
+      const winA1 = await openPopupSession()
+      const winB1 = await openPopupSession(makeSlowStartInitScript("dark", 180), {
+        waitForReady: false
+      })
+      const revealedBeforeClick1 = await waitUntilSampledPreReveal(winB1)
+      expect(revealedBeforeClick1).toBe(false)
+
+      // Real user click on Light button in Window A while Window B is hidden with stale S0=Dark in flight!
+      await winA1.evalS(`(async () => {
+        document.querySelector('button[data-theme-mode="light"]').click();
+        const t0 = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_themeMode");
+          if (r.bilishot_setting_v2_themeMode === "light" && document.documentElement.dataset.themeMode === "light") break;
+          if (performance.now() - t0 >= 2000) throw new Error("timeout waiting Window A light save");
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return true;
+      })()`)
+
+      await waitUntilPopupReady(winB1)
+      const r9Case1B = await winB1.evalS<{
+        source: string
+        theme: string | null
+        themeMode: string | null
+        lightRadioChecked: boolean
+        darkRadioChecked: boolean
+        cachedTheme: string | null
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        const t0 = performance.now();
+        while (!window.__bilishotBootstrap.lateSettled || document.documentElement.dataset.settingsHydrated !== "1") {
+          if (performance.now() - t0 >= 2500) throw new Error("timeout waiting winB1 hydration");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          source: boot.source,
+          theme: document.documentElement.dataset.theme || null,
+          themeMode: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          darkRadioChecked: document.querySelector('button[data-theme-mode="dark"]').getAttribute("aria-checked") === "true",
+          cachedTheme: window.localStorage.getItem("bilishot_theme_mode_v1")
+        };
+      })()`)
+      const r9Case1A = await winA1.evalS<{ themeMode: string | null }>(`({
+        themeMode: document.documentElement.dataset.themeMode || null
+      })`)
+      expect(r9Case1B.source).toBe("storage")
+      expect(r9Case1A.themeMode).toBe("light")
+      expect(r9Case1B.theme).toBe("light")
+      expect(r9Case1B.themeMode).toBe("light")
+      expect(r9Case1B.lightRadioChecked).toBe(true)
+      expect(r9Case1B.darkRadioChecked).toBe(false)
+      expect(r9Case1B.cachedTheme).toBe("light")
+      await send("Target.closeTarget", { targetId: winA1.targetId }).catch(() => undefined)
+      await send("Target.closeTarget", { targetId: winB1.targetId }).catch(() => undefined)
+
+      const winC1 = await openPopupSession()
+      const reopenR9_1 = await winC1.evalS<string | null>(`document.documentElement.dataset.themeMode || null`)
+      expect(reopenR9_1).toBe("light")
+      await send("Target.closeTarget", { targetId: winC1.targetId }).catch(() => undefined)
+
+      // === 12) P2-R9-1 Case 2 (Dual-window pre-reveal, 650ms slow initial read > 240ms watchdog):
+      // Window A clicks Light while Window B is pre-reveal; Window B MUST reveal as Light at 240ms AND stay Light after 650ms stale Dark snapshot lands! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "dark" }
+      })
+      const winA2 = await openPopupSession()
+      const winB2 = await openPopupSession(makeSlowStartInitScript("dark", 650), {
+        waitForReady: false
+      })
+      const revealedBeforeClick2 = await waitUntilSampledPreReveal(winB2)
+      expect(revealedBeforeClick2).toBe(false)
+
+      await winA2.evalS(`(async () => {
+        document.querySelector('button[data-theme-mode="light"]').click();
+        const t0 = performance.now();
+        while (true) {
+          const r = await chrome.storage.local.get("bilishot_setting_v2_themeMode");
+          if (r.bilishot_setting_v2_themeMode === "light" && document.documentElement.dataset.themeMode === "light") break;
+          if (performance.now() - t0 >= 2000) throw new Error("timeout waiting Window A2 light save");
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return true;
+      })()`)
+
+      await waitUntilPopupReady(winB2)
+      const r9Case2B = await winB2.evalS<{
+        source: string
+        themeAtReveal: string | null
+        themeModeAtReveal: string | null
+        themeAfterLateSettle: string | null
+        themeModeAfterLateSettle: string | null
+        lightRadioChecked: boolean
+        cachedTheme: string | null
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        const themeAtReveal = document.documentElement.dataset.theme || null;
+        const themeModeAtReveal = document.documentElement.dataset.themeMode || null;
+        const t0 = performance.now();
+        while (!window.__bilishotBootstrap.lateSettled || document.documentElement.dataset.settingsHydrated !== "1") {
+          if (performance.now() - t0 >= 3000) throw new Error("timeout waiting winB2 650ms lateSettled");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          source: boot.source,
+          themeAtReveal,
+          themeModeAtReveal,
+          themeAfterLateSettle: document.documentElement.dataset.theme || null,
+          themeModeAfterLateSettle: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          cachedTheme: window.localStorage.getItem("bilishot_theme_mode_v1")
+        };
+      })()`)
+      expect(r9Case2B.source).toBe("timeout")
+      expect(r9Case2B.themeAtReveal).toBe("light")
+      expect(r9Case2B.themeModeAtReveal).toBe("light")
+      expect(r9Case2B.themeAfterLateSettle).toBe("light")
+      expect(r9Case2B.themeModeAfterLateSettle).toBe("light")
+      expect(r9Case2B.lightRadioChecked).toBe(true)
+      expect(r9Case2B.cachedTheme).toBe("light")
+      await send("Target.closeTarget", { targetId: winA2.targetId }).catch(() => undefined)
+      await send("Target.closeTarget", { targetId: winB2.targetId }).catch(() => undefined)
+
+      const winC2 = await openPopupSession()
+      const reopenR9_2 = await winC2.evalS<string | null>(`document.documentElement.dataset.themeMode || null`)
+      expect(reopenR9_2).toBe("light")
+      await send("Target.closeTarget", { targetId: winC2.targetId }).catch(() => undefined)
+
+      // === 13) P2-R9-1 Case 3 (Pre-reveal 650ms + native remove("bilishot_setting_v2_themeMode") with v1=Light, OS dark + 410ms slow supplemental read):
+      // Pre-reveal v2 deletion MUST NEVER be lost and MUST self-heal Window B live to Light (never stuck on Dark or "system")! ===
+      await seedStorage({
+        bilishot_setting_v2_themeMode: "dark",
+        bilishot_settings_v1: { themeMode: "light" }
+      })
+      const winA3 = await openPopupSession()
+      const winB3 = await openPopupSession(
+        makeSlowStartInitScript("dark", 650, { mode: "delay", delayMs: 410 }),
+        { emulateDarkScheme: true, waitForReady: false }
+      )
+      const revealedBeforeRemove3 = await waitUntilSampledPreReveal(winB3)
+      expect(revealedBeforeRemove3).toBe(false)
+
+      await winA3.evalS(`(async () => {
+        await chrome.storage.local.remove("bilishot_setting_v2_themeMode");
+        return true;
+      })()`)
+
+      await waitUntilPopupReady(winB3)
+      const r9Case3B = await winB3.evalS<{
+        source: string
+        themeAfter: string | null
+        themeModeAfter: string | null
+        lightRadioChecked: boolean
+        systemRadioChecked: boolean
+        cachedTheme: string | null
+      }>(`(async () => {
+        const boot = await window.__bilishotBootstrap.ready;
+        const t0 = performance.now();
+        while (
+          !window.__bilishotBootstrap.lateSettled ||
+          window.__bilishotTestGetStats.resolved < 2 ||
+          document.documentElement.dataset.themeMode !== "light"
+        ) {
+          if (performance.now() - t0 >= 3000) {
+            throw new Error(
+              "timeout waiting pre-reveal remove(v2) self-heal: lateSettled=" +
+                window.__bilishotBootstrap.lateSettled +
+                " resolved=" +
+                window.__bilishotTestGetStats.resolved +
+                " themeMode=" +
+                document.documentElement.dataset.themeMode
+            );
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          source: boot.source,
+          themeAfter: document.documentElement.dataset.theme || null,
+          themeModeAfter: document.documentElement.dataset.themeMode || null,
+          lightRadioChecked: document.querySelector('button[data-theme-mode="light"]').getAttribute("aria-checked") === "true",
+          systemRadioChecked: document.querySelector('button[data-theme-mode="system"]').getAttribute("aria-checked") === "true",
+          cachedTheme: window.localStorage.getItem("bilishot_theme_mode_v1")
+        };
+      })()`)
+      expect(r9Case3B.source).toBe("timeout")
+      expect(r9Case3B.themeAfter).toBe("light")
+      expect(r9Case3B.themeModeAfter).toBe("light")
+      expect(r9Case3B.lightRadioChecked).toBe(true)
+      expect(r9Case3B.systemRadioChecked).toBe(false)
+      expect(r9Case3B.cachedTheme).toBe("light")
+      await send("Target.closeTarget", { targetId: winA3.targetId }).catch(() => undefined)
+      await send("Target.closeTarget", { targetId: winB3.targetId }).catch(() => undefined)
+
+      const winC3 = await openPopupSession()
+      const reopenR9_3 = await winC3.evalS<string | null>(`document.documentElement.dataset.themeMode || null`)
+      expect(reopenR9_3).toBe("light")
+      await send("Target.closeTarget", { targetId: winC3.targetId }).catch(() => undefined)
     } finally {
       if (proc.exitCode === null) {
         proc.kill("SIGKILL")
@@ -3708,5 +3967,5 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         // ignore
       }
     }
-  }, 90_000)
+  }, 120_000)
 })

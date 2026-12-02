@@ -65,6 +65,87 @@ const FIELD_KEY_TO_SETTING = new Map<string, keyof BiliShotSettings>(
   ALL_SETTING_KEYS.map((k) => [getSettingFieldStorageKey(k), k])
 )
 
+export interface RecordedStorageEvent {
+  seq: number
+  changes: Record<string, chrome.storage.StorageChange>
+}
+
+export function isRelevantSettingsChange(
+  changes: Record<string, chrome.storage.StorageChange>
+): boolean {
+  return (
+    SETTINGS_STORAGE_KEY in changes ||
+    Object.keys(changes).some((k) => FIELD_KEY_TO_SETTING.has(k))
+  )
+}
+
+export function applyStorageChangesToRawRecord(
+  baseRecord: Record<string, unknown>,
+  changes: Record<string, chrome.storage.StorageChange>
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...baseRecord }
+  for (const [storageKey, change] of Object.entries(changes)) {
+    if (storageKey !== SETTINGS_STORAGE_KEY && !FIELD_KEY_TO_SETTING.has(storageKey)) {
+      continue
+    }
+    if (change.newValue === undefined) {
+      delete next[storageKey]
+    } else {
+      next[storageKey] = change.newValue
+    }
+  }
+  return next
+}
+
+/**
+ * Reconstructs the exact raw storage state immediately BEFORE `batch` by walking backwards and
+ * restoring each touched key's `oldValue`. Valid regardless of which intermediate snapshot
+ * `baseRecord` observed!
+ */
+function rewindRecordWithBatch(
+  baseRecord: Record<string, unknown>,
+  batch: ReadonlyArray<RecordedStorageEvent>
+): Record<string, unknown> {
+  const baseline: Record<string, unknown> = { ...baseRecord }
+  for (let i = batch.length - 1; i >= 0; i -= 1) {
+    for (const [storageKey, change] of Object.entries(batch[i].changes)) {
+      if (storageKey !== SETTINGS_STORAGE_KEY && !FIELD_KEY_TO_SETTING.has(storageKey)) {
+        continue
+      }
+      if (change.oldValue === undefined) {
+        delete baseline[storageKey]
+      } else {
+        baseline[storageKey] = change.oldValue
+      }
+    }
+  }
+  return baseline
+}
+
+/**
+ * P2-R9-1: Linearizes an authoritative `snapshotRecord` (initiated at `readStartSeq`) with all
+ * recorded `onChanged` events whose `seq > readStartSeq`, producing both the exact pre-event
+ * `baselineRecord` (`S0`) and the up-to-date `latestRecord` (`S_latest`).
+ */
+export function linearizeStorageRecordWithEvents(
+  snapshotRecord: Record<string, unknown> | null | undefined,
+  events: ReadonlyArray<RecordedStorageEvent>,
+  readStartSeq: number
+): { baselineRecord: Record<string, unknown>; latestRecord: Record<string, unknown> } {
+  const relevantEvents = events.filter((ev) => ev.seq > readStartSeq)
+  const base: Record<string, unknown> =
+    snapshotRecord && typeof snapshotRecord === "object" ? { ...snapshotRecord } : {}
+  if (relevantEvents.length === 0) {
+    return { baselineRecord: base, latestRecord: base }
+  }
+  const baselineRecord = rewindRecordWithBatch(base, relevantEvents)
+  let latestRecord = baselineRecord
+  for (const ev of relevantEvents) {
+    latestRecord = applyStorageChangesToRawRecord(latestRecord, ev.changes)
+  }
+  return { baselineRecord, latestRecord }
+}
+
 /**
  * Resolves settings from raw chrome.storage.local record:
  * - Each per-field key (`bilishot_setting_v2_<field>`) takes precedence over legacy aggregate key
@@ -255,8 +336,8 @@ export function hydrateSettingsStorageCache(
 }
 
 /**
- * P2-R8-1: Linearizes an authoritative `chrome.storage.local.get` snapshot (`record`, started at
- * `readStartSeq`) with any queued unhydrated `chrome.storage.onChanged` events.
+ * P2-R8-1 & P2-R9-1: Linearizes an authoritative `chrome.storage.local.get` snapshot (`record`)
+ * with any queued unhydrated `chrome.storage.onChanged` events.
  * - If this context is already hydrated, this redundant late snapshot is a strict no-op (never
  *   reverts newer confirmed state and never triggers a second UI jump).
  * - If unhydrated with NO queued events, silently seeds the layered mirror baseline without firing
@@ -267,8 +348,7 @@ export function hydrateSettingsStorageCache(
  *   queued events in arrival order so subscribers receive ONLY true cross-layer deltas!
  */
 export function reconcileSettingsStorageSnapshot(
-  record: Record<string, unknown> | null | undefined,
-  _readStartSeq = 0
+  record: Record<string, unknown> | null | undefined
 ): boolean {
   if (hasHydratedStorageCache || !record || typeof record !== "object") {
     return false
@@ -288,12 +368,37 @@ export function reconcileSettingsStorageSnapshot(
 }
 
 /**
- * Backwards-compatible alias kept for callers seeding a late initial read.
+ * P2-R9-1: Zero-gap handoff for the hydrated bootstrap path (`boot.rawRecord` already merged all
+ * early events through `appliedThroughSeq`). Advances the monotonic `liveEventSeq` and replays
+ * strictly any post-settle gap events with `ev.seq > appliedThroughSeq`.
  */
-export function seedSettingsStorageCacheIfUnhydrated(
-  record: Record<string, unknown> | null | undefined
-): boolean {
-  return reconcileSettingsStorageSnapshot(record, 0)
+export function adoptBootstrapEventsAfterHydration(
+  rawRecord: Record<string, unknown>,
+  earlyEvents: ReadonlyArray<RecordedStorageEvent>,
+  lastEarlySeq: number,
+  appliedThroughSeq: number
+): void {
+  liveEventSeq = Math.max(liveEventSeq, lastEarlySeq)
+  hydrateSettingsStorageCache(rawRecord)
+  const postSettleEvents = earlyEvents.filter((ev) => ev.seq > appliedThroughSeq)
+  for (const ev of postSettleEvents) {
+    applyChangesAndNotifySubscribers(ev.changes)
+  }
+}
+
+/**
+ * P2-R9-1: Zero-gap handoff for the unhydrated bootstrap path (timeout / cache-fallback).
+ * Advances `liveEventSeq`, prepends all early events collected since before `theme-init.ts`'s
+ * initial `get()` in arrival order, and triggers a non-discarding supplemental hydration read.
+ */
+export function adoptEarlyUnhydratedEvents(
+  earlyEvents: ReadonlyArray<RecordedStorageEvent>,
+  lastEarlySeq: number
+): void {
+  liveEventSeq = Math.max(liveEventSeq, lastEarlySeq)
+  if (hasHydratedStorageCache || earlyEvents.length === 0) return
+  pendingUnhydratedEvents.unshift(...earlyEvents)
+  flushUnhydratedEvents()
 }
 
 // P1-R5-1: Per-field serialized write queues!
@@ -355,7 +460,7 @@ export async function loadSettingsWithStatus(timeoutMs?: number): Promise<{
     )
     let resolved: BiliShotSettings
     if (!hasHydratedStorageCache) {
-      reconcileSettingsStorageSnapshot(result ?? {}, readStartSeq)
+      reconcileSettingsStorageSnapshot(result ?? {})
       resolved = computeEffectiveSettings()
     } else if (liveEventSeq === readStartSeq) {
       resolved = hydrateSettingsStorageCache(result)
@@ -405,14 +510,13 @@ export async function saveSettingsStrict(
     if (!area) {
       throw new Error("Storage unavailable")
     }
-    const readStartSeq = liveEventSeq
     const rawResult = await withOptionalTimeout(
       area.get(ALL_SETTINGS_STORAGE_READ_KEYS as string[]),
       options?.readTimeoutMs,
       "Storage read unavailable"
     )
     if (!hasHydratedStorageCache) {
-      reconcileSettingsStorageSnapshot(rawResult ?? {}, readStartSeq)
+      reconcileSettingsStorageSnapshot(rawResult ?? {})
     }
     const current = resolveSettingsFromStorageRecord(rawResult)
     const normalizedPatch = normalizeSettings({ ...current, ...patch })
@@ -456,14 +560,9 @@ type SettingsListener = (
   changedKeys: Array<keyof BiliShotSettings>
 ) => void
 
-interface QueuedStorageEvent {
-  seq: number
-  changes: Record<string, chrome.storage.StorageChange>
-}
-
 const settingsSubscribers = new Set<SettingsListener>()
 let attachedStorageOnChanged: chrome.storage.StorageChangedEvent | null = null
-let pendingUnhydratedEvents: QueuedStorageEvent[] = []
+let pendingUnhydratedEvents: RecordedStorageEvent[] = []
 let isHydratingFromOnChanged = false
 
 function applyChangesAndNotifySubscribers(
@@ -508,31 +607,6 @@ function applyChangesAndNotifySubscribers(
   }
 }
 
-/**
- * Reconstructs the exact raw storage state immediately BEFORE a batch of `onChanged` events
- * by walking the batch backwards and restoring each touched key's `oldValue`.
- * Works identically regardless of which intermediate snapshot `area.get()` observed!
- */
-function rewindRecordWithBatch(
-  baseRecord: Record<string, unknown>,
-  batch: ReadonlyArray<QueuedStorageEvent>
-): Record<string, unknown> {
-  const baseline: Record<string, unknown> = { ...baseRecord }
-  for (let i = batch.length - 1; i >= 0; i -= 1) {
-    for (const [storageKey, change] of Object.entries(batch[i].changes)) {
-      if (storageKey !== SETTINGS_STORAGE_KEY && !FIELD_KEY_TO_SETTING.has(storageKey)) {
-        continue
-      }
-      if (change.oldValue === undefined) {
-        delete baseline[storageKey]
-      } else {
-        baseline[storageKey] = change.oldValue
-      }
-    }
-  }
-  return baseline
-}
-
 function flushUnhydratedEvents(): void {
   if (hasHydratedStorageCache || isHydratingFromOnChanged || pendingUnhydratedEvents.length === 0) {
     return
@@ -541,7 +615,6 @@ function flushUnhydratedEvents(): void {
   if (!area) return
 
   isHydratingFromOnChanged = true
-  const readStartSeq = liveEventSeq
 
   // P2-R8-1: NEVER discard a slow supplemental read behind a 240ms watchdog and NEVER fabricate
   // cross-layer diffs from an unhydrated default mirror! Keep pending events ordered in memory
@@ -551,7 +624,7 @@ function flushUnhydratedEvents(): void {
     .get(ALL_SETTINGS_STORAGE_READ_KEYS as string[])
     .then((latestRecord) => {
       isHydratingFromOnChanged = false
-      reconcileSettingsStorageSnapshot(latestRecord ?? {}, readStartSeq)
+      reconcileSettingsStorageSnapshot(latestRecord ?? {})
     })
     .catch(() => {
       // Leave `pendingUnhydratedEvents` intact so `theme-init.ts`'s late initial read (or a future
@@ -565,16 +638,14 @@ const sharedOnChangedHandler = (
   areaName: string
 ): void => {
   if (areaName !== "local") return
-  const hasRelevant =
-    SETTINGS_STORAGE_KEY in changes ||
-    Object.keys(changes).some((k) => FIELD_KEY_TO_SETTING.has(k))
-  if (!hasRelevant) return
+  if (!isRelevantSettingsChange(changes)) return
 
   const seq = ++liveEventSeq
 
-  // P2-R7-1 & P2-R8-1: Before the layered mirror is hydrated, queue ALL relevant events (legacy v1
-  // or per-field v2 write/deletion) in strict arrival order and wait for an authoritative snapshot
-  // before computing cross-layer diffs — never guessing defaults and never losing pending deltas!
+  // P2-R7-1, P2-R8-1 & P2-R9-1: Before the layered mirror is hydrated, queue ALL relevant events
+  // (legacy v1 or per-field v2 write/deletion) in strict arrival order and wait for an
+  // authoritative snapshot before computing cross-layer diffs — never guessing defaults and never
+  // losing pending deltas!
   if (!hasHydratedStorageCache) {
     pendingUnhydratedEvents.push({ seq, changes })
     flushUnhydratedEvents()

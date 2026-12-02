@@ -1,7 +1,8 @@
 import { buildScreenshotFilename } from "../core/exporter"
 import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
-  hydrateSettingsStorageCache,
+  adoptBootstrapEventsAfterHydration,
+  adoptEarlyUnhydratedEvents,
   isSettingsStorageCacheHydrated,
   loadSettingsWithStatus,
   reconcileSettingsStorageSnapshot,
@@ -14,7 +15,7 @@ import {
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../shared/settings"
-import type { BoundedBootstrapHandle } from "./theme-init"
+import type { BoundedBootstrapHandle, BoundedBootstrapResult } from "./theme-init"
 import {
   applyDocumentTheme,
   readCachedThemeMode,
@@ -207,13 +208,11 @@ async function initPopup(): Promise<void> {
     .__bilishotBootstrap
   let settings: BiliShotSettings
   let windowThemeLocked = false
+  let bootResult: BoundedBootstrapResult | null = null
   if (bootstrap) {
-    const boot = await bootstrap.ready
-    if (boot.rawRecord) {
-      hydrateSettingsStorageCache(boot.rawRecord)
-    }
-    settings = { ...boot.settings, themeMode: boot.lockedThemeMode }
-    windowThemeLocked = boot.source === "timeout" || boot.source === "cache-fallback"
+    bootResult = await bootstrap.ready
+    settings = { ...bootResult.settings, themeMode: bootResult.lockedThemeMode }
+    windowThemeLocked = bootResult.source === "timeout" || bootResult.source === "cache-fallback"
   } else {
     const loaded = await loadSettingsWithStatus(240)
     settings = loaded.fromStorage
@@ -326,18 +325,36 @@ async function initPopup(): Promise<void> {
     syncSaveStateDataset()
   })
 
-  // P2-R8-1: Wire synchronous linearization hook AFTER `subscribeSettings` is registered so if
-  // `theme-init.ts`'s slow initial `get()` arrives late (e.g. 650ms), it reconciles any queued
-  // unhydrated `onChanged` events (such as `remove(v2_themeMode)`) and self-heals this window
-  // BEFORE `theme-init.ts` touches `localStorage`!
-  if (bootstrap && !isSettingsStorageCacheHydrated()) {
-    const onLateSnapshot = (lateRecord: Record<string, unknown>) => {
-      reconcileSettingsStorageSnapshot(lateRecord, 0)
+  // P2-R8-1 & P2-R9-1: Zero-gap atomic handoff from `theme-init.ts` early `onChanged` collector
+  // to `settings.ts` in the EXACT same synchronous turn after `subscribeSettings` is attached:
+  // - Hydrated path (`bootResult.rawRecord`): hydrates cache and replays ONLY gap events with
+  //   `ev.seq > bootResult.appliedThroughSeq` (never double-applying already-merged events!).
+  // - Timeout/fallback path (`!bootResult.rawRecord`): adopts ALL early events collected since
+  //   before `theme-init.ts`'s initial `get()`, triggers a non-discarding supplemental read, AND
+  //   wires synchronous `onLateRawRecord` so whichever snapshot arrives first self-heals this window!
+  if (bootstrap && bootResult) {
+    const early = bootstrap.claimEarlyEvents()
+    if (bootResult.rawRecord) {
+      adoptBootstrapEventsAfterHydration(
+        bootResult.rawRecord,
+        early.events,
+        early.lastSeq,
+        bootResult.appliedThroughSeq
+      )
       syncSaveStateDataset()
-    }
-    bootstrap.onLateRawRecord = onLateSnapshot
-    if (bootstrap.rawRecord) {
-      onLateSnapshot(bootstrap.rawRecord)
+    } else {
+      adoptEarlyUnhydratedEvents(early.events, early.lastSeq)
+      if (!isSettingsStorageCacheHydrated()) {
+        const onLateSnapshot = (lateRecord: Record<string, unknown>) => {
+          reconcileSettingsStorageSnapshot(lateRecord)
+          syncSaveStateDataset()
+        }
+        bootstrap.onLateRawRecord = onLateSnapshot
+        if (bootstrap.rawRecord) {
+          onLateSnapshot(bootstrap.rawRecord)
+        }
+      }
+      syncSaveStateDataset()
     }
   }
 
