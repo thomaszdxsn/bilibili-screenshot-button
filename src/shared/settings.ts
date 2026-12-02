@@ -2,6 +2,7 @@ export type DefaultAction = "save" | "copy"
 export type ImageFormat = "png" | "jpeg"
 export type FilenameTemplate = "{title}_{time}" | "{bvid}_{time}" | "bilibili_{timestamp}"
 export type SubtitleRenderStyle = "outline" | "capsule"
+export type ThemeMode = "system" | "light" | "dark"
 
 export const DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT = 18
 export const DEFAULT_STITCH_BOTTOM_OFFSET_PCT = 0
@@ -17,6 +18,7 @@ export interface BiliShotSettings {
   stitchSubtitleHeightPct: number
   stitchBottomOffsetPct: number
   onboardingTipSeen: boolean
+  themeMode: ThemeMode
 }
 
 export const DEFAULT_SETTINGS: BiliShotSettings = {
@@ -29,7 +31,8 @@ export const DEFAULT_SETTINGS: BiliShotSettings = {
   subtitleRenderStyle: "outline",
   stitchSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
   stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
-  onboardingTipSeen: false
+  onboardingTipSeen: false,
+  themeMode: "system"
 }
 
 export const SETTINGS_STORAGE_KEY = "bilishot_settings_v1"
@@ -111,6 +114,11 @@ export function normalizeSettings(
       ? input.onboardingTipSeen
       : DEFAULT_SETTINGS.onboardingTipSeen
 
+  const themeMode: ThemeMode =
+    input.themeMode === "light" || input.themeMode === "dark" || input.themeMode === "system"
+      ? input.themeMode
+      : DEFAULT_SETTINGS.themeMode
+
   return {
     defaultAction,
     defaultFormat,
@@ -121,7 +129,8 @@ export function normalizeSettings(
     subtitleRenderStyle,
     stitchSubtitleHeightPct,
     stitchBottomOffsetPct,
-    onboardingTipSeen
+    onboardingTipSeen,
+    themeMode
   }
 }
 

@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BiliShot</title>
+    <script src="theme-init.js"></script>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
@@ -20,23 +21,33 @@
       </header>
 
       <section class="group quick-guide" aria-labelledby="guideHeading">
-        <div class="section-head" id="guideHeading"></div>
-        <ul class="guide-list" id="guideList"></ul>
-        <div class="quick-action-row">
-          <span class="label-inline" id="cameraActionLabel"></span>
-          <div class="segmented" role="radiogroup" id="cameraActionGroup">
-            <button type="button" class="seg-btn" id="actSaveBtn" data-action="save"></button>
-            <button type="button" class="seg-btn" id="actCopyBtn" data-action="copy"></button>
-          </div>
+        <div class="section-head accent" id="guideHeading"></div>
+        <ol class="guide-list" id="guideList"></ol>
+      </section>
+
+      <section class="group" aria-labelledby="appearanceHeading">
+        <div class="section-head" id="appearanceHeading"></div>
+        <div class="segmented three-col" role="radiogroup" id="themeModeGroup">
+          <button type="button" class="seg-btn" id="themeSystemBtn" data-theme-mode="system" role="radio"></button>
+          <button type="button" class="seg-btn" id="themeLightBtn" data-theme-mode="light" role="radio"></button>
+          <button type="button" class="seg-btn" id="themeDarkBtn" data-theme-mode="dark" role="radio"></button>
         </div>
       </section>
 
-      <section class="group">
+      <section class="group" aria-labelledby="settingsHeading">
         <div class="section-head" id="settingsHeading"></div>
+
+        <div class="field">
+          <span class="label" id="cameraActionLabel"></span>
+          <div class="segmented" role="radiogroup" id="cameraActionGroup">
+            <button type="button" class="seg-btn" id="actCopyBtn" data-action="copy" role="radio"></button>
+            <button type="button" class="seg-btn" id="actSaveBtn" data-action="save" role="radio"></button>
+          </div>
+        </div>
 
         <label class="field">
           <span class="label" id="formatLabel"></span>
-          <select id="defaultFormat">
+          <select id="defaultFormat" class="custom-select">
             <option value="png" id="optPng"></option>
             <option value="jpeg" id="optJpg"></option>
           </select>
@@ -45,7 +56,7 @@
         <label class="field" id="qualityRow" hidden>
           <span class="label">
             <span id="qualityLabel"></span>
-            <strong id="jpegQualityVal">90%</strong>
+            <strong class="amber-val" id="jpegQualityVal">90%</strong>
           </span>
           <input type="range" id="jpegQuality" min="70" max="98" step="1" value="90" />
         </label>
@@ -53,7 +64,7 @@
 
         <label class="field">
           <span class="label" id="filenameLabel"></span>
-          <select id="filenameTemplate">
+          <select id="filenameTemplate" class="custom-select">
             <option value="{title}_{time}" id="optTplTitle"></option>
             <option value="{bvid}_{time}" id="optTplBvid"></option>
             <option value="bilibili_{timestamp}" id="optTplTime"></option>
@@ -68,29 +79,35 @@
             <strong id="shortcutsTitle"></strong>
             <small id="shortcutsSub"></small>
           </span>
-          <input type="checkbox" id="shortcutsEnabled" />
+          <span class="switch">
+            <input type="checkbox" id="shortcutsEnabled" />
+            <span class="switch-track"></span>
+          </span>
         </label>
 
-        <div class="shortcuts-grid" id="shortcutsGrid"></div>
-      </section>
+        <div class="divider"></div>
 
-      <section class="group">
         <label class="toggle-row">
           <span>
             <strong id="subtitleToggleTitle"></strong>
             <small id="subtitleToggleSub"></small>
           </span>
-          <input type="checkbox" id="includeExternalSubtitle" />
+          <span class="switch">
+            <input type="checkbox" id="includeExternalSubtitle" />
+            <span class="switch-track"></span>
+          </span>
         </label>
 
         <label class="field" id="subtitleStyleRow">
           <span class="label" id="subtitleStyleLabel"></span>
-          <select id="subtitleRenderStyle">
+          <select id="subtitleRenderStyle" class="custom-select">
             <option value="outline" id="optSubOutline"></option>
             <option value="capsule" id="optSubCapsule"></option>
           </select>
           <span class="hint" id="subtitleDisabledNote" hidden></span>
         </label>
+
+        <div class="shortcuts-strip" id="shortcutsGrid"></div>
       </section>
 
       <footer class="footer" id="footerNote"></footer>

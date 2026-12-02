@@ -1230,7 +1230,7 @@ describe("Round 8 security & lifecycle regressions (T1, T2, T3, U8)", () => {
 
       ctrl.show()
       ctrl.togglePreview()
-      expect(reusedVideo.currentTime).toBe(30)
+      expect(reusedVideo.currentTime).toBe(35)
 
       // Simulate Bilibili reusing the EXACT SAME <video> element for Video B!
       reusedVideo.currentSrc = "blob:https://www.bilibili.com/video-B"

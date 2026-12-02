@@ -7,23 +7,34 @@ import {
   type DefaultAction,
   type FilenameTemplate,
   type ImageFormat,
-  type SubtitleRenderStyle
+  type SubtitleRenderStyle,
+  type ThemeMode
 } from "../shared/settings"
+import {
+  applyDocumentTheme,
+  readCachedThemeMode,
+  watchSystemThemeChange,
+  writeCachedThemeMode
+} from "../shared/theme"
 
 let savedTimer: number | null = null
 
-function flashStatus(message: string, isError = false): void {
+function setStatusPill(message: string, isError = false, transient = false): void {
   const pill = document.getElementById("saved-pill")
   if (!pill) return
   pill.textContent = message
   pill.classList.toggle("error", isError)
-  pill.classList.add("show")
   if (savedTimer !== null) {
     window.clearTimeout(savedTimer)
+    savedTimer = null
   }
-  savedTimer = window.setTimeout(() => {
-    pill.classList.remove("show")
-  }, isError ? 2600 : 1400)
+  if (transient) {
+    savedTimer = window.setTimeout(() => {
+      const locale = getUiLocale()
+      pill.classList.remove("error")
+      pill.textContent = t("已自动保存", "Auto-saved", locale)
+    }, isError ? 2600 : 1400)
+  }
 }
 
 function setText(id: string, text: string): void {
@@ -39,15 +50,17 @@ function applyLocalizedStaticCopy(): void {
 
   setText(
     "subtitleText",
-    t("图片与视频都在本机生成", "Images & clips made on your device", locale)
+    t("本地影像工具 · 图片与片段均在本机生成", "Local imaging toolkit · processed on device", locale)
   )
-  setText("guideHeading", t("立即使用", "Quick Start", locale))
+  setStatusPill(t("已自动保存", "Auto-saved", locale), false, false)
 
+  setText("guideHeading", t("快速上手", "Quick Start", locale))
   const guideList = document.getElementById("guideList")
   if (guideList) {
     const items = [
-      t("📷 点播放器相机：一键截图", "📷 Click player camera: instant screenshot", locale),
-      t("▾ 点旁边小箭头：拼台词长图或保存刚看的片段", "▾ Click arrow beside it: stitch subtitles or save recent clip", locale)
+      t("播放器音量旁点相机直接截屏", "Click player camera beside volume to capture", locale),
+      t(`看片按 ${keys.addStitch} 边看边攒台词长图`, `Press ${keys.addStitch} while watching to stitch subtitles`, locale),
+      t(`按 ${keys.openClip} 存公开投稿短片段（MP4）`, `Press ${keys.openClip} to save a public short clip (MP4)`, locale)
     ]
     guideList.replaceChildren(
       ...items.map((txt) => {
@@ -58,67 +71,73 @@ function applyLocalizedStaticCopy(): void {
     )
   }
 
-  setText("cameraActionLabel", t("点相机时", "Camera click", locale))
-  setText("actSaveBtn", t("保存截图", "Save", locale))
-  setText("actCopyBtn", t("复制截图", "Copy", locale))
+  setText("appearanceHeading", t("外观主题", "Appearance", locale))
+  setText("themeSystemBtn", t("跟随系统", "System", locale))
+  setText("themeLightBtn", t("浅色模式", "Light", locale))
+  setText("themeDarkBtn", t("深色暗房", "Dark", locale))
 
-  setText("settingsHeading", t("偏好设置", "Preferences", locale))
+  setText("settingsHeading", t("截屏与导出偏好", "Capture & Export", locale))
+  setText("cameraActionLabel", t("点相机默认动作", "Camera click action", locale))
+  setText("actCopyBtn", t("复制截图", "Copy shot", locale))
+  setText("actSaveBtn", t("保存截图", "Save shot", locale))
+
   setText("formatLabel", t("默认保存格式", "Default file format", locale))
-  setText("optPng", t("清晰图片 (PNG)", "Crisp image (PNG)", locale))
-  setText("optJpg", t("较小图片 (JPG)", "Smaller image (JPG)", locale))
-  setText("qualityLabel", t("JPG 画质（越高文件越大）", "JPG quality (higher = larger file)", locale))
+  setText("optPng", t("清晰图片 (PNG 无损)", "Crisp image (Lossless PNG)", locale))
+  setText("optJpg", t("较小图片 (JPG) · 适合分享", "Smaller image (JPG) · Share-friendly", locale))
+  setText("qualityLabel", t("JPG 画质", "JPG quality", locale))
   setText(
     "copyPngHint",
-    t("复制的截图可直接粘贴到聊天或文档", "Copied screenshots paste directly into chat or docs", locale)
+    t("复制到剪贴板统一使用无损 PNG，可直接粘贴", "Copied images always use lossless PNG for direct pasting", locale)
   )
 
-  setText("filenameLabel", t("文件名包含", "Filename includes", locale))
+  setText("filenameLabel", t("文件名模板", "Filename template", locale))
   setText("optTplTitle", t("标题和播放时间（推荐）", "Video title & time (Recommended)", locale))
   setText("optTplBvid", t("视频编号和播放时间", "Video ID & time", locale))
   setText("optTplTime", t("截图日期时间", "Capture date & time", locale))
 
-  setText("shortcutsTitle", t("启用播放器快捷键", "Enable player shortcuts", locale))
+  setText("shortcutsTitle", t("启用快捷键", "Enable shortcuts", locale))
   setText(
     "shortcutsSub",
-    t("输入文字时不触发快捷键", "Paused automatically while typing", locale)
+    t("打字时自动屏蔽防误触", "Paused automatically while typing", locale)
   )
 
   const grid = document.getElementById("shortcutsGrid")
   if (grid) {
     const rows: Array<[string, string]> = [
-      [keys.saveShot, t("保存截图", "Save screenshot", locale)],
-      [keys.copyShot, t("复制截图", "Copy screenshot", locale)],
-      [keys.addStitch, t("加入长图", "Add to stitch", locale)],
-      [keys.openClip, t("保存片段", "Save clip", locale)]
+      [keys.saveShot, t("截屏", "Save", locale)],
+      [keys.copyShot, t("复制", "Copy", locale)],
+      [keys.addStitch, t("长图", "Stitch", locale)],
+      [keys.openClip, t("切片", "Clip", locale)]
     ]
     grid.replaceChildren(
       ...rows.map(([k, label]) => {
-        const row = document.createElement("div")
+        const chip = document.createElement("span")
+        chip.className = "kbd-chip"
         const kbd = document.createElement("kbd")
         kbd.textContent = k
         const sp = document.createElement("span")
         sp.textContent = label
-        row.append(kbd, sp)
-        return row
+        chip.append(kbd, sp)
+        return chip
       })
     )
   }
 
-  setText("subtitleToggleTitle", t("截图带上播放器字幕", "Include player subtitles", locale))
+  setText("subtitleToggleTitle", t("截图叠加外挂字幕", "Include player subtitles", locale))
   setText(
     "subtitleToggleSub",
-    t("默认关闭；拼长图时可随时调整", "Off by default; adjustable anytime in Stitch", locale)
+    t("兼容 B 站 CC / AI 软字幕", "Works with Bilibili CC / AI subtitles", locale)
   )
   setText("subtitleStyleLabel", t("字幕外观", "Subtitle style", locale))
-  setText("optSubOutline", t("白字描边", "White text with outline", locale))
-  setText("optSubCapsule", t("深色底", "Dark pill background", locale))
+  setText("optSubOutline", t("电影白字描边（推荐）", "Cinema white outline (Recommended)", locale))
+  setText("optSubCapsule", t("暗房深色底", "Dark pill background", locale))
   setText(
     "subtitleDisabledNote",
-    t("先开启「截图带上播放器字幕」，再调整字幕外观", "Turn on \"Include player subtitles\" first to change style", locale)
+    t("先开启「截图叠加外挂字幕」，再调整字幕外观", "Turn on \"Include player subtitles\" first to change style", locale)
   )
   setText(
     "footerNote",
-    t("设置仅保存在当前设备，可随时改回。", "Settings stay on this device and can be changed anytime.", locale)
+    t("设置仅保存在本机 · 无广告 · 不上传任何画面", "Saved on this device only · No ads · Never uploads frames", locale)
   )
 }
 
@@ -133,7 +152,7 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
       currentTimeSec: 135,
       format: settings.defaultFormat
     })
-    preview.textContent = t(`示例：${sample}`, `Example: ${sample}`, locale)
+    preview.textContent = sample
   }
 
   const qualityRow = document.getElementById("qualityRow")
@@ -161,14 +180,41 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
   actSaveBtn?.setAttribute("aria-checked", String(settings.defaultAction === "save"))
   actCopyBtn?.classList.toggle("active", settings.defaultAction === "copy")
   actCopyBtn?.setAttribute("aria-checked", String(settings.defaultAction === "copy"))
+
+  for (const mode of ["system", "light", "dark"] as const) {
+    const btn = document.querySelector<HTMLButtonElement>(`button[data-theme-mode="${mode}"]`)
+    if (btn) {
+      const active = settings.themeMode === mode
+      btn.classList.toggle("active", active)
+      btn.setAttribute("aria-checked", String(active))
+    }
+  }
 }
 
 async function initPopup(): Promise<void> {
   applyLocalizedStaticCopy()
   let settings = await loadSettings()
+  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+    settings = { ...settings, themeMode: readCachedThemeMode() }
+  }
+
+  const applyTheme = (mode: ThemeMode) => {
+    writeCachedThemeMode(mode)
+    applyDocumentTheme(mode, document)
+  }
+
+  applyTheme(settings.themeMode)
+  watchSystemThemeChange(() => {
+    if (settings.themeMode === "system") {
+      applyDocumentTheme("system", document)
+    }
+  })
 
   const actSaveBtn = document.getElementById("actSaveBtn") as HTMLButtonElement
   const actCopyBtn = document.getElementById("actCopyBtn") as HTMLButtonElement
+  const themeBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("button[data-theme-mode]")
+  )
   const defaultFormatEl = document.getElementById("defaultFormat") as HTMLSelectElement
   const jpegQualityEl = document.getElementById("jpegQuality") as HTMLInputElement
   const jpegQualityValEl = document.getElementById("jpegQualityVal") as HTMLElement
@@ -191,6 +237,7 @@ async function initPopup(): Promise<void> {
     shortcutsEnabledEl.checked = s.shortcutsEnabled
     includeSubEl.checked = s.includeExternalSubtitle
     subStyleEl.value = s.subtitleRenderStyle
+    applyTheme(s.themeMode)
     updateDynamicPreview(s)
   }
 
@@ -201,12 +248,19 @@ async function initPopup(): Promise<void> {
     try {
       settings = await saveSettingsStrict(patch)
       applyToDom(settings)
-      flashStatus(t("已保存", "Saved", locale), false)
+      setStatusPill(t("已保存", "Saved", locale), false, true)
     } catch {
-      // Never falsely claim "Saved" when storage.local.set fails; revert UI to last known good state
       applyToDom(settings)
-      flashStatus(t("保存失败，请重试", "Could not save", locale), true)
+      setStatusPill(t("保存失败，请重试", "Could not save", locale), true, true)
     }
+  }
+
+  for (const btn of themeBtns) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.themeMode as ThemeMode
+      applyTheme(mode)
+      void persist({ themeMode: mode })
+    })
   }
 
   actSaveBtn.addEventListener("click", () => {

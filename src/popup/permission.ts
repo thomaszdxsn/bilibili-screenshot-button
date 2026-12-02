@@ -1,8 +1,15 @@
 import { getUiLocale, t } from "../shared/i18n"
+import { createIconElement } from "../shared/icons"
 import {
+  loadSettings,
   OPTIONAL_CLIP_ORIGINS,
   OPTIONAL_CLIP_PERMISSIONS
 } from "../shared/settings"
+import {
+  applyDocumentTheme,
+  watchSystemThemeChange,
+  writeCachedThemeMode
+} from "../shared/theme"
 
 const params = new URLSearchParams(window.location.search)
 const requestId = params.get("req") || ""
@@ -10,10 +17,37 @@ const canRecord = params.get("canRecord") === "1"
 
 const locale = getUiLocale()
 document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
-document.title = t("允许快速保存选中的片段？", "Allow Quick Save for this clip?", locale)
+document.title = t("开启公开片段快速保存", "Enable Quick Save for public clips", locale)
+
+// Sync theme from chrome.storage.local in case user switched appearance inside player settings
+if (typeof chrome !== "undefined" && chrome.storage?.local) {
+  void loadSettings().then((s) => {
+    writeCachedThemeMode(s.themeMode)
+    applyDocumentTheme(s.themeMode, document)
+    watchSystemThemeChange(() => {
+      if (s.themeMode === "system") {
+        applyDocumentTheme("system", document)
+      }
+    })
+  })
+}
+
+const shieldBadge = document.getElementById("shieldBadge")
+if (shieldBadge) {
+  shieldBadge.replaceChildren(createIconElement("shield", 24))
+}
+
+const setText = (id: string, text: string) => {
+  const el = document.getElementById(id)
+  if (el) el.textContent = text
+}
+
+setText("heroPill", t("仅首次快速保存申请", "One-time Quick Save permission", locale))
+setText("heroSub", t("BiliShot · 按需透明授权", "BiliShot · Transparent on-demand access", locale))
 
 const titleEl = document.getElementById("permTitle") as HTMLHeadingElement
 const bodyEl = document.getElementById("permBody") as HTMLParagraphElement
+const promisesEl = document.getElementById("promisesList") as HTMLDivElement
 const detailsSummaryEl = document.getElementById("detailsSummary") as HTMLElement
 const detailsListEl = document.getElementById("detailsList") as HTMLUListElement
 const grantBtn = document.getElementById("grantBtn") as HTMLButtonElement
@@ -21,23 +55,53 @@ const denyBtn = document.getElementById("denyBtn") as HTMLButtonElement
 const recordBtn = document.getElementById("recordBtn") as HTMLButtonElement
 const statusEl = document.getElementById("status") as HTMLDivElement
 
-titleEl.textContent = t("允许快速保存选中的片段？", "Allow Quick Save for this clip?", locale)
+titleEl.textContent = t("开启公开片段快速保存", "Enable Quick Save for public clips", locale)
 bodyEl.textContent = t(
-  "浏览器会问是否允许连接 B 站的视频服务器。我们只读取你选的部分，在这台设备生成文件，不上传你的视频。不同意也不影响截图与拼长图。",
-  "Your browser will ask to connect to Bilibili's video servers. BiliShot only reads the part you selected, creates the file on your device, and never uploads your video. Declining does not affect screenshots or subtitle stitching.",
+  "授权后，你可以直接按选中起止点快速截取公开投稿短片段（最长 5 分钟）并生成 MP4。随时可在 Chrome 扩展管理页一键撤回。",
+  "Once granted, you can quickly save short clips (up to 5 min) from public user-uploaded videos as MP4. You can revoke this permission anytime in Chrome settings.",
   locale
 )
-detailsSummaryEl.textContent = t("权限详情", "Permission details", locale)
+
+const promises: Array<[string, string]> = [
+  [
+    t("仅读取选中区间", "Selected range only", locale),
+    t("只读取你选定的起止片段，绝不下载整部视频", "Reads only the selected start-to-end range, never full videos", locale)
+  ],
+  [
+    t("本地生成 MP4", "Local MP4 packaging", locale),
+    t("所有画面合成与 MP4 封装都在本机浏览器完成", "All processing and MP4 assembly run locally in your browser", locale)
+  ],
+  [
+    t("零追踪无广告", "Zero tracking, no ads", locale),
+    t("不上传观看记录，不接触你的 B 站账号密码", "Never uploads watch history or accesses your Bilibili credentials", locale)
+  ]
+]
+
+promisesEl.replaceChildren(
+  ...promises.map(([head, desc]) => {
+    const card = document.createElement("div")
+    card.className = "promise-card"
+    const iconWrap = document.createElement("span")
+    iconWrap.className = "promise-check"
+    iconWrap.appendChild(createIconElement("check", 12))
+    const textWrap = document.createElement("div")
+    const strong = document.createElement("strong")
+    strong.textContent = head
+    const small = document.createElement("small")
+    small.textContent = desc
+    textWrap.append(strong, small)
+    card.append(iconWrap, textWrap)
+    return card
+  })
+)
+
+detailsSummaryEl.textContent = t("查看需要访问的 B 站视频播放域名", "View Bilibili media domains requested", locale)
 
 const detailLines = [
-  t(
-    "仅访问 B 站公开视频服务器：*.bilivideo.com、*.bilivideo.cn、*.hdslb.com",
-    "Video servers: *.bilivideo.com, *.bilivideo.cn, *.hdslb.com",
-    locale
-  ),
+  ...OPTIONAL_CLIP_ORIGINS,
   t(
     "仅在快速保存片段时补齐来源请求头，用完立即清除",
-    "Adds the required site request header only during Quick Save, then clears it immediately",
+    "Adds required site Referer header only during Quick Save, then clears immediately",
     locale
   )
 ]
@@ -49,17 +113,26 @@ detailsListEl.replaceChildren(
   })
 )
 
-grantBtn.textContent = t("请求浏览器允许", "Ask browser to allow", locale)
+grantBtn.textContent = t("继续并授权（推荐）", "Continue & Grant (Recommended)", locale)
 denyBtn.textContent = t("暂不允许", "Not now", locale)
 
 if (canRecord) {
   recordBtn.hidden = false
   recordBtn.textContent = t(
-    "改用边播边录，不需新增权限",
-    "Record while playing (no extra permission)",
+    "改用边播边录（免授权）",
+    "Record while playing (No permission needed)",
     locale
   )
 }
+
+setText(
+  "reassuranceNote",
+  t(
+    "拒绝授权不影响原画截屏、复制与台词长图功能正常使用",
+    "Declining does not affect screenshots, clipboard copy, or Subtitle Stitch.",
+    locale
+  )
+)
 
 function finish(granted: boolean, reason?: string, preferRecorder = false): void {
   chrome.runtime.sendMessage(
