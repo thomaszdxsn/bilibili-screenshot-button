@@ -1,29 +1,48 @@
 import { buildScreenshotFilename } from "../core/exporter"
 import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
 import {
-  loadSettings,
+  adoptBootstrapEventsAfterHydration,
+  adoptEarlyUnhydratedEvents,
+  isSettingsStorageCacheHydrated,
+  loadSettingsWithStatus,
+  reconcileSettingsStorageSnapshot,
   saveSettingsStrict,
+  subscribeSettings,
   type BiliShotSettings,
   type DefaultAction,
   type FilenameTemplate,
   type ImageFormat,
-  type SubtitleRenderStyle
+  type SubtitleRenderStyle,
+  type ThemeMode
 } from "../shared/settings"
+import type { BoundedBootstrapHandle, BoundedBootstrapResult } from "./theme-init"
+import {
+  applyDocumentTheme,
+  readCachedThemeMode,
+  watchSystemThemeChange,
+  writeCachedThemeMode
+} from "../shared/theme"
 
 let savedTimer: number | null = null
 
-function flashStatus(message: string, isError = false): void {
+function setStatusPill(message: string, isError = false, transient = false): void {
   const pill = document.getElementById("saved-pill")
   if (!pill) return
   pill.textContent = message
   pill.classList.toggle("error", isError)
-  pill.classList.add("show")
   if (savedTimer !== null) {
     window.clearTimeout(savedTimer)
+    savedTimer = null
   }
-  savedTimer = window.setTimeout(() => {
-    pill.classList.remove("show")
-  }, isError ? 2600 : 1400)
+  // P2-R5-2: NEVER auto-revert an error state back to green "Auto-saved"!
+  // Only successful transient saves settle back to "Auto-saved"; errors persist until a real save succeeds.
+  if (transient && !isError) {
+    savedTimer = window.setTimeout(() => {
+      const locale = getUiLocale()
+      pill.classList.remove("error")
+      pill.textContent = t("已自动保存", "Auto-saved", locale)
+    }, 1400)
+  }
 }
 
 function setText(id: string, text: string): void {
@@ -39,15 +58,17 @@ function applyLocalizedStaticCopy(): void {
 
   setText(
     "subtitleText",
-    t("图片与视频都在本机生成", "Images & clips made on your device", locale)
+    t("本地影像工具 · 图片与片段均在本机生成", "Local imaging toolkit · processed on device", locale)
   )
-  setText("guideHeading", t("立即使用", "Quick Start", locale))
+  setStatusPill(t("已自动保存", "Auto-saved", locale), false, false)
 
+  setText("guideHeading", t("快速上手", "Quick Start", locale))
   const guideList = document.getElementById("guideList")
   if (guideList) {
     const items = [
-      t("📷 点播放器相机：一键截图", "📷 Click player camera: instant screenshot", locale),
-      t("▾ 点旁边小箭头：拼台词长图或保存刚看的片段", "▾ Click arrow beside it: stitch subtitles or save recent clip", locale)
+      t("播放器音量旁点相机直接截屏", "Click player camera beside volume to capture", locale),
+      t(`看片按 ${keys.addStitch} 边看边攒台词长图`, `Press ${keys.addStitch} while watching to stitch subtitles`, locale),
+      t(`按 ${keys.openClip} 存公开投稿短片段（MP4）`, `Press ${keys.openClip} to save a public short clip (MP4)`, locale)
     ]
     guideList.replaceChildren(
       ...items.map((txt) => {
@@ -58,67 +79,73 @@ function applyLocalizedStaticCopy(): void {
     )
   }
 
-  setText("cameraActionLabel", t("点相机时", "Camera click", locale))
-  setText("actSaveBtn", t("保存截图", "Save", locale))
-  setText("actCopyBtn", t("复制截图", "Copy", locale))
+  setText("appearanceHeading", t("外观主题", "Appearance", locale))
+  setText("themeSystemBtn", t("跟随系统", "System", locale))
+  setText("themeLightBtn", t("浅色模式", "Light", locale))
+  setText("themeDarkBtn", t("深色暗房", "Dark", locale))
 
-  setText("settingsHeading", t("偏好设置", "Preferences", locale))
+  setText("settingsHeading", t("截屏与导出偏好", "Capture & Export", locale))
+  setText("cameraActionLabel", t("点相机默认动作", "Camera click action", locale))
+  setText("actCopyBtn", t("复制截图", "Copy shot", locale))
+  setText("actSaveBtn", t("保存截图", "Save shot", locale))
+
   setText("formatLabel", t("默认保存格式", "Default file format", locale))
-  setText("optPng", t("清晰图片 (PNG)", "Crisp image (PNG)", locale))
-  setText("optJpg", t("较小图片 (JPG)", "Smaller image (JPG)", locale))
-  setText("qualityLabel", t("JPG 画质（越高文件越大）", "JPG quality (higher = larger file)", locale))
+  setText("optPng", t("清晰图片 (PNG 无损)", "Crisp image (Lossless PNG)", locale))
+  setText("optJpg", t("较小图片 (JPG) · 适合分享", "Smaller image (JPG) · Share-friendly", locale))
+  setText("qualityLabel", t("JPG 画质", "JPG quality", locale))
   setText(
     "copyPngHint",
-    t("复制的截图可直接粘贴到聊天或文档", "Copied screenshots paste directly into chat or docs", locale)
+    t("复制到剪贴板统一使用无损 PNG，可直接粘贴", "Copied images always use lossless PNG for direct pasting", locale)
   )
 
-  setText("filenameLabel", t("文件名包含", "Filename includes", locale))
+  setText("filenameLabel", t("文件名模板", "Filename template", locale))
   setText("optTplTitle", t("标题和播放时间（推荐）", "Video title & time (Recommended)", locale))
   setText("optTplBvid", t("视频编号和播放时间", "Video ID & time", locale))
   setText("optTplTime", t("截图日期时间", "Capture date & time", locale))
 
-  setText("shortcutsTitle", t("启用播放器快捷键", "Enable player shortcuts", locale))
+  setText("shortcutsTitle", t("启用快捷键", "Enable shortcuts", locale))
   setText(
     "shortcutsSub",
-    t("输入文字时不触发快捷键", "Paused automatically while typing", locale)
+    t("打字时自动屏蔽防误触", "Paused automatically while typing", locale)
   )
 
   const grid = document.getElementById("shortcutsGrid")
   if (grid) {
     const rows: Array<[string, string]> = [
-      [keys.saveShot, t("保存截图", "Save screenshot", locale)],
-      [keys.copyShot, t("复制截图", "Copy screenshot", locale)],
-      [keys.addStitch, t("加入长图", "Add to stitch", locale)],
-      [keys.openClip, t("保存片段", "Save clip", locale)]
+      [keys.saveShot, t("截屏", "Save", locale)],
+      [keys.copyShot, t("复制", "Copy", locale)],
+      [keys.addStitch, t("长图", "Stitch", locale)],
+      [keys.openClip, t("切片", "Clip", locale)]
     ]
     grid.replaceChildren(
       ...rows.map(([k, label]) => {
-        const row = document.createElement("div")
+        const chip = document.createElement("span")
+        chip.className = "kbd-chip"
         const kbd = document.createElement("kbd")
         kbd.textContent = k
         const sp = document.createElement("span")
         sp.textContent = label
-        row.append(kbd, sp)
-        return row
+        chip.append(kbd, sp)
+        return chip
       })
     )
   }
 
-  setText("subtitleToggleTitle", t("截图带上播放器字幕", "Include player subtitles", locale))
+  setText("subtitleToggleTitle", t("截图叠加外挂字幕", "Include player subtitles", locale))
   setText(
     "subtitleToggleSub",
-    t("默认关闭；拼长图时可随时调整", "Off by default; adjustable anytime in Stitch", locale)
+    t("兼容 B 站 CC / AI 软字幕", "Works with Bilibili CC / AI subtitles", locale)
   )
   setText("subtitleStyleLabel", t("字幕外观", "Subtitle style", locale))
-  setText("optSubOutline", t("白字描边", "White text with outline", locale))
-  setText("optSubCapsule", t("深色底", "Dark pill background", locale))
+  setText("optSubOutline", t("电影白字描边（推荐）", "Cinema white outline (Recommended)", locale))
+  setText("optSubCapsule", t("暗房深色底", "Dark pill background", locale))
   setText(
     "subtitleDisabledNote",
-    t("先开启「截图带上播放器字幕」，再调整字幕外观", "Turn on \"Include player subtitles\" first to change style", locale)
+    t("先开启「截图叠加外挂字幕」，再调整字幕外观", "Turn on \"Include player subtitles\" first to change style", locale)
   )
   setText(
     "footerNote",
-    t("设置仅保存在当前设备，可随时改回。", "Settings stay on this device and can be changed anytime.", locale)
+    t("设置仅保存在本机 · 无广告 · 不上传任何画面", "Saved on this device only · No ads · Never uploads frames", locale)
   )
 }
 
@@ -133,7 +160,7 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
       currentTimeSec: 135,
       format: settings.defaultFormat
     })
-    preview.textContent = t(`示例：${sample}`, `Example: ${sample}`, locale)
+    preview.textContent = sample
   }
 
   const qualityRow = document.getElementById("qualityRow")
@@ -161,14 +188,56 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
   actSaveBtn?.setAttribute("aria-checked", String(settings.defaultAction === "save"))
   actCopyBtn?.classList.toggle("active", settings.defaultAction === "copy")
   actCopyBtn?.setAttribute("aria-checked", String(settings.defaultAction === "copy"))
+
+  for (const mode of ["system", "light", "dark"] as const) {
+    const btn = document.querySelector<HTMLButtonElement>(`button[data-theme-mode="${mode}"]`)
+    if (btn) {
+      const active = settings.themeMode === mode
+      btn.classList.toggle("active", active)
+      btn.setAttribute("aria-checked", String(active))
+    }
+  }
 }
 
 async function initPopup(): Promise<void> {
   applyLocalizedStaticCopy()
-  let settings = await loadSettings()
+
+  // P2-R3-3: Consume the exact same Single Bounded Bootstrap result as theme-init.js
+  // so Popup NEVER stalls on a hung storage Promise and NEVER disagrees on fallback theme!
+  const bootstrap = (window as unknown as { __bilishotBootstrap?: BoundedBootstrapHandle })
+    .__bilishotBootstrap
+  let settings: BiliShotSettings
+  let windowThemeLocked = false
+  let bootResult: BoundedBootstrapResult | null = null
+  if (bootstrap) {
+    bootResult = await bootstrap.ready
+    settings = { ...bootResult.settings, themeMode: bootResult.lockedThemeMode }
+    windowThemeLocked = bootResult.source === "timeout" || bootResult.source === "cache-fallback"
+  } else {
+    const loaded = await loadSettingsWithStatus(240)
+    settings = loaded.fromStorage
+      ? loaded.settings
+      : { ...loaded.settings, themeMode: readCachedThemeMode() }
+    windowThemeLocked = !loaded.fromStorage
+  }
+
+  const applyTheme = (mode: ThemeMode, persistCache = true) => {
+    if (persistCache) writeCachedThemeMode(mode)
+    applyDocumentTheme(mode, document)
+  }
+
+  applyTheme(settings.themeMode, !windowThemeLocked)
+  watchSystemThemeChange(() => {
+    if (settings.themeMode === "system") {
+      applyDocumentTheme("system", document)
+    }
+  })
 
   const actSaveBtn = document.getElementById("actSaveBtn") as HTMLButtonElement
   const actCopyBtn = document.getElementById("actCopyBtn") as HTMLButtonElement
+  const themeBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("button[data-theme-mode]")
+  )
   const defaultFormatEl = document.getElementById("defaultFormat") as HTMLSelectElement
   const jpegQualityEl = document.getElementById("jpegQuality") as HTMLInputElement
   const jpegQualityValEl = document.getElementById("jpegQualityVal") as HTMLElement
@@ -183,7 +252,7 @@ async function initPopup(): Promise<void> {
   ) as HTMLInputElement
   const subStyleEl = document.getElementById("subtitleRenderStyle") as HTMLSelectElement
 
-  const applyToDom = (s: BiliShotSettings) => {
+  const applyToDom = (s: BiliShotSettings, syncThemeCache = true) => {
     defaultFormatEl.value = s.defaultFormat
     jpegQualityEl.value = String(s.jpegQuality)
     jpegQualityValEl.textContent = `${s.jpegQuality}%`
@@ -191,22 +260,175 @@ async function initPopup(): Promise<void> {
     shortcutsEnabledEl.checked = s.shortcutsEnabled
     includeSubEl.checked = s.includeExternalSubtitle
     subStyleEl.value = s.subtitleRenderStyle
+    applyTheme(s.themeMode, syncThemeCache)
     updateDynamicPreview(s)
   }
 
-  applyToDom(settings)
+  applyToDom(settings, !windowThemeLocked)
+
+  // P2-R5-2: Maintain authoritative `confirmedSettings` separately from optimistic UI display `settings`.
+  // Rollbacks ALWAYS restore from `confirmedSettings`, never from an earlier unconfirmed optimistic click!
+  let confirmedSettings: BiliShotSettings = { ...settings }
+  const inFlightByField = new Map<keyof BiliShotSettings, number>()
+  let nextWriteSeq = 1
+  let saveFailureCount = 0
+  let liveSyncCount = 0
+  const syncSaveStateDataset = () => {
+    document.documentElement.dataset.inFlightSaves = String(inFlightByField.size)
+    document.documentElement.dataset.saveFailures = String(saveFailureCount)
+    document.documentElement.dataset.liveSyncCount = String(liveSyncCount)
+    document.documentElement.dataset.settingsHydrated = isSettingsStorageCacheHydrated() ? "1" : "0"
+  }
+  syncSaveStateDataset()
+
+  // P2-R4-2, P1-R5-1 & P2-R8-1: Field-diff subscription — sync confirmed values from real storage
+  // commits (including late timed-out commits, cross-window writes, or linearized cold-start replays)
+  // while preserving this window's theme lock on unrelated updates!
+  subscribeSettings((live, changedKeys) => {
+    if (changedKeys.length === 0) return
+    let changedTheme = false
+    const nextConfirmed = { ...confirmedSettings }
+    const nextDisplay = { ...settings }
+
+    for (const k of changedKeys) {
+      ;(nextConfirmed as Record<string, unknown>)[k] = live[k]
+      if (k === "themeMode") {
+        changedTheme = true
+      }
+      // Only update display if no newer local write is still in-flight for this field
+      if (!inFlightByField.has(k)) {
+        ;(nextDisplay as Record<string, unknown>)[k] = live[k]
+      }
+    }
+
+    confirmedSettings = nextConfirmed
+    liveSyncCount += 1
+    if (windowThemeLocked) {
+      if (changedTheme) {
+        windowThemeLocked = false
+        if (bootstrap) {
+          bootstrap.userTouchedTheme = true
+          bootstrap.lockedThemeMode = live.themeMode
+        }
+      } else {
+        // Keep window's locked visible theme intact on unrelated field updates!
+        nextDisplay.themeMode = settings.themeMode
+      }
+      settings = nextDisplay
+      applyToDom(settings, changedTheme)
+      syncSaveStateDataset()
+      return
+    }
+
+    settings = nextDisplay
+    applyToDom(settings, changedTheme)
+    syncSaveStateDataset()
+  })
+
+  // P2-R8-1 & P2-R9-1: Zero-gap atomic handoff from `theme-init.ts` early `onChanged` collector
+  // to `settings.ts` in the EXACT same synchronous turn after `subscribeSettings` is attached:
+  // - Hydrated path (`bootResult.rawRecord`): hydrates cache and replays ONLY gap events with
+  //   `ev.seq > bootResult.appliedThroughSeq` (never double-applying already-merged events!).
+  // - Timeout/fallback path (`!bootResult.rawRecord`): adopts ALL early events collected since
+  //   before `theme-init.ts`'s initial `get()`, triggers a non-discarding supplemental read, AND
+  //   wires synchronous `onLateRawRecord` so whichever snapshot arrives first self-heals this window!
+  if (bootstrap && bootResult) {
+    const early = bootstrap.claimEarlyEvents()
+    if (bootResult.rawRecord) {
+      adoptBootstrapEventsAfterHydration(
+        bootResult.rawRecord,
+        early.events,
+        early.lastSeq,
+        bootResult.appliedThroughSeq
+      )
+      syncSaveStateDataset()
+    } else {
+      adoptEarlyUnhydratedEvents(early.events, early.lastSeq)
+      if (!isSettingsStorageCacheHydrated()) {
+        const onLateSnapshot = (lateRecord: Record<string, unknown>) => {
+          reconcileSettingsStorageSnapshot(lateRecord)
+          syncSaveStateDataset()
+        }
+        bootstrap.onLateRawRecord = onLateSnapshot
+        if (bootstrap.rawRecord) {
+          onLateSnapshot(bootstrap.rawRecord)
+        }
+      }
+      syncSaveStateDataset()
+    }
+  }
 
   const persist = async (patch: Partial<BiliShotSettings>) => {
     const locale = getUiLocale()
-    try {
-      settings = await saveSettingsStrict(patch)
-      applyToDom(settings)
-      flashStatus(t("已保存", "Saved", locale), false)
-    } catch {
-      // Never falsely claim "Saved" when storage.local.set fails; revert UI to last known good state
-      applyToDom(settings)
-      flashStatus(t("保存失败，请重试", "Could not save", locale), true)
+    const keys = Object.keys(patch) as Array<keyof BiliShotSettings>
+    const seq = nextWriteSeq++
+    for (const k of keys) {
+      inFlightByField.set(k, seq)
     }
+    syncSaveStateDataset()
+
+    // Immediate visual feedback while strict per-field write runs, WITHOUT touching confirmedSettings or cache
+    settings = { ...settings, ...patch }
+    applyToDom(settings, false)
+
+    try {
+      // P1-R5-1 & P1-R4-1: Strict per-field isolated write — NEVER clobbers unrelated preferences!
+      const saved = await saveSettingsStrict(patch, {
+        readTimeoutMs: 240,
+        writeTimeoutMs: 1200
+      })
+
+      // P2-R6-1: Commit ONLY the target `keys` written by this patch into `confirmedSettings` & UI!
+      // Unrelated fields are maintained strictly by live `chrome.storage.onChanged` so a slow write
+      // response NEVER reverts a faster concurrent commit in this window or another popup window.
+      const nextConfirmed = { ...confirmedSettings }
+      const nextDisplay = { ...settings }
+      for (const k of keys) {
+        ;(nextConfirmed as Record<string, unknown>)[k] = saved[k]
+        if (inFlightByField.get(k) === seq) {
+          inFlightByField.delete(k)
+          ;(nextDisplay as Record<string, unknown>)[k] = saved[k]
+        }
+      }
+      confirmedSettings = nextConfirmed
+      syncSaveStateDataset()
+
+      if (patch.themeMode !== undefined) {
+        windowThemeLocked = false
+        if (bootstrap) {
+          bootstrap.userTouchedTheme = true
+          bootstrap.lockedThemeMode = saved.themeMode
+        }
+        writeCachedThemeMode(saved.themeMode)
+      }
+
+      settings = nextDisplay
+      applyToDom(settings, patch.themeMode !== undefined)
+      setStatusPill(t("已保存", "Saved", locale), false, true)
+    } catch {
+      // P2-R5-2: Roll back ONLY fields where this failed op was the latest in-flight intent,
+      // ALWAYS restoring from authoritative `confirmedSettings` (never an earlier unconfirmed click)!
+      const rolled = { ...settings }
+      for (const k of keys) {
+        if (inFlightByField.get(k) === seq) {
+          inFlightByField.delete(k)
+          ;(rolled as Record<string, unknown>)[k] = confirmedSettings[k]
+        }
+      }
+      settings = rolled
+      saveFailureCount += 1
+      syncSaveStateDataset()
+      applyToDom(settings, false)
+      // Persistent error state — NEVER auto-reverts to green "Auto-saved"!
+      setStatusPill(t("保存失败，请重试", "Could not save", locale), true, false)
+    }
+  }
+
+  for (const btn of themeBtns) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.themeMode as ThemeMode
+      void persist({ themeMode: mode })
+    })
   }
 
   actSaveBtn.addEventListener("click", () => {
@@ -242,6 +464,8 @@ async function initPopup(): Promise<void> {
   subStyleEl.addEventListener("change", () => {
     void persist({ subtitleRenderStyle: subStyleEl.value as SubtitleRenderStyle })
   })
+
+  document.documentElement.dataset.popupReady = "1"
 }
 
 void initPopup()

@@ -35,6 +35,7 @@ import {
   t,
   toFriendlyClipError
 } from "../../shared/i18n"
+import { createIconElement } from "../../shared/icons"
 import { clampNumber } from "../../shared/settings"
 import type { ToastOptions } from "../../content/player/player-controller"
 
@@ -78,7 +79,7 @@ export interface ClipControllerDeps {
 export function computeDefaultClipWindow(
   nowSec: number,
   durationSec: number,
-  windowSec = 20
+  windowSec = 15
 ): { startSec: number; endSec: number } {
   const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0
   const safeNow = Number.isFinite(nowSec) && nowSec > 0 ? nowSec : 0
@@ -140,6 +141,8 @@ interface PreviewRestoreState {
 
 interface ClipBarRefs {
   streamBadge: HTMLSpanElement
+  streamDot: HTMLSpanElement
+  streamText: HTMLSpanElement
   preset15Btn: HTMLButtonElement
   preset30Btn: HTMLButtonElement
   presetFromNowBtn: HTMLButtonElement
@@ -149,6 +152,7 @@ interface ClipBarRefs {
   moveGrip: HTMLButtonElement
   startThumb: HTMLButtonElement
   endThumb: HTMLButtonElement
+  filmTicksEl: HTMLDivElement
   startInput: HTMLInputElement
   endInput: HTMLInputElement
   startErrEl: HTMLSpanElement
@@ -160,14 +164,18 @@ interface ClipBarRefs {
   endPlusBtn: HTMLButtonElement
   endNowBtn: HTMLButtonElement
   previewBtn: HTMLButtonElement
-  loopCheck: HTMLInputElement
+  loopBtn: HTMLButtonElement
   statusTextEl: HTMLSpanElement
   retryVerifyBtn: HTMLButtonElement
   toggleEngineBtn: HTMLButtonElement
+  dockToggleBtn: HTMLButtonElement
+  microSummaryEl: HTMLSpanElement
+  microExpandBtn: HTMLButtonElement
   preNoticeEl: HTMLSpanElement
   exportBtn: HTMLButtonElement
   cancelBtn: HTMLButtonElement
   progressWrap: HTMLDivElement
+  progressPct: HTMLSpanElement
   progressFill: HTMLDivElement
   progressText: HTMLSpanElement
   noticeWrap: HTMLDivElement
@@ -181,7 +189,9 @@ export class ClipBarController {
   private open = false
   private anchorNowSec = 0
   private startSec = 0
-  private endSec = 20
+  private endSec = 15
+  private activePreset: "last15" | "last30" | "fromNow" | null = "last15"
+  private complianceBlockedBanner: HTMLDivElement | null = null
   private startDraftError: string | null = null
   private endDraftError: string | null = null
   private startInputDirty = false
@@ -216,7 +226,12 @@ export class ClipBarController {
   private playheadBoundVideo: HTMLVideoElement | null = null
   private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
   private layoutResizeObserver: ResizeObserver | null = null
-  private readonly onViewportLayoutBound = () => this.updateBarDockingLayout()
+  private subtitleMutationObserver: MutationObserver | null = null
+  private dockLayoutRafId: number | null = null
+  private dockPreference: "auto" | "top" | "bottom" = "auto"
+  private currentDockEdge: "top" | "bottom" = "bottom"
+  private microExpanded = false
+  private readonly onViewportLayoutBound = () => this.scheduleDockLayoutUpdate()
 
   constructor(private readonly deps: ClipControllerDeps) {}
 
@@ -268,12 +283,11 @@ export class ClipBarController {
     const locale = getUiLocale()
     const compliance = this.getComplianceStatus()
     if (!compliance.allowed) {
-      this.deps.showToast(
-        formatComplianceReason(compliance.reasonCode, locale),
-        "info"
-      )
+      this.showComplianceBlockedBanner(compliance, locale)
       return
     }
+
+    this.removeComplianceBlockedBanner()
 
     const video = this.deps.getVideo()
     const duration =
@@ -281,11 +295,12 @@ export class ClipBarController {
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : 0
 
-    // Freeze current playback time and default to "just watched 20s" ([max(0, now - 20), now])!
+    // Freeze current playback time and default to "just watched 15s" ([max(0, now - 15), now])!
     this.anchorNowSec = now
-    const win = computeDefaultClipWindow(now, duration, 20)
+    const win = computeDefaultClipWindow(now, duration, 15)
     this.startSec = win.startSec
     this.endSec = win.endSec
+    this.activePreset = "last15"
     this.startDraftError = null
     this.endDraftError = null
     this.startInputDirty = false
@@ -296,6 +311,8 @@ export class ClipBarController {
     this.progress = null
     this.verificationError = null
     this.verificationDetail = null
+    this.dockPreference = "auto"
+    this.microExpanded = false
     this.open = true
     this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
@@ -305,6 +322,74 @@ export class ClipBarController {
     this.updateBarDockingLayout()
     void this.verifyCurrentMediaNow()
     void this.refreshQuickSavePermissionHint()
+  }
+
+  private removeComplianceBlockedBanner(): void {
+    if (this.complianceBlockedBanner) {
+      this.complianceBlockedBanner.remove()
+      this.complianceBlockedBanner = null
+    }
+  }
+
+  private showComplianceBlockedBanner(
+    compliance: ComplianceCheckResult,
+    locale: "zh" | "en"
+  ): void {
+    this.removeComplianceBlockedBanner()
+    const root = this.deps.getOverlayRoot()
+    const bar = document.createElement("div")
+    bar.className = "bs-clip-bar"
+    bar.dataset.role = "clip-compliance-banner"
+    bar.setAttribute("role", "status")
+    bar.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation()
+        this.removeComplianceBlockedBanner()
+      }
+    })
+
+    const head = document.createElement("div")
+    head.className = "bs-clip-head"
+    const title = document.createElement("span")
+    title.className = "bs-clip-title"
+    title.append(
+      createIconElement("lock", 15),
+      document.createTextNode(t("保存视频片段", "Save video clip", locale))
+    )
+    const pill = document.createElement("span")
+    pill.className = "bs-amber-pill"
+    pill.textContent = t("仅限公开投稿", "Public videos only", locale)
+    title.appendChild(pill)
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-btn-icon"
+    closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
+    closeBtn.appendChild(createIconElement("close", 14))
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.removeComplianceBlockedBanner()
+    })
+    head.append(title, closeBtn)
+
+    const banner = document.createElement("div")
+    banner.className = "bs-compliance-banner"
+    banner.append(
+      createIconElement("lock", 16),
+      document.createTextNode(
+        compliance.reasonCode === "VIDEO_NOT_READY"
+          ? formatComplianceReason(compliance.reasonCode, locale)
+          : t(
+              "为遵守平台版权规范，仅支持保存普通公开投稿片段（最长 5 分钟）；本页仍可正常使用原画截图与拼长图。",
+              "To respect platform copyright rules, clips are only available on public user-uploaded videos (up to 5 min). Screenshots and Subtitle Stitch still work normally on this page.",
+              locale
+            )
+      )
+    )
+
+    bar.append(head, banner)
+    root.appendChild(bar)
+    this.complianceBlockedBanner = bar
   }
 
   private resolvePlayerContainerElement(): HTMLElement | null {
@@ -323,18 +408,106 @@ export class ClipBarController {
     return null
   }
 
+  private syncDockToggleLabel(): void {
+    if (!this.refs?.dockToggleBtn) return
+    const locale = getUiLocale()
+    this.refs.dockToggleBtn.textContent =
+      this.currentDockEdge === "bottom"
+        ? t("移至顶部", "Dock top", locale)
+        : t("移至底部", "Dock bottom", locale)
+  }
+
+  private scheduleDockLayoutUpdate(): void {
+    if (!this.open || !this.barEl) return
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      if (this.dockLayoutRafId !== null) return
+      this.dockLayoutRafId = window.requestAnimationFrame(() => {
+        this.dockLayoutRafId = null
+        this.updateBarDockingLayout()
+      })
+    } else {
+      this.updateBarDockingLayout()
+    }
+  }
+
+  private measureVisibleSubtitleRect(container: HTMLElement): {
+    top: number
+    bottom: number
+    left: number
+    right: number
+  } | null {
+    if (typeof container.querySelectorAll !== "function") return null
+    const selectors = [
+      ".bpx-player-subtitle-panel-text",
+      ".bili-subtitle-x-subtitle-panel-text",
+      ".bili-subtitle-x-subtitle-panel-major-group",
+      ".bpx-player-subtitle-panel-major-group",
+      ".bilibili-player-video-subtitle",
+      '[data-testid="cc"]'
+    ].join(", ")
+    const nodes = container.querySelectorAll<HTMLElement>(selectors)
+    let minTop = Infinity
+    let maxBottom = -Infinity
+    let minLeft = Infinity
+    let maxRight = -Infinity
+    let found = false
+    for (const el of Array.from(nodes)) {
+      if (!el.textContent || !el.textContent.trim()) continue
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const cs = window.getComputedStyle(el)
+        if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) {
+          continue
+        }
+      }
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      found = true
+      if (r.top < minTop) minTop = r.top
+      if (r.bottom > maxBottom) maxBottom = r.bottom
+      if (r.left < minLeft) minLeft = r.left
+      if (r.right > maxRight) maxRight = r.right
+    }
+    if (!found) return null
+    return { top: minTop, bottom: maxBottom, left: minLeft, right: maxRight }
+  }
+
   private attachLayoutObservers(): void {
     this.detachLayoutObservers()
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", this.onViewportLayoutBound, { passive: true })
       window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
     }
+    const container = this.resolvePlayerContainerElement()
     if (typeof ResizeObserver === "function") {
-      const ro = new ResizeObserver(() => this.updateBarDockingLayout())
-      const container = this.resolvePlayerContainerElement()
+      const ro = new ResizeObserver(() => this.scheduleDockLayoutUpdate())
       if (container) ro.observe(container)
       if (this.barEl) ro.observe(this.barEl)
       this.layoutResizeObserver = ro
+    }
+    // P2-R3-2: Observe the stable player container root (NOT a replaceable subtitle child!)
+    // so replacing the entire subtitle wrapper DOM still triggers safe-zone recalculation & bottom return!
+    if (container && typeof MutationObserver === "function") {
+      const mo = new MutationObserver((records) => {
+        // Ignore mutations directly on our own overlay host attribute if any
+        for (const rec of records) {
+          if (
+            rec.target instanceof HTMLElement &&
+            rec.target.id === "bilishot-overlay-host"
+          ) {
+            continue
+          }
+          this.scheduleDockLayoutUpdate()
+          return
+        }
+      })
+      mo.observe(container, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["style", "class", "hidden"]
+      })
+      this.subtitleMutationObserver = mo
     }
   }
 
@@ -343,9 +516,17 @@ export class ClipBarController {
       window.removeEventListener("resize", this.onViewportLayoutBound)
       window.removeEventListener("scroll", this.onViewportLayoutBound, true)
     }
+    if (this.dockLayoutRafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(this.dockLayoutRafId)
+      this.dockLayoutRafId = null
+    }
     if (this.layoutResizeObserver) {
       this.layoutResizeObserver.disconnect()
       this.layoutResizeObserver = null
+    }
+    if (this.subtitleMutationObserver) {
+      this.subtitleMutationObserver.disconnect()
+      this.subtitleMutationObserver = null
     }
   }
 
@@ -365,36 +546,122 @@ export class ClipBarController {
     if (cRect.width <= 0 || cRect.height <= 0) return
 
     const barRect = this.barEl.getBoundingClientRect()
-    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 185)
     const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
 
-    // Keep internal top-docking ONLY when player has enough width & height so the Clip Bar stays
-    // strictly above the bottom 38% subtitle + native control bar safe zone.
-    const fitsSafelyInside =
-      cRect.height >= 360 &&
-      cRect.width >= 560 &&
-      12 + naturalBarH <= cRect.height * 0.62
+    // P2-R3-2: Measure the HIGHEST top edge across native progress bar & bottom control bar
+    // so neither standard nor compact clip bar ever overlaps the progress bar even by 1px!
+    let bottomOffsetPx = 54
+    if (typeof container.querySelectorAll === "function") {
+      const ctrlNodes = container.querySelectorAll<HTMLElement>(
+        ".bpx-player-progress-wrap, .bpx-player-progress, .bpx-player-control-bottom, .bpx-player-control-wrap"
+      )
+      let minCtrlTop = Infinity
+      for (const node of Array.from(ctrlNodes)) {
+        if (typeof node.getBoundingClientRect !== "function") continue
+        if (typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(node)
+          if (cs.display === "none" || cs.visibility === "hidden") continue
+        }
+        const r = node.getBoundingClientRect()
+        if (r.height > 0 && r.top > cRect.top + cRect.height * 0.45 && r.top < cRect.bottom) {
+          if (r.top < minCtrlTop) minCtrlTop = r.top
+        }
+      }
+      if (Number.isFinite(minCtrlTop)) {
+        bottomOffsetPx = Math.round(clampNumber(cRect.bottom - minCtrlTop + 10, 48, 120))
+      }
+    }
 
-    if (fitsSafelyInside) {
+    const isCompactViewport = cRect.width < 560 || cRect.height < 420
+    const subRect = this.measureVisibleSubtitleRect(container)
+    const bottomLimit = cRect.bottom - bottomOffsetPx
+    const topMargin = isCompactViewport || cRect.height < 300 ? 6 : 12
+    const topBarTop = cRect.top + topMargin
+    const rawAvailAboveSub = subRect
+      ? Math.floor(subRect.top - topBarTop - 6)
+      : Math.floor(bottomLimit - topBarTop - 6)
+    const rawAvailBelowSub = subRect
+      ? Math.floor(bottomLimit - subRect.bottom - 6)
+      : Math.floor(bottomLimit - topBarTop - 6)
+    const canDockInternally = cRect.height >= 300 && cRect.width >= 260
+
+    // Measure natural bar height after applying/removing compact styling when docking internally
+    if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
-      this.barEl.classList.remove("bs-clip-compact")
+      this.barEl.classList.remove("bs-clip-micro")
+      this.barEl.classList.remove("is-micro-expanded")
+      if (this.refs?.microExpandBtn) {
+        this.refs.microExpandBtn.hidden = true
+      }
+      this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
       this.barEl.style.left = ""
-      this.barEl.style.top = ""
-      this.barEl.style.bottom = ""
       this.barEl.style.maxHeight = ""
+
+      const measuredH = Math.max(
+        110,
+        this.barEl.scrollHeight || this.barEl.getBoundingClientRect().height || barRect.height || 175
+      )
+      const maxBottomH = Math.max(48, Math.floor(bottomLimit - cRect.top - 12))
+      const effectiveBottomH = Math.min(measuredH, maxBottomH)
+      const bottomBarTop = bottomLimit - effectiveBottomH
+      const bottomOccludesSub = Boolean(
+        subRect && !(bottomLimit <= subRect.top - 2 || bottomBarTop >= subRect.bottom + 2)
+      )
+
+      const maxTopH = Math.max(48, rawAvailAboveSub)
+      const effectiveTopH = Math.min(measuredH, maxTopH)
+      const topBarBottom = topBarTop + effectiveTopH
+      const topOccludesSub = Boolean(
+        subRect && !(topBarBottom <= subRect.top - 2 || topBarTop >= subRect.bottom + 2)
+      )
+
+      // Unified safe-zone policy for BOTH standard and `.bs-clip-compact`:
+      // Manual "bottom" is strictly a safe-range preference — if bottom collides with visible
+      // subtitles (now or appearing during preview), automatically relocate to top safe-zone!
+      let dockEdge: "top" | "bottom" = "bottom"
+      if (this.dockPreference === "top") {
+        dockEdge = !topOccludesSub || bottomOccludesSub ? "top" : "bottom"
+      } else if (bottomOccludesSub && !topOccludesSub) {
+        dockEdge = "top"
+      } else {
+        dockEdge = "bottom"
+      }
+
+      this.currentDockEdge = dockEdge
+      this.barEl.dataset.dockEdge = dockEdge
+      if (dockEdge === "top") {
+        if (maxTopH < 105) {
+          this.barEl.classList.add("bs-clip-micro")
+        }
+        this.barEl.style.top = `${topMargin}px`
+        this.barEl.style.bottom = "auto"
+        this.barEl.style.maxHeight = `${maxTopH}px`
+      } else {
+        if (maxBottomH < 105) {
+          this.barEl.classList.add("bs-clip-micro")
+        }
+        this.barEl.style.top = "auto"
+        this.barEl.style.bottom = `${bottomOffsetPx}px`
+        this.barEl.style.maxHeight = `${maxBottomH}px`
+      }
+      this.syncDockToggleLabel()
+      this.syncThumbSplay()
       return
     }
+
+    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 175)
 
     if (!isFullscreen) {
       const gap = 8
       const edgeMargin = 8
-      const minExternalHeight = 72
+      const minExternalHeight = 56
       const topBelow = Math.ceil(cRect.bottom + gap)
       const availBelow = Math.floor(window.innerHeight - topBelow - edgeMargin)
       const availAbove = Math.floor(cRect.top - gap - edgeMargin)
 
       if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
         this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.remove("bs-clip-micro")
         this.barEl.classList.add("bs-clip-external")
         const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
         const left = clampNumber(
@@ -415,17 +682,95 @@ export class ClipBarController {
           this.barEl.style.bottom = `${Math.ceil(window.innerHeight - cRect.top + gap)}px`
           this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
         }
+        this.syncThumbSplay()
         return
       }
     }
 
-    // Fallback when in fullscreen or zero space outside player: compact scrollable bar above subtitle band
+    // P2-R5-3 & P2-R4-3: Ultra-short viewport fallback (e.g. 930x235) — strictly respect BOTH visible
+    // subtitle rect AND native progress bar, AND honor `dockPreference` when no subtitle blocks bottom!
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
-    this.barEl.style.top = ""
-    this.barEl.style.bottom = ""
-    this.barEl.style.maxHeight = ""
+
+    let useBottomBand: boolean
+    let strictMaxH: number
+    if (!subRect) {
+      // No visible subtitles -> entire band above native progress/control bar is safe!
+      const availInside = Math.max(36, Math.floor(bottomLimit - topBarTop - 6))
+      useBottomBand = this.dockPreference !== "top"
+      strictMaxH = availInside
+    } else if (this.dockPreference !== "top" && rawAvailBelowSub >= 44) {
+      useBottomBand = true
+      strictMaxH = rawAvailBelowSub
+    } else if (this.dockPreference === "top" && rawAvailAboveSub >= 36) {
+      useBottomBand = false
+      strictMaxH = rawAvailAboveSub
+    } else {
+      useBottomBand = rawAvailBelowSub > rawAvailAboveSub && rawAvailBelowSub >= 40
+      strictMaxH = Math.max(36, useBottomBand ? rawAvailBelowSub : rawAvailAboveSub)
+    }
+
+    const isMicro = strictMaxH < 130 || cRect.height < 280
+    this.barEl.classList.toggle("bs-clip-micro", isMicro)
+    this.barEl.classList.toggle("is-micro-expanded", isMicro && this.microExpanded)
+    if (this.refs?.microExpandBtn) {
+      this.refs.microExpandBtn.hidden = !isMicro
+      this.refs.microExpandBtn.setAttribute("aria-expanded", String(isMicro && this.microExpanded))
+      this.refs.microExpandBtn.textContent =
+        isMicro && this.microExpanded
+          ? t("收起微调", "Collapse", getUiLocale())
+          : t("展开微调", "Expand", getUiLocale())
+    }
+
+    if (useBottomBand) {
+      this.currentDockEdge = "bottom"
+      this.barEl.dataset.dockEdge = "bottom"
+      this.barEl.style.top = "auto"
+      this.barEl.style.bottom = `${bottomOffsetPx}px`
+      this.barEl.style.maxHeight = `${strictMaxH}px`
+    } else {
+      this.currentDockEdge = "top"
+      this.barEl.dataset.dockEdge = "top"
+      this.barEl.style.top = `${topMargin}px`
+      this.barEl.style.bottom = "auto"
+      this.barEl.style.maxHeight = `${strictMaxH}px`
+    }
+    this.syncDockToggleLabel()
+    this.syncThumbSplay()
+  }
+
+  /**
+   * P2-R4-3: On narrow players (e.g. 295px) with short selections (e.g. 15s / 330s), splay the A
+   * and B flag heads symmetrically outward when their center gap < 20px so A, B, and 00:15 NEVER overlap.
+   */
+  private syncThumbSplay(): void {
+    const r = this.refs
+    if (!r) return
+    if (
+      typeof r.startThumb.style?.setProperty !== "function" ||
+      typeof r.endThumb.style?.setProperty !== "function"
+    ) {
+      return
+    }
+    const trackW =
+      typeof r.trackEl.getBoundingClientRect === "function"
+        ? r.trackEl.getBoundingClientRect().width
+        : 0
+    const startPct = parseFloat(r.startThumb.style.left || "0")
+    const endPct = parseFloat(r.endThumb.style.left || "0")
+    if (trackW > 0 && Number.isFinite(startPct) && Number.isFinite(endPct)) {
+      const gapPx = (Math.max(0, endPct - startPct) / 100) * trackW
+      const minCenterGapPx = 20
+      if (gapPx < minCenterGapPx) {
+        const splayPx = Math.min(10, Math.ceil((minCenterGapPx - gapPx) / 2))
+        r.startThumb.style.setProperty("--bs-thumb-dx", `-${splayPx}px`)
+        r.endThumb.style.setProperty("--bs-thumb-dx", `${splayPx}px`)
+        return
+      }
+    }
+    r.startThumb.style.setProperty("--bs-thumb-dx", "0px")
+    r.endThumb.style.setProperty("--bs-thumb-dx", "0px")
   }
 
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
@@ -492,8 +837,8 @@ export class ClipBarController {
       if (!isSameMediaSnapshot(snapshot, this.deps.getMediaSnapshot())) return null
 
       if (!res.ok) {
-        if (locale === "en" && res.reason && /[\u4e00-\u9fff]/.test(res.reason)) {
-          console.warn("[BiliShot] Public media verification failed:", res.reason)
+        if (res.reason) {
+          console.debug("[BiliShot] Public media verification failed:", res.reasonCode, res.reason)
         }
         const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
         this.verifiedMedia = null
@@ -613,6 +958,7 @@ export class ClipBarController {
   }
 
   public close(options: { restorePreview?: boolean } = {}): void {
+    this.removeComplianceBlockedBanner()
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
     this.detachLayoutObservers()
@@ -661,6 +1007,7 @@ export class ClipBarController {
     if (this.busy) return
     const video = this.deps.getVideo()
     const dur = this.getEffectiveDuration()
+    this.activePreset = kind
     if (kind === "last15") {
       const w = computeDefaultClipWindow(this.anchorNowSec, dur, 15)
       this.startSec = w.startSec
@@ -676,7 +1023,7 @@ export class ClipBarController {
           : this.anchorNowSec
       const safeStart = Math.max(0, Math.round(now * 10) / 10)
       const safeEnd =
-        dur > 0 ? Math.min(dur, safeStart + 20) : safeStart + 20
+        dur > 0 ? Math.min(dur, safeStart + 15) : safeStart + 15
       this.startSec = safeStart
       this.endSec = Math.round(safeEnd * 10) / 10
     }
@@ -749,7 +1096,7 @@ export class ClipBarController {
     const track = grant.playInfo.dash?.video[0]
     const h = track?.height ?? this.deps.getVideo()?.videoHeight
     const safeH =
-      typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384 ? ` · ${h}p` : ""
+      typeof h === "number" && Number.isSafeInteger(h) && h > 0 && h <= 16384 ? ` · ${h}P` : ""
     return t(`快速保存${safeH}`, `Quick Save${safeH}`, locale)
   }
 
@@ -785,6 +1132,7 @@ export class ClipBarController {
 
   private adjustPoint(which: "start" | "end", delta: number): void {
     if (this.busy) return
+    this.activePreset = null
     const dur = this.getEffectiveDuration()
     const maxDur = dur > 0 ? dur : Number.POSITIVE_INFINITY
     if (which === "start") {
@@ -1184,14 +1532,18 @@ export class ClipBarController {
   }
 
   private humanizeDashProgress(p: ClipProgress, locale: "zh" | "en"): string {
-    if (p.phase === "index") return t("准备片段…", "Preparing clip…", locale)
-    if (p.phase === "fetch") return t("读取所选部分…", "Reading selected part…", locale)
+    if (p.phase === "index") {
+      return t("准备片段（仅读取选中片段）", "Preparing clip (selected range only)", locale)
+    }
+    if (p.phase === "fetch") {
+      return t("正在读取选中片段", "Reading selected segment", locale)
+    }
     if (p.phase === "mux") {
       return p.percent >= 100
-        ? t("准备保存…", "Ready to save…", locale)
-        : t("正在生成视频…", "Creating video…", locale)
+        ? t("准备保存到本地…", "Ready to save…", locale)
+        : t("正在本地生成 MP4（仅读取选中片段）", "Creating local MP4 (selected range only)", locale)
     }
-    return t("准备片段…", "Preparing clip…", locale)
+    return t("正在本地生成 MP4（仅读取选中片段）", "Creating local MP4 (selected range only)", locale)
   }
 
   // ---- Incremental DOM Construction & Sync (NEVER destroys inputs or Cancel button!) ----
@@ -1219,48 +1571,92 @@ export class ClipBarController {
     head.className = "bs-clip-head"
     const titleSpan = document.createElement("span")
     titleSpan.className = "bs-clip-title"
-    titleSpan.append(document.createTextNode(t("✂️ 保存一段视频 ", "✂️ Save clip ", locale)))
-    const titleSmall = document.createElement("small")
-    titleSmall.textContent = t("最长 5 分钟 · MP4", "Up to 5 min · MP4", locale)
-    titleSpan.appendChild(titleSmall)
+    titleSpan.append(
+      createIconElement("scissors", 15),
+      document.createTextNode(t("保存公开视频片段", "Save public clip", locale))
+    )
+    const limitPill = document.createElement("span")
+    limitPill.className = "bs-amber-pill"
+    limitPill.textContent = t("最长 5 分钟 · MP4", "Max 5 min · MP4", locale)
+    const microSummaryEl = document.createElement("span")
+    microSummaryEl.className = "bs-micro-range-pill"
+    microSummaryEl.dataset.role = "clip-micro-summary"
+    microSummaryEl.textContent = "A 00:00–00:15 · 00:15"
+    titleSpan.append(limitPill, microSummaryEl)
 
     const headRight = document.createElement("div")
     headRight.className = "bs-clip-head-right"
     const streamBadge = document.createElement("span")
     streamBadge.className = "bs-clip-stream"
+    const streamDot = document.createElement("span")
+    streamDot.className = "bs-dot teal"
+    const streamText = document.createElement("span")
+    streamBadge.append(streamDot, streamText)
+
+    const toggleEngineBtn = document.createElement("button")
+    toggleEngineBtn.type = "button"
+    toggleEngineBtn.className = "bs-link-btn"
+    toggleEngineBtn.dataset.role = "clip-toggle-engine-btn"
+    toggleEngineBtn.hidden = true
+    toggleEngineBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.preferredEngine = this.preferredEngine === "recorder" ? "dash" : "recorder"
+      this.noticeMessage = null
+      this.syncDom()
+    })
+
+    const dockToggleBtn = document.createElement("button")
+    dockToggleBtn.type = "button"
+    dockToggleBtn.className = "bs-link-btn"
+    dockToggleBtn.dataset.role = "clip-dock-toggle-btn"
+    dockToggleBtn.textContent = t("移至顶部", "Move top", locale)
+    dockToggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      const wantEdge = this.currentDockEdge === "bottom" ? "top" : "bottom"
+      this.dockPreference = wantEdge
+      this.updateBarDockingLayout()
+      if (wantEdge === "bottom" && this.currentDockEdge !== "bottom") {
+        this.deps.showToast(
+          t(
+            "底部正显示字幕，已先留在上方避让；字幕消失后自动回底",
+            "Subtitles are visible at the bottom; keeping top dock until clear.",
+            getUiLocale()
+          ),
+          "info"
+        )
+      }
+    })
+
+    const microExpandBtn = document.createElement("button")
+    microExpandBtn.type = "button"
+    microExpandBtn.className = "bs-link-btn"
+    microExpandBtn.dataset.role = "clip-micro-expand-btn"
+    microExpandBtn.hidden = true
+    microExpandBtn.setAttribute("aria-expanded", "false")
+    microExpandBtn.textContent = t("展开微调", "Expand", locale)
+    microExpandBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.microExpanded = !this.microExpanded
+      this.updateBarDockingLayout()
+    })
+
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
-    closeBtn.className = "bs-clip-close"
+    closeBtn.className = "bs-btn-icon"
     closeBtn.title = t("关闭", "Close", locale)
     closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
-    closeBtn.textContent = "✕"
+    closeBtn.appendChild(createIconElement("close", 14))
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation()
       this.close()
     })
-    headRight.append(streamBadge, closeBtn)
+    headRight.append(streamBadge, toggleEngineBtn, dockToggleBtn, microExpandBtn, closeBtn)
     head.append(titleSpan, headRight)
 
-    // Preset Row ("刚看完 15 秒 / 刚看完 30 秒 / 从此开始")
-    const presetRow = document.createElement("div")
-    presetRow.className = "bs-preset-row"
-    const makePresetBtn = (label: string, kind: "last15" | "last30" | "fromNow") => {
-      const b = document.createElement("button")
-      b.type = "button"
-      b.className = "bs-preset-btn"
-      b.textContent = label
-      b.addEventListener("click", (e) => {
-        e.stopPropagation()
-        this.applyPreset(kind)
-      })
-      return b
-    }
-    const preset15Btn = makePresetBtn(t("刚看完 15 秒", "Last 15s", locale), "last15")
-    const preset30Btn = makePresetBtn(t("刚看完 30 秒", "Last 30s", locale), "last30")
-    const presetFromNowBtn = makePresetBtn(t("从此开始", "From here", locale), "fromNow")
-    presetRow.append(preset15Btn, preset30Btn, presetFromNowBtn)
+    // Filmstrip Ruler Well with Solid A/B Flag Handles + Centered Amber Duration Readout
+    const filmWell = document.createElement("div")
+    filmWell.className = "bs-film-well"
 
-    // Visual Dual-Handle Range Slider with outward non-overlapping thumbs + dedicated move grip
     const sliderWrap = document.createElement("div")
     sliderWrap.className = "bs-range-slider"
     const trackEl = document.createElement("div")
@@ -1274,23 +1670,34 @@ export class ClipBarController {
     moveGrip.type = "button"
     moveGrip.className = "bs-range-move-grip"
     moveGrip.dataset.role = "clip-move-grip"
-    moveGrip.textContent = "⋮⋮"
+    moveGrip.textContent = "00:15"
     moveGrip.title = t("拖动整体平移选区（方向键可微调）", "Drag to move range (or use arrow keys)", locale)
     moveGrip.setAttribute("aria-label", t("整体平移选区把手", "Move clip range handle", locale))
-    const startThumb = document.createElement("button")
-    startThumb.type = "button"
-    startThumb.className = "bs-range-thumb start"
-    startThumb.dataset.role = "clip-start-thumb"
-    startThumb.setAttribute("role", "slider")
-    startThumb.setAttribute("aria-label", t("开始时间把手", "Start time handle", locale))
-    const endThumb = document.createElement("button")
-    endThumb.type = "button"
-    endThumb.className = "bs-range-thumb end"
-    endThumb.dataset.role = "clip-end-thumb"
-    endThumb.setAttribute("role", "slider")
-    endThumb.setAttribute("aria-label", t("结束时间把手", "End time handle", locale))
+
+    const buildFlagThumb = (which: "start" | "end", letter: "A" | "B", aria: string) => {
+      const btn = document.createElement("button")
+      btn.type = "button"
+      btn.className = `bs-range-thumb ${which}`
+      btn.dataset.role = `clip-${which}-thumb`
+      btn.setAttribute("role", "slider")
+      btn.setAttribute("aria-label", aria)
+      const headFlag = document.createElement("span")
+      headFlag.className = "bs-flag-head"
+      headFlag.textContent = letter
+      const stem = document.createElement("span")
+      stem.className = "bs-flag-stem"
+      btn.append(headFlag, stem)
+      return btn
+    }
+
+    const startThumb = buildFlagThumb("start", "A", t("起点 A 把手", "Start A handle", locale))
+    const endThumb = buildFlagThumb("end", "B", t("终点 B 把手", "End B handle", locale))
     trackEl.append(selectionEl, playheadEl, moveGrip, startThumb, endThumb)
     sliderWrap.appendChild(trackEl)
+
+    const filmTicksEl = document.createElement("div")
+    filmTicksEl.className = "bs-film-ticks"
+    filmWell.append(sliderWrap, filmTicksEl)
 
     this.bindSliderPointer(startThumb, trackEl, "start")
     this.bindSliderPointer(endThumb, trackEl, "end")
@@ -1306,6 +1713,7 @@ export class ClipBarController {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault()
         e.stopPropagation()
+        this.activePreset = null
         const delta = e.key === "ArrowLeft" ? -step : step
         const next = clampMovedClipWindow(this.startSec, this.endSec, delta, dur)
         this.startSec = next.startSec
@@ -1315,6 +1723,29 @@ export class ClipBarController {
         this.syncDom(true)
       }
     })
+
+    // Bottom Action Row: Inset Quick-Capture Well + A/B Controls + Preview/Loop + Unique Sakura Primary CTA
+    const controlsRow = document.createElement("div")
+    controlsRow.className = "bs-clip-controls-row"
+
+    const presetWell = document.createElement("div")
+    presetWell.className = "bs-seg-well"
+    const makePresetBtn = (label: string, kind: "last15" | "last30" | "fromNow") => {
+      const b = document.createElement("button")
+      b.type = "button"
+      b.className = "bs-seg-btn"
+      b.dataset.clipPreset = kind
+      b.textContent = label
+      b.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.applyPreset(kind)
+      })
+      return b
+    }
+    const preset15Btn = makePresetBtn(t("刚看完 15 秒", "Last 15s", locale), "last15")
+    const preset30Btn = makePresetBtn(t("刚看完 30 秒", "Last 30s", locale), "last30")
+    const presetFromNowBtn = makePresetBtn(t("从此开始", "From here", locale), "fromNow")
+    presetWell.append(preset15Btn, preset30Btn, presetFromNowBtn)
 
     // Start & End Numeric Inputs with bound <label> + inline field error
     const points = document.createElement("div")
@@ -1349,10 +1780,10 @@ export class ClipBarController {
           const errMsg = t("请填写视频以内的时间，如 01:25", "Enter valid time, e.g. 01:25", locale)
           if (which === "start") this.startDraftError = errMsg
           else this.endDraftError = errMsg
-          // Keep user's typed draft intact; only update error text!
           this.syncDom(false)
           return
         }
+        this.activePreset = null
         if (which === "start") {
           this.startSec = Math.round(parsed * 10) / 10
           this.startDraftError = null
@@ -1394,10 +1825,12 @@ export class ClipBarController {
 
       const nowBtn = document.createElement("button")
       nowBtn.type = "button"
-      nowBtn.className = "bs-step-btn accent"
-      nowBtn.textContent = t("设为播放位置", "Set to current", locale)
+      nowBtn.className = "bs-step-btn"
+      nowBtn.textContent = t("当前", "Now", locale)
+      nowBtn.title = t("设为当前播放位置", "Set to current playhead", locale)
       nowBtn.addEventListener("click", (e) => {
         e.stopPropagation()
+        this.activePreset = null
         if (which === "start") this.setStartToCurrent()
         else this.setEndToCurrent()
       })
@@ -1410,66 +1843,36 @@ export class ClipBarController {
       return { grp, input, minusBtn, plusBtn, nowBtn, errEl }
     }
 
-    const startGrp = buildPointGroup("start", t("开始", "Start", locale), "bs-clip-start")
-    const endGrp = buildPointGroup("end", t("结束", "End", locale), "bs-clip-end")
+    const startGrp = buildPointGroup("start", "A", "bs-clip-start")
+    const endGrp = buildPointGroup("end", "B", "bs-clip-end")
+    points.append(startGrp.grp, endGrp.grp)
 
-    // Preview + Loop controls
-    const previewWrap = document.createElement("div")
-    previewWrap.className = "bs-point-group"
+    // Preview + Loop + Primary Save CTA
+    const actionsDiv = document.createElement("div")
+    actionsDiv.className = "bs-clip-actions"
+
     const previewBtn = document.createElement("button")
     previewBtn.type = "button"
-    previewBtn.className = "bs-step-btn accent"
+    previewBtn.className = "bs-step-btn"
     previewBtn.addEventListener("click", (e) => {
       e.stopPropagation()
       this.togglePreview()
     })
-    const loopLabel = document.createElement("label")
-    loopLabel.className = "bs-check"
-    const loopCheck = document.createElement("input")
-    loopCheck.type = "checkbox"
-    loopCheck.checked = this.loopPreview
-    loopCheck.addEventListener("change", () => {
-      this.loopPreview = loopCheck.checked
-    })
-    const loopSpan = document.createElement("span")
-    loopSpan.textContent = t("循环试看", "Loop", locale)
-    loopLabel.append(loopCheck, loopSpan)
-    previewWrap.append(previewBtn, loopLabel)
 
-    points.append(startGrp.grp, endGrp.grp, previewWrap)
-
-    // Footer: status + single primary CTA / Cancel
-    const foot = document.createElement("div")
-    foot.className = "bs-clip-foot"
-    const statusDiv = document.createElement("div")
-    statusDiv.className = "bs-clip-status"
-    const statusTextEl = document.createElement("span")
-    const retryVerifyBtn = document.createElement("button")
-    retryVerifyBtn.type = "button"
-    retryVerifyBtn.className = "bs-link-btn"
-    retryVerifyBtn.textContent = t("重试", "Retry", locale)
-    retryVerifyBtn.hidden = true
-    retryVerifyBtn.addEventListener("click", (e) => {
+    const loopBtn = document.createElement("button")
+    loopBtn.type = "button"
+    loopBtn.className = "bs-step-btn"
+    loopBtn.setAttribute("aria-pressed", String(this.loopPreview))
+    loopBtn.append(
+      createIconElement("loop", 13),
+      document.createTextNode(t("循环", "Loop", locale))
+    )
+    loopBtn.addEventListener("click", (e) => {
       e.stopPropagation()
-      void this.verifyCurrentMediaNow()
-    })
-    const toggleEngineBtn = document.createElement("button")
-    toggleEngineBtn.type = "button"
-    toggleEngineBtn.className = "bs-link-btn"
-    toggleEngineBtn.hidden = true
-    toggleEngineBtn.addEventListener("click", (e) => {
-      e.stopPropagation()
-      this.preferredEngine = this.preferredEngine === "recorder" ? "dash" : "recorder"
-      this.noticeMessage = null
+      this.loopPreview = !this.loopPreview
       this.syncDom()
     })
-    const preNoticeEl = document.createElement("span")
-    preNoticeEl.className = "bs-progress-text"
-    preNoticeEl.hidden = true
-    statusDiv.append(statusTextEl, retryVerifyBtn, toggleEngineBtn, preNoticeEl)
 
-    const actionsDiv = document.createElement("div")
-    actionsDiv.className = "bs-clip-actions"
     const cancelBtn = document.createElement("button")
     cancelBtn.type = "button"
     cancelBtn.className = "bs-btn danger-ghost"
@@ -1485,35 +1888,63 @@ export class ClipBarController {
     const exportBtn = document.createElement("button")
     exportBtn.type = "button"
     exportBtn.className = "bs-btn primary"
+    exportBtn.dataset.role = "clip-export-btn"
     exportBtn.addEventListener("click", (e) => {
       if (!e.isTrusted) return
       e.stopPropagation()
       void this.startExport(false)
     })
-    actionsDiv.append(cancelBtn, exportBtn)
-    foot.append(statusDiv, actionsDiv)
+
+    actionsDiv.append(previewBtn, loopBtn, cancelBtn, exportBtn)
+    controlsRow.append(presetWell, points, actionsDiv)
+
+    // Secondary status line (errors, retry, pre-notice)
+    const foot = document.createElement("div")
+    foot.className = "bs-clip-foot"
+    const statusDiv = document.createElement("div")
+    statusDiv.className = "bs-clip-status"
+    const statusTextEl = document.createElement("span")
+    const retryVerifyBtn = document.createElement("button")
+    retryVerifyBtn.type = "button"
+    retryVerifyBtn.className = "bs-link-btn"
+    retryVerifyBtn.textContent = t("重试", "Retry", locale)
+    retryVerifyBtn.hidden = true
+    retryVerifyBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      void this.verifyCurrentMediaNow()
+    })
+    const preNoticeEl = document.createElement("span")
+    preNoticeEl.className = "bs-sub-note"
+    preNoticeEl.hidden = true
+    statusDiv.append(statusTextEl, retryVerifyBtn, preNoticeEl)
+    foot.append(statusDiv)
 
     // Progress bar (persistent node -> never destroys Cancel!)
     const progressWrap = document.createElement("div")
     progressWrap.className = "bs-clip-progress"
     progressWrap.hidden = true
+    const progressHead = document.createElement("div")
+    progressHead.className = "bs-progress-head"
+    const progressPct = document.createElement("span")
+    progressPct.className = "bs-progress-pct"
+    const progressText = document.createElement("span")
+    progressText.className = "bs-progress-text"
+    progressHead.append(progressPct, progressText)
     const progressTrack = document.createElement("div")
     progressTrack.className = "bs-progress-track"
     const progressFill = document.createElement("div")
     progressFill.className = "bs-progress-fill"
     progressTrack.appendChild(progressFill)
-    const progressText = document.createElement("span")
-    progressText.className = "bs-progress-text"
-    progressWrap.append(progressTrack, progressText)
+    progressWrap.append(progressHead, progressTrack)
 
-    // Notice / Retry banner (single clear secondary notice, never duplicates main Save CTA)
+    // Recorder fallback / notice banner
     const noticeWrap = document.createElement("div")
     noticeWrap.className = "bs-clip-fallback"
     noticeWrap.hidden = true
     const noticeText = document.createElement("span")
     const noticeActionBtn = document.createElement("button")
     noticeActionBtn.type = "button"
-    noticeActionBtn.className = "bs-step-btn accent"
+    noticeActionBtn.className = "bs-btn"
     noticeActionBtn.hidden = true
     noticeActionBtn.addEventListener("click", (e) => {
       if (!e.isTrusted) return
@@ -1533,11 +1964,13 @@ export class ClipBarController {
     const detailsPre = document.createElement("pre")
     detailsWrap.append(detailsSummary, detailsPre)
 
-    bar.append(head, presetRow, sliderWrap, points, foot, progressWrap, noticeWrap, detailsWrap)
+    bar.append(head, filmWell, controlsRow, foot, progressWrap, noticeWrap, detailsWrap)
     root.appendChild(bar)
     this.barEl = bar
     this.refs = {
       streamBadge,
+      streamDot,
+      streamText,
       preset15Btn,
       preset30Btn,
       presetFromNowBtn,
@@ -1547,6 +1980,7 @@ export class ClipBarController {
       moveGrip,
       startThumb,
       endThumb,
+      filmTicksEl,
       startInput: startGrp.input,
       endInput: endGrp.input,
       startErrEl: startGrp.errEl,
@@ -1558,14 +1992,18 @@ export class ClipBarController {
       endPlusBtn: endGrp.plusBtn,
       endNowBtn: endGrp.nowBtn,
       previewBtn,
-      loopCheck,
+      loopBtn,
       statusTextEl,
       retryVerifyBtn,
       toggleEngineBtn,
+      dockToggleBtn,
+      microSummaryEl,
+      microExpandBtn,
       preNoticeEl,
       exportBtn,
       cancelBtn,
       progressWrap,
+      progressPct,
       progressFill,
       progressText,
       noticeWrap,
@@ -1680,18 +2118,25 @@ export class ClipBarController {
     const canRecord = this.canRecordLocally()
     const isRecorder = this.preferredEngine === "recorder" || !hasDash
 
-    r.streamBadge.textContent = this.getStatusBadgeText()
+    r.streamText.textContent = this.getStatusBadgeText()
+    r.preset15Btn.classList.toggle("active", this.activePreset === "last15")
+    r.preset30Btn.classList.toggle("active", this.activePreset === "last30")
+    r.presetFromNowBtn.classList.toggle("active", this.activePreset === "fromNow")
 
-    // Range slider geometry
+    // Range slider geometry & filmstrip ticks
+    const spanSec = Math.max(0, this.endSec - this.startSec)
+    r.moveGrip.textContent = formatDisplayTime(spanSec)
+    r.microSummaryEl.textContent = `A ${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)} · ${formatDisplayTime(spanSec)}`
     if (dur > 0) {
       const startPct = clampNumber((this.startSec / dur) * 100, 0, 100)
       const endPct = clampNumber((this.endSec / dur) * 100, startPct, 100)
-      const midPct = clampNumber((startPct + endPct) / 2, 3, 97)
+      const midPct = clampNumber((startPct + endPct) / 2, 5, 95)
       r.selectionEl.style.left = `${startPct}%`
       r.selectionEl.style.width = `${Math.max(0.4, endPct - startPct)}%`
       r.moveGrip.style.left = `${midPct}%`
       r.startThumb.style.left = `${startPct}%`
       r.endThumb.style.left = `${endPct}%`
+      this.syncThumbSplay()
       r.startThumb.setAttribute("aria-valuemin", "0")
       r.startThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
       r.startThumb.setAttribute("aria-valuenow", String(Math.round(this.startSec * 10) / 10))
@@ -1700,6 +2145,16 @@ export class ClipBarController {
       r.endThumb.setAttribute("aria-valuemax", String(Math.round(dur)))
       r.endThumb.setAttribute("aria-valuenow", String(Math.round(this.endSec * 10) / 10))
       r.endThumb.setAttribute("aria-valuetext", formatClipInputTime(this.endSec))
+
+      // Render 5 evenly spaced filmstrip ticks
+      const tickFractions = [0, 0.25, 0.5, 0.75, 1]
+      r.filmTicksEl.replaceChildren(
+        ...tickFractions.map((frac) => {
+          const sp = document.createElement("span")
+          sp.textContent = formatDisplayTime(dur * frac)
+          return sp
+        })
+      )
     }
     this.syncPlayheadPosition()
 
@@ -1733,15 +2188,21 @@ export class ClipBarController {
       r.endMinusBtn,
       r.endPlusBtn,
       r.endNowBtn,
-      r.loopCheck
+      r.loopBtn
     ]) {
       el.disabled = controlsDisabled
     }
 
+    r.loopBtn.classList.toggle("is-active-amber", this.loopPreview)
+    r.loopBtn.setAttribute("aria-pressed", String(this.loopPreview))
+
     r.previewBtn.disabled = this.busy || !validation.valid
-    r.previewBtn.textContent = this.previewing
-      ? t("■ 停止试看", "■ Stop preview", locale)
-      : t("▶ 试看所选片段", "▶ Preview clip", locale)
+    r.previewBtn.replaceChildren(
+      createIconElement(this.previewing ? "stop" : "play", 12),
+      document.createTextNode(
+        this.previewing ? t("停止", "Stop", locale) : t("试看", "Preview", locale)
+      )
+    )
 
     // Status line
     if (this.verificationError) {
@@ -1750,11 +2211,7 @@ export class ClipBarController {
       r.retryVerifyBtn.hidden = false
     } else if (validation.valid) {
       r.statusTextEl.className = ""
-      r.statusTextEl.textContent = t(
-        `已选时长：${formatClipInputTime(validation.durationSec)}`,
-        `Selected: ${formatClipInputTime(validation.durationSec)}`,
-        locale
-      )
+      r.statusTextEl.textContent = ""
       r.retryVerifyBtn.hidden = true
     } else {
       r.statusTextEl.className = "bs-clip-err"
@@ -1765,7 +2222,7 @@ export class ClipBarController {
     if (hasDash && canRecord && !this.busy) {
       r.toggleEngineBtn.hidden = false
       r.toggleEngineBtn.textContent = isRecorder
-        ? t("切回快速保存", "Use Quick Save", locale)
+        ? t("切换快速保存", "Use Quick Save", locale)
         : t("改用边播边录", "Record while playing", locale)
     } else {
       r.toggleEngineBtn.hidden = true
@@ -1784,8 +2241,8 @@ export class ClipBarController {
         const secs = Math.max(1, Math.round(validation.durationSec))
         r.preNoticeEl.hidden = false
         r.preNoticeEl.textContent = t(
-          `会从起点播放约 ${secs} 秒，请保留此页`,
-          `Plays for ~${secs}s from start; keep this tab open`,
+          `当前使用边播边录：将播放一遍所选区间（约 ${secs} 秒）并在本机导出，无需额外权限`,
+          `Recording while playing: plays ~${secs}s locally with no extra permission`,
           locale
         )
       } else {
@@ -1795,16 +2252,16 @@ export class ClipBarController {
       r.preNoticeEl.hidden = true
     }
 
-    // Single primary CTA vs Cancel (never duplicates CTA!)
+    // Single primary CTA vs Cancel (zero emoji!)
     r.cancelBtn.hidden = !this.busy
     r.exportBtn.hidden = this.busy
     if (!this.busy) {
-      const secs = Math.max(1, Math.round(validation.durationSec || 20))
+      const secs = Math.max(1, Math.round(validation.durationSec || 15))
       r.exportBtn.textContent = this.verifyingMedia
         ? t("正在检查…", "Checking…", locale)
         : isRecorder
-          ? t(`💾 边播边录（约 ${secs} 秒）`, `💾 Record (~${secs}s)`, locale)
-          : t("💾 保存片段", "💾 Save clip", locale)
+          ? t(`开始边播边录（约 ${secs} 秒）`, `Record clip (~${secs}s)`, locale)
+          : t("保存片段 (MP4)", "Save clip (MP4)", locale)
       r.exportBtn.disabled =
         this.verifyingMedia ||
         !validation.valid ||
@@ -1824,9 +2281,8 @@ export class ClipBarController {
       if (!isIndet) {
         r.progressFill.style.width = `${safePct}%`
       }
-      r.progressText.textContent = isIndet
-        ? this.progress.message
-        : `${safePct}% · ${this.progress.message}`
+      r.progressPct.textContent = isIndet ? "" : `${safePct}%`
+      r.progressText.textContent = this.progress.message
     } else {
       r.progressWrap.hidden = true
     }

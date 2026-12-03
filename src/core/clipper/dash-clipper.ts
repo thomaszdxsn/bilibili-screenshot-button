@@ -407,7 +407,7 @@ async function fetchInitAndSidx(
   const moov = boxes.find((b) => b.type === "moov")
   const sidxBox = boxes.find((b) => b.type === "sidx")
   if (!moov || !sidxBox) {
-    throw new Error("当前流缺少 DASH sidx 索引，建议使用本地录制模式")
+    throw new Error("当前视频暂不支持快速保存，可改用边播边录模式")
   }
   const initBytes = probe.slice(0, moov.end)
   const sidx = parseSidxBox(probe, 0)
@@ -456,7 +456,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
 
   const streams = selectBestDashStreams(playInfo, videoWidth, videoHeight)
   if (!streams) {
-    throw new Error("未检测到可切片的 DASH 播放流，可切换至本地录制模式")
+    throw new Error("当前视频暂不支持快速保存，可改用边播边录模式")
   }
 
   if (streams.hasDeclaredAudio && !streams.audio) {
@@ -469,7 +469,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
     onProgress?.({
       phase: "index",
       percent: 8,
-      message: "正在解析音视频 sidx 关键帧索引..."
+      message: "正在定位所选区间..."
     })
 
     const [videoHeader, audioHeader] = await raceFailFast(

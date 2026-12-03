@@ -155,6 +155,7 @@ export interface VerifiedPublicMediaResult {
 
 export type PublicVerifyReasonCode =
   | "UNSUPPORTED_PAGE"
+  | "PAGE_NOT_FOUND"
   | "NETWORK_ERROR"
   | "PROTECTED_OR_PAID"
   | "NO_PUBLIC_STREAM"
@@ -199,7 +200,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: compliance.reason || "当前页面不支持片段截取",
+      reasonCode: "UNSUPPORTED_PAGE",
+      reason: compliance.reason || "当前页面不支持保存片段",
       isComplianceBlock: true
     }
   }
@@ -210,7 +212,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: "无法从当前公开投稿页面解析有效的 BV 号",
+      reasonCode: "UNSUPPORTED_PAGE",
+      reason: "当前页面不是公开投稿视频页，不支持保存片段",
       isComplianceBlock: true
     }
   }
@@ -299,7 +302,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
         ok: false,
         isPublicUgc: false,
         hasDash: false,
-        reason: `未找到分 P (${identity.partNumber}) 对应的公开视频分片信息`
+        reasonCode: "PAGE_NOT_FOUND",
+        reason: "没有找到这一分集的公开播放信息，请切换到有效分集后再试"
       }
     }
     cid = matched.cid
@@ -313,7 +317,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: "未能解析出公开视频的权威 CID"
+      reasonCode: "NO_PUBLIC_STREAM",
+      reason: "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
     }
   }
 
@@ -407,7 +412,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: "公开播放接口未返回有效的公开 DASH 或传统流地址，已拒绝切片"
+      reasonCode: "NO_PUBLIC_STREAM",
+      reason: "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
     }
   }
 
@@ -440,7 +446,8 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ok: false,
       isPublicUgc: false,
       hasDash: false,
-      reason: "公开播放流未包含合法的 B 站 CDN 视频轨，已拒绝切片"
+      reasonCode: "NO_PUBLIC_STREAM",
+      reason: "暂时无法读取这个视频的公开播放信息，暂不支持保存片段"
     }
   }
 

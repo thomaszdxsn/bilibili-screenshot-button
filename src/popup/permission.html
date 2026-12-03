@@ -4,125 +4,299 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BiliShot</title>
+    <script src="theme-init.js"></script>
     <style>
-      :root {
-        color-scheme: light dark;
-        --bg: #f8fafc;
-        --card: #ffffff;
-        --text: #0f172a;
-        --muted: #475569;
-        --border: #e2e8f0;
-        --accent: #d93b6a;
-        --accent-text: #ffffff;
+      :root,
+      html[data-theme="light"] {
+        color-scheme: light;
+        --bs-canvas: #F5F2EC;
+        --bs-surface-1: #FFFFFF;
+        --bs-surface-2: #F8F5F0;
+        --bs-inset: #EDE8E0;
+        --bs-border: #DFD7CC;
+        --bs-border-strong: #C9BEB0;
+        --bs-text-primary: #1C1917;
+        --bs-text-secondary: #57534E;
+        --bs-text-muted: #66605B;
+        --bs-accent: #C82550;
+        --bs-accent-deep: #AD1E44;
+        --bs-accent-fg: #B41E46;
+        --bs-accent-soft: #FCE9EE;
+        --bs-accent-border: rgba(200, 37, 80, 0.36);
+        --bs-accent-text: #FFFFFF;
+        --bs-teal: #0B6E62;
+        --bs-teal-soft: #E6F7F4;
+        --bs-teal-border: #9EDDD3;
+        --bs-crimson: #C41E40;
       }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg: #11141b;
-          --card: #181c26;
-          --text: #f1f5f9;
-          --muted: #94a3b8;
-          --border: rgba(255, 255, 255, 0.14);
-          --accent: #fb7299;
-          --accent-text: #11141b;
-        }
+
+      html[data-theme="dark"] {
+        color-scheme: dark;
+        --bs-canvas: #121013;
+        --bs-surface-1: #1A171C;
+        --bs-surface-2: #252128;
+        --bs-inset: #100E11;
+        --bs-border: rgba(255, 244, 238, 0.11);
+        --bs-border-strong: rgba(255, 244, 238, 0.20);
+        --bs-text-primary: #F8F4F0;
+        --bs-text-secondary: #ABA2A8;
+        --bs-text-muted: #968D94;
+        --bs-accent: #C82B54;
+        --bs-accent-deep: #B02248;
+        --bs-accent-fg: #FF7396;
+        --bs-accent-soft: rgba(242, 85, 122, 0.16);
+        --bs-accent-border: rgba(242, 85, 122, 0.42);
+        --bs-accent-text: #FFFFFF;
+        --bs-teal: #2DD4BF;
+        --bs-teal-soft: rgba(45, 212, 191, 0.14);
+        --bs-teal-border: rgba(45, 212, 191, 0.36);
+        --bs-crimson: #FF6B85;
       }
+
       * {
         box-sizing: border-box;
       }
+
+      [hidden] {
+        display: none !important;
+      }
+
       body {
         margin: 0;
-        padding: 18px;
-        background: var(--bg);
-        color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-        font-size: 13.5px;
-        line-height: 1.55;
+        padding: 16px;
+        background: var(--bs-canvas);
+        color: var(--bs-text-primary);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        line-height: 1.5;
       }
+
       .card {
-        background: var(--card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
+        background: var(--bs-surface-1);
+        border: 1px solid var(--bs-border);
+        border-radius: 14px;
         padding: 18px;
         display: flex;
         flex-direction: column;
+        gap: 13px;
+      }
+
+      .hero {
+        display: flex;
+        align-items: center;
         gap: 12px;
       }
+
+      .shield-badge {
+        width: 46px;
+        height: 46px;
+        border-radius: 13px;
+        background: var(--bs-teal-soft);
+        border: 1px solid var(--bs-teal-border);
+        color: var(--bs-teal);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+
+      .hero-meta {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+      }
+
+      .hero-pill {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--bs-accent-fg);
+        background: var(--bs-accent-soft);
+        border: 1px solid var(--bs-accent-border);
+        border-radius: 999px;
+        padding: 2px 10px;
+      }
+
+      .hero-sub {
+        font-size: 11.5px;
+        color: var(--bs-text-secondary);
+      }
+
       h1 {
         margin: 0;
-        font-size: 16px;
+        font-size: 17px;
+        font-weight: 700;
         line-height: 1.3;
+        color: var(--bs-text-primary);
       }
-      p {
+
+      .lead {
         margin: 0;
-        color: var(--muted);
-        font-size: 13px;
+        color: var(--bs-text-secondary);
+        font-size: 12.5px;
       }
+
+      .promises {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .promise-card {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: var(--bs-surface-2);
+        border: 1px solid var(--bs-border);
+      }
+
+      .promise-check {
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: var(--bs-teal-soft);
+        color: var(--bs-teal);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        margin-top: 1px;
+      }
+
+      .promise-card strong {
+        display: block;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--bs-text-primary);
+      }
+
+      .promise-card small {
+        display: block;
+        font-size: 11.5px;
+        color: var(--bs-text-secondary);
+      }
+
       details {
         font-size: 12px;
-        color: var(--muted);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 7px 10px;
+        color: var(--bs-text-secondary);
+        background: var(--bs-inset);
+        border: 1px solid var(--bs-border);
+        border-radius: 10px;
+        padding: 9px 11px;
       }
+
       summary {
         cursor: pointer;
         font-weight: 600;
-        color: var(--text);
+        color: var(--bs-text-primary);
       }
+
       details ul {
         margin: 8px 0 0;
-        padding-left: 18px;
+        padding-left: 16px;
         display: flex;
         flex-direction: column;
         gap: 4px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
       }
+
+      .status {
+        font-size: 12px;
+        color: var(--bs-crimson);
+        min-height: 16px;
+      }
+
+      .status:empty {
+        display: none;
+      }
+
       .actions {
         display: flex;
-        flex-wrap: wrap;
-        justify-content: flex-end;
+        flex-direction: column;
         gap: 8px;
-        margin-top: 4px;
       }
+
       button {
-        border-radius: 8px;
-        padding: 8px 14px;
+        width: 100%;
+        border-radius: 10px;
+        padding: 10px 14px;
         font-size: 13px;
         font-weight: 600;
         cursor: pointer;
-        border: 1px solid var(--border);
-        background: transparent;
-        color: var(--text);
+        border: 1px solid var(--bs-border-strong);
+        background: var(--bs-surface-2);
+        color: var(--bs-text-primary);
+        transition: background 0.14s ease, border-color 0.14s ease;
       }
+
+      button:hover:not(:disabled) {
+        filter: brightness(1.04);
+      }
+
       button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: var(--accent-text);
+        background: var(--bs-accent);
+        border-color: var(--bs-accent);
+        color: var(--bs-accent-text);
       }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--bs-accent-deep);
+        border-color: var(--bs-accent-deep);
+      }
+
+      button.ghost {
+        border-color: transparent;
+        background: transparent;
+        color: var(--bs-text-secondary);
+        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 500;
+      }
+
       button:disabled {
         opacity: 0.55;
         cursor: not-allowed;
       }
-      .status {
-        font-size: 12px;
-        color: #dc2626;
-        min-height: 16px;
+
+      .reassurance {
+        font-size: 11.5px;
+        color: var(--bs-text-muted);
+        text-align: center;
       }
     </style>
   </head>
   <body>
     <div class="card">
+      <div class="hero">
+        <div class="shield-badge" id="shieldBadge" aria-hidden="true"></div>
+        <div class="hero-meta">
+          <span class="hero-pill" id="heroPill"></span>
+          <span class="hero-sub" id="heroSub"></span>
+        </div>
+      </div>
+
       <h1 id="permTitle"></h1>
-      <p id="permBody"></p>
+      <p class="lead" id="permBody"></p>
+
+      <div class="promises" id="promisesList"></div>
+
       <details>
         <summary id="detailsSummary"></summary>
         <ul id="detailsList"></ul>
       </details>
+
       <div class="status" id="status" role="alert"></div>
+
       <div class="actions">
-        <button type="button" id="recordBtn" hidden></button>
-        <button type="button" id="denyBtn"></button>
         <button type="button" id="grantBtn" class="primary"></button>
+        <button type="button" id="recordBtn" hidden></button>
+        <button type="button" id="denyBtn" class="ghost"></button>
       </div>
+
+      <p class="reassurance" id="reassuranceNote"></p>
     </div>
     <script src="permission.js"></script>
   </body>

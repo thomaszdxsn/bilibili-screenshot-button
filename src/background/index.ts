@@ -1,6 +1,9 @@
 import {
+  loadSettings,
   OPTIONAL_CLIP_ORIGINS,
-  OPTIONAL_CLIP_PERMISSIONS
+  OPTIONAL_CLIP_PERMISSIONS,
+  subscribeSettings,
+  type ThemeMode
 } from "../shared/settings"
 import { attachClipFetchPortHandler } from "./clip-port-handler"
 import {
@@ -16,6 +19,13 @@ import { isAuthorizedContentSender } from "./range-guard"
 
 const DNR_REFERER_RULE_ID = 9101
 const grantStore = new VerifiedMediaGrantStore()
+let cachedThemeMode: ThemeMode = "system"
+void loadSettings().then((s) => {
+  cachedThemeMode = s.themeMode
+})
+subscribeSettings((s) => {
+  cachedThemeMode = s.themeMode
+})
 
 // Defensively enforce trusted-contexts-only access on chrome.storage.session
 if (chrome.storage?.session?.setAccessLevel) {
@@ -176,8 +186,12 @@ async function requestPermissionSingleFlight(
 
   const flightId = `flt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   const requestId = `perm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const themeParam =
+    cachedThemeMode === "dark" || cachedThemeMode === "light"
+      ? `&theme=${cachedThemeMode}`
+      : ""
   const url = chrome.runtime.getURL(
-    `permission.html?req=${encodeURIComponent(requestId)}${canRecord ? "&canRecord=1" : ""}`
+    `permission.html?req=${encodeURIComponent(requestId)}${canRecord ? "&canRecord=1" : ""}${themeParam}`
   )
 
   return new Promise((resolve) => {
@@ -214,8 +228,8 @@ async function requestPermissionSingleFlight(
       .create({
         url,
         type: "popup",
-        width: 460,
-        height: 360,
+        width: 440,
+        height: 580,
         focused: true
       })
       .then((win) => {

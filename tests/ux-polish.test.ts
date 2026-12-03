@@ -219,8 +219,8 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
 
       ctrl.show()
       expect(openStates).toEqual([true])
-      // Opened at t=50s -> defaults to [30, 50]
-      expect(ctrl.getRange()).toEqual({ startSec: 30, endSec: 50 })
+      // Opened at t=50s -> defaults to just-watched 15s: [35, 50]
+      expect(ctrl.getRange()).toEqual({ startSec: 35, endSec: 50 })
 
       // Presets work cleanly
       ctrl.applyPreset("last15")
@@ -228,7 +228,7 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
       ctrl.applyPreset("last30")
       expect(ctrl.getRange()).toEqual({ startSec: 20, endSec: 50 })
       ctrl.applyPreset("fromNow")
-      expect(ctrl.getRange()).toEqual({ startSec: 50, endSec: 70 })
+      expect(ctrl.getRange()).toEqual({ startSec: 50, endSec: 65 })
 
       // Preview jumps to startSec (50), plays, and stopping restores exact original state!
       ctrl.togglePreview()
@@ -268,7 +268,8 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
         subtitleRenderStyle: "outline",
         stitchSubtitleHeightPct: 18,
         stitchBottomOffsetPct: 0,
-        onboardingTipSeen: true
+        onboardingTipSeen: true,
+        themeMode: "system"
       }),
       showToast: () => {}
     })
@@ -464,8 +465,8 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
         })
       })
       clip.show()
-      expect(clip.getRange()).toEqual({ startSec: 40, endSec: 60 })
-      // Start preview -> video.currentTime jumps to 40, then advances to 47
+      expect(clip.getRange()).toEqual({ startSec: 45, endSec: 60 })
+      // Start preview -> video.currentTime jumps to 45, then advances to 47
       clip.togglePreview()
       video.currentTime = 47
       // Clicking "Last 15s" / "Last 30s" MUST stay anchored to 60s, NOT drift to 47s!

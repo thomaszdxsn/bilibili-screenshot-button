@@ -73,6 +73,12 @@ async function run() {
       entryPoints: [join(ROOT, "src", "popup", "permission.ts")],
       outfile: join(OUT_DIR, "permission.js"),
       format: "iife"
+    },
+    {
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "popup", "theme-init.ts")],
+      outfile: join(OUT_DIR, "theme-init.js"),
+      format: "iife"
     }
   ]
 
