@@ -248,6 +248,7 @@ export function isRetryableCdnGuardCode(code?: string): boolean {
     code === "HTTP_RATE_LIMITED" ||
     code === "HTTP_SERVER_ERROR" ||
     code === "INVALID_STATUS" ||
+    code === "INVALID_CONTENT_RANGE" ||
     code === "LENGTH_MISMATCH"
   )
 }

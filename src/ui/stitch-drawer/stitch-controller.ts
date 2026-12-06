@@ -59,6 +59,7 @@ export interface StitchControllerDeps {
   ) => void
   dismissProtectedToast?: (protectedId: string) => void
   onExpandPrimaryPanel?: () => boolean | void
+  onOverlayPanelStateChange?: () => void
 }
 
 export interface StitchPreset {
@@ -277,6 +278,10 @@ export class StitchWorkbenchController {
   private reservedSlots = 0
   private exportInFlight = false
   private activeExportAbortCtrl: AbortController | null = null
+  private activeRecaptureTx: {
+    invalidatedByUserOrSource: boolean
+    abortCtrl: AbortController
+  } | null = null
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -477,6 +482,27 @@ export class StitchWorkbenchController {
 
   public isModalOpen(): boolean {
     return this.modalOpen || Boolean(this.confirmModalEl)
+  }
+
+  public hasActivePanel(): boolean {
+    return (
+      this.isModalOpen() ||
+      Boolean(
+        this.capsuleVisible &&
+          !this.compactMode &&
+          !this.userCollapsed &&
+          (this.capturePanelOpen || this.exportMenuOpen)
+      )
+    )
+  }
+
+  private cancelActiveRecaptureTx(): void {
+    const rtx = this.activeRecaptureTx
+    if (rtx) {
+      rtx.invalidatedByUserOrSource = true
+      this.activeRecaptureTx = null
+      rtx.abortCtrl.abort()
+    }
   }
 
   public hasFrames(): boolean {
@@ -1388,6 +1414,7 @@ export class StitchWorkbenchController {
     this.stopAutoCapture()
     this.modalOpen = true
     this.renderModal()
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   private detachModalKeydownGuard(): void {
@@ -1457,6 +1484,7 @@ export class StitchWorkbenchController {
       )
       target?.focus({ preventScroll: true })
     }
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   /**
@@ -1618,6 +1646,7 @@ export class StitchWorkbenchController {
     }
     this.modalReturnFocusEl = null
     this.modalReturnFocusRole = null
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   public closeWorkbench(): void {
@@ -1662,6 +1691,7 @@ export class StitchWorkbenchController {
     }
     this.modalReturnFocusEl = null
     this.modalReturnFocusRole = null
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   public clearQueue(options: { allowUndo?: boolean; silent?: boolean } = {}): void {
@@ -1674,6 +1704,7 @@ export class StitchWorkbenchController {
     }
     this.closeConfirmModal()
     this.cancelActiveRetroTx()
+    this.cancelActiveRecaptureTx()
     this.queueGeneration++
     const clearedAtGen = this.queueGeneration
     this.editRevision++
@@ -1986,6 +2017,7 @@ export class StitchWorkbenchController {
 
   public onVideoRouteChanged(newVideoKey: string): void {
     this.cancelActiveRetroTx()
+    this.cancelActiveRecaptureTx()
     this.stopAutoCapture()
     this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
@@ -2914,6 +2946,7 @@ export class StitchWorkbenchController {
     const locale = getUiLocale()
     if (this.frames.length === 0 && !this.autoCaptureArmed) {
       this.removeCompactBadge()
+      this.deps.onOverlayPanelStateChange?.()
       return
     }
     if (!this.compactBadgeEl || !this.compactBadgeEl.isConnected) {
@@ -4004,6 +4037,7 @@ export class StitchWorkbenchController {
       this.capsuleEl.appendChild(hint)
     }
     restoreCapsuleFocus()
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   // ---- WYSIWYG Single-Canvas Editor (03 & 03B) ----
@@ -5402,38 +5436,81 @@ export class StitchWorkbenchController {
     const video = this.deps.getVideo()
     if (!frame || !video) return
 
+    this.cancelActiveRecaptureTx()
+    const tx = {
+      invalidatedByUserOrSource: false,
+      abortCtrl: new AbortController()
+    }
+    this.activeRecaptureTx = tx
+
     const gen = this.queueGeneration
     const expectedVideoKey = this.sourceVideoKey
     const preSrc = video.currentSrc || video.src || ""
-    const prevTime = video.currentTime
-    const safeTarget = Math.max(0, frame.timestampSec)
+    const rawPrevTime = video.currentTime
+    const clampedPrevTime = Math.max(
+      0,
+      Math.min(
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : rawPrevTime,
+        rawPrevTime
+      )
+    )
+    const rawTarget = Math.max(0, frame.timestampSec)
+    let actualSeekTarget = rawTarget
     let ownSeekIssued = false
     let awaitingOwnSeeking = false
-    let userManuallySeeked = false
     let newUrl: string | null = null
     let snap: CapturedFrameBlobSnapshot | null = null
     let bitmapCommitted = false
 
+    const invalidateByUserOrSource = () => {
+      if (!tx.invalidatedByUserOrSource) {
+        tx.invalidatedByUserOrSource = true
+        tx.abortCtrl.abort()
+      }
+    }
+
+    const isTxStillCommitValid = (): boolean => {
+      if (
+        tx.invalidatedByUserOrSource ||
+        this.activeRecaptureTx !== tx ||
+        this.destroyed ||
+        this.exportInFlight ||
+        this.retroInFlight ||
+        gen !== this.queueGeneration
+      ) {
+        return false
+      }
+      const curVideo = this.deps.getVideo()
+      if (curVideo !== video) return false
+      const curSrc = curVideo.currentSrc || curVideo.src || ""
+      if (preSrc ? curSrc !== preSrc : Boolean(curSrc)) return false
+      if (getVideoMetadata().videoKey !== expectedVideoKey) return false
+      if (!this.frames.includes(frame)) return false
+      return true
+    }
+
     const onSeeking = () => {
-      if (awaitingOwnSeeking && Math.abs(video.currentTime - safeTarget) < 0.08) {
+      if (awaitingOwnSeeking && Math.abs(video.currentTime - actualSeekTarget) < 0.08) {
         awaitingOwnSeeking = false
         return
       }
-      userManuallySeeked = true
+      invalidateByUserOrSource()
+    }
+    const onSourceInvalidated = () => {
+      invalidateByUserOrSource()
     }
     video.addEventListener("seeking", onSeeking)
+    video.addEventListener("emptied", onSourceInvalidated)
+    video.addEventListener("loadedmetadata", onSourceInvalidated)
 
     try {
-      await seekVideoAndWait(video, safeTarget, undefined, () => {
+      await seekVideoAndWait(video, rawTarget, tx.abortCtrl.signal, (clampedTarget) => {
+        actualSeekTarget = clampedTarget
         ownSeekIssued = true
         awaitingOwnSeeking = true
       })
       awaitingOwnSeeking = false
-      if (
-        this.exportInFlight ||
-        gen !== this.queueGeneration ||
-        getVideoMetadata().videoKey !== expectedVideoKey
-      ) {
+      if (!isTxStillCommitValid()) {
         return
       }
       snap = captureVideoFrameSnapshot(video, "png", 92, {
@@ -5442,12 +5519,14 @@ export class StitchWorkbenchController {
       })
       const blob = await snap.blobPromise
 
-      if (
-        this.exportInFlight ||
-        gen !== this.queueGeneration ||
-        getVideoMetadata().videoKey !== expectedVideoKey ||
-        !this.frames.includes(frame)
-      ) {
+      if (!isTxStillCommitValid()) {
+        return
+      }
+
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
+      if (!isTxStillCommitValid()) {
+        retainedBmp?.close()
         return
       }
 
@@ -5470,8 +5549,6 @@ export class StitchWorkbenchController {
         frame.subtitleEnabled = true
       }
 
-      const retainedBmp = await snap.takeBitmap()
-      bitmapCommitted = true
       if (retainedBmp) {
         this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
       }
@@ -5488,28 +5565,40 @@ export class StitchWorkbenchController {
       )
     } catch (err) {
       if (newUrl) URL.revokeObjectURL(newUrl)
-      const f = toFriendlyImageError(err, "capture", locale)
-      this.deps.showToast(f.summary, "error", { detail: f.detail })
+      if (!tx.invalidatedByUserOrSource && !this.destroyed) {
+        const f = toFriendlyImageError(err, "capture", locale)
+        this.deps.showToast(f.summary, "error", { detail: f.detail })
+      }
     } finally {
       video.removeEventListener("seeking", onSeeking)
+      video.removeEventListener("emptied", onSourceInvalidated)
+      video.removeEventListener("loadedmetadata", onSourceInvalidated)
+      if (this.activeRecaptureTx === tx) {
+        this.activeRecaptureTx = null
+      }
       if (!bitmapCommitted && snap) {
         snap.disposeBitmap()
       }
-      // R3-P2-4: Always restore `prevTime` in unified `finally` (including when aborted early by
-      // a concurrent `exportInFlight`!) unless the user manually seeked or navigated away!
+      // R3-P2-4 & R4-P2-3: Always restore `clampedPrevTime` in unified `finally` when aborted by
+      // `exportInFlight`, while NEVER overriding a user manual seek or source/route change!
       const curVideo = this.deps.getVideo()
       const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+      const sameSrc = preSrc ? curSrc === preSrc : !curSrc
       if (
         ownSeekIssued &&
+        !tx.invalidatedByUserOrSource &&
         !this.destroyed &&
-        !userManuallySeeked &&
         !this.retroInFlight &&
         curVideo === video &&
-        (!preSrc || curSrc === preSrc) &&
+        sameSrc &&
         getVideoMetadata().videoKey === expectedVideoKey &&
-        Math.abs(video.currentTime - prevTime) > 0.05
+        Math.abs(video.currentTime - clampedPrevTime) > 0.05
       ) {
-        await seekVideoAndWait(video, prevTime).catch(() => {})
+        let restoreTarget = clampedPrevTime
+        await seekVideoAndWait(video, clampedPrevTime, undefined, (clamped) => {
+          restoreTarget = clamped
+          void restoreTarget
+        }).catch(() => {})
       }
     }
   }

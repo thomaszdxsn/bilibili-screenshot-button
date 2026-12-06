@@ -69,6 +69,8 @@ function toSafeDiagCode(rawCode: unknown, fallback: string): string {
   return typeof rawCode === "string" && SAFE_DIAG_CODES.has(rawCode) ? rawCode : fallback
 }
 
+export type DnrNativeRuleState = "unknown" | "installed" | "absent"
+
 export interface DnrRuleControllerLike {
   RuleActionType: { MODIFY_HEADERS: chrome.declarativeNetRequest.RuleActionType }
   HeaderOperation: { SET: chrome.declarativeNetRequest.HeaderOperation }
@@ -76,6 +78,7 @@ export interface DnrRuleControllerLike {
     XMLHTTPREQUEST: chrome.declarativeNetRequest.ResourceType
     OTHER: chrome.declarativeNetRequest.ResourceType
   }
+  getSessionRules?: () => Promise<ReadonlyArray<{ id: number }>>
   updateSessionRules?: (options: chrome.declarativeNetRequest.UpdateRuleOptions) => Promise<void>
 }
 
@@ -96,21 +99,23 @@ export interface DnrLeaseManager {
   getState: () => {
     activeLeaseCount: number
     dnrInstalled: boolean
+    dnrRuleState: DnrNativeRuleState
     dnrSessionRuleUnavailable: boolean
   }
 }
 
 /**
- * Lease-based `declarativeNetRequest` session rule coordinator (`R2-P2-1`):
+ * Lease-based `declarativeNetRequest` session rule coordinator (`R2-P2-1`, `R3-P2-1` & `R4-N`):
+ * - Uses explicit 3-state tracking (`"unknown" | "installed" | "absent"`) on Service Worker cold boot
+ *   instead of assuming `absent`, so if a prior SW left rule `9101` behind and the initial boot removal
+ *   fails, the state stays `"unknown"` (never `"absent"`) and later `release` / `boot` / `revoke` calls retry!
  * - Decouples the fast `1500ms` caller fallback deadline from Chrome's native `updateSessionRules`
- *   execution queue.
- * - If `updateSessionRules({ addRules })` resolves AFTER timing out (or after all leases have
- *   already been released/revoked), immediately removes `ruleId` so orphan session rules NEVER persist!
+ *   execution queue and serializes `release -> acquire` handoffs across `pendingNativeOps`.
  */
 export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManager {
   const timeoutMs = deps.timeoutMs ?? 1_500
   const activeDnrLeases = new Set<string>()
-  let dnrInstalled = false
+  let dnrRuleState: DnrNativeRuleState = "unknown"
   let dnrSessionRuleUnavailable = false
   let pendingNativeOps = 0
   let nativeChain: Promise<void> = Promise.resolve()
@@ -149,21 +154,34 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     })
 
   /**
-   * Attempts to remove `deps.ruleId` on the serialized native queue (`R3-P2-1`):
-   * - Sets `dnrInstalled = false` ONLY when `updateSessionRules({ removeRuleIds })` actually resolves
-   *   (or when no DNR API exists).
-   * - If `updateSessionRules({ removeRuleIds })` rejects, preserves `dnrInstalled = true` so subsequent
-   *   `releaseDnrLease` / `clearIdleRuleOnBoot` / `revokeAllLeasesAndClearRule` calls will retry!
+   * Attempts to remove `deps.ruleId` on the serialized native queue (`R3-P2-1` & `R4-N`):
+   * - Marks `dnrRuleState = "absent"` ONLY when `getSessionRules()` confirms `ruleId` is absent OR
+   *   `updateSessionRules({ removeRuleIds })` actually resolves (or when no DNR API exists).
+   * - If `updateSessionRules({ removeRuleIds })` rejects, preserves the prior `"installed"` or `"unknown"`
+   *   state (never `"absent"`) so subsequent `releaseDnrLease` / `clearIdleRuleOnBoot` / `revokeAllLeasesAndClearRule`
+   *   calls will retry!
    */
   const tryRemoveNativeRule = async (): Promise<void> => {
     const dnr = deps.getDnrApi()
     if (!dnr?.updateSessionRules) {
-      dnrInstalled = false
+      dnrRuleState = "absent"
       return
+    }
+    if (dnrRuleState === "unknown" && typeof dnr.getSessionRules === "function") {
+      try {
+        const rules = await dnr.getSessionRules()
+        if (Array.isArray(rules) && !rules.some((r) => r?.id === deps.ruleId)) {
+          dnrRuleState = "absent"
+          return
+        }
+        dnrRuleState = "installed"
+      } catch {
+        // Fall through to unconditional removeRuleIds attempt while preserving non-absent state on failure
+      }
     }
     try {
       await dnr.updateSessionRules({ removeRuleIds: [deps.ruleId] })
-      dnrInstalled = false
+      dnrRuleState = "absent"
     } catch (err) {
       deps.onErrorLog?.(err)
     }
@@ -173,14 +191,14 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     const dnr = deps.getDnrApi()
     if (dnrSessionRuleUnavailable || !dnr?.updateSessionRules) {
       if (!dnr?.updateSessionRules) {
-        dnrInstalled = false
+        dnrRuleState = "absent"
       }
       return
     }
     try {
       await withCallerDeadline(
         enqueueNative(async () => {
-          if (activeDnrLeases.size === 0) {
+          if (activeDnrLeases.size === 0 && dnrRuleState !== "absent") {
             await tryRemoveNativeRule()
           }
         })
@@ -203,9 +221,9 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     }
 
     activeDnrLeases.add(leaseId)
-    // R3-P2-1: Fast path is ONLY legal when rule is confirmed installed AND zero native ops
+    // R3-P2-1: Fast path is ONLY legal when rule is confirmed `"installed"` AND zero native ops
     // (such as an in-flight `removeRuleIds` from the previous last lease!) are pending!
-    if (dnrInstalled && pendingNativeOps === 0) {
+    if (dnrRuleState === "installed" && pendingNativeOps === 0) {
       return
     }
 
@@ -217,13 +235,13 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
         timedOut ||
         dnrSessionRuleUnavailable
       ) {
-        if (activeDnrLeases.size === 0 && dnrInstalled) {
+        if (activeDnrLeases.size === 0 && dnrRuleState !== "absent") {
           await tryRemoveNativeRule()
         }
         return
       }
 
-      if (!dnrInstalled) {
+      if (dnrRuleState !== "installed") {
         const liveDnr = deps.getDnrApi()
         if (!liveDnr?.updateSessionRules) {
           throw new Error("declarativeNetRequest unavailable")
@@ -255,12 +273,12 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
             }
           ]
         })
-        dnrInstalled = true
+        dnrRuleState = "installed"
       }
 
       // R2-P2-1 & R3-P2-1: Reconcile late completion! If our 1500ms deadline already tripped (`timedOut`) or
       // all leases were released/revoked while `updateSessionRules` was pending in Chrome,
-      // remove the rule via `tryRemoveNativeRule()` (preserving `dnrInstalled = true` if remove rejects!).
+      // remove the rule via `tryRemoveNativeRule()` (preserving `"installed"` if remove rejects!).
       if (timedOut || dnrSessionRuleUnavailable || activeDnrLeases.size === 0) {
         await tryRemoveNativeRule()
       }
@@ -268,7 +286,7 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
 
     try {
       await withCallerDeadline(nativeEnsureInstalledPromise)
-      if (!activeDnrLeases.has(leaseId) || !dnrInstalled) {
+      if (!activeDnrLeases.has(leaseId) || dnrRuleState !== "installed") {
         throw new Error("防盗链会话规则未处于生效状态")
       }
     } catch (err) {
@@ -286,11 +304,11 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
 
   const releaseDnrLease = async (leaseId: string): Promise<void> => {
     activeDnrLeases.delete(leaseId)
-    if (activeDnrLeases.size > 0 || (!dnrInstalled && pendingNativeOps === 0)) return
+    if (activeDnrLeases.size > 0 || (dnrRuleState === "absent" && pendingNativeOps === 0)) return
     try {
       await withCallerDeadline(
         enqueueNative(async () => {
-          if (activeDnrLeases.size === 0 && dnrInstalled) {
+          if (activeDnrLeases.size === 0 && dnrRuleState !== "absent") {
             await tryRemoveNativeRule()
           }
         })
@@ -309,7 +327,7 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     abortRegistry.clear()
     activeDnrLeases.clear()
     void enqueueNative(async () => {
-      if (activeDnrLeases.size === 0) {
+      if (activeDnrLeases.size === 0 && dnrRuleState !== "absent") {
         await tryRemoveNativeRule()
       }
     })
@@ -325,7 +343,8 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     revokeAllLeasesAndClearRule,
     getState: () => ({
       activeLeaseCount: activeDnrLeases.size,
-      dnrInstalled,
+      dnrInstalled: dnrRuleState === "installed",
+      dnrRuleState,
       dnrSessionRuleUnavailable
     })
   }
@@ -500,6 +519,7 @@ export function attachClipFetchPortHandler(
     string,
     {
       reqEntry: ActiveRequestEntry
+      delegateToken: string
       settle: (settlement: DelegatedSettlementMsg) => void
     }
   >()
@@ -741,7 +761,14 @@ export function attachClipFetchPortHandler(
 
     if (msg.type === "DELEGATE_SETTLED" && typeof msg.requestId === "string") {
       const delEntry = pendingDelegated.get(msg.requestId)
-      if (!delEntry) return
+      if (
+        !delEntry ||
+        typeof msg.delegateToken !== "string" ||
+        msg.delegateToken !== delEntry.delegateToken ||
+        activeRequests.get(msg.requestId) !== delEntry.reqEntry
+      ) {
+        return
+      }
       pendingDelegated.delete(msg.requestId)
       delEntry.settle({
         ok: msg.ok === true,
@@ -911,15 +938,17 @@ export function attachClipFetchPortHandler(
           }
 
           const delegateAt = nowPerfMs()
+          const delegateToken = allocateSwOpaqueId("dtok")
           let timerHandle: ReturnType<typeof setTimeout> | null = null
           let delegatedRecord: {
             reqEntry: ActiveRequestEntry
+            delegateToken: string
             settle: (settlement: DelegatedSettlementMsg) => void
           } | null = null
 
           const onRevokeAbort = () => {
             if (!reqEntry.cancelledByClient) {
-              safePost({ type: "ABORT_DELEGATED", requestId })
+              safePost({ type: "ABORT_DELEGATED", requestId, delegateToken })
             }
             if (delegatedRecord && pendingDelegated.get(requestId) === delegatedRecord) {
               pendingDelegated.delete(requestId)
@@ -930,6 +959,7 @@ export function attachClipFetchPortHandler(
           const settlementPromise = new Promise<DelegatedSettlementMsg>((resolve) => {
             delegatedRecord = {
               reqEntry,
+              delegateToken,
               settle: (res) => {
                 if (timerHandle !== null) {
                   globalThis.clearTimeout(timerHandle)
@@ -979,6 +1009,7 @@ export function attachClipFetchPortHandler(
             safePost({
               type: "DELEGATE_FETCH",
               requestId,
+              delegateToken,
               candidateUrls,
               start: start as number,
               end: end as number,

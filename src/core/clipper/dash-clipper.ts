@@ -244,6 +244,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
       writeOffset: number
       timer: ReturnType<typeof setTimeout>
       delegatedAbortCtrl: AbortController | null
+      delegateToken?: string
       onChunkBytes?: (writtenBytes: number) => void
       onUsedUrl?: (url: string, degraded?: boolean) => void
       resolve: (data: Uint8Array) => void
@@ -288,6 +289,13 @@ class ClipFetchSession implements RangeFetchSessionLike {
       const req = this.pending.get(reqId)
       if (!req) return
       if (msg.type === "ABORT_DELEGATED") {
+        if (
+          typeof msg.delegateToken === "string" &&
+          req.delegateToken &&
+          msg.delegateToken !== req.delegateToken
+        ) {
+          return
+        }
         req.delegatedAbortCtrl?.abort()
         globalThis.clearTimeout(req.timer)
         this.pending.delete(reqId)
@@ -295,13 +303,23 @@ class ClipFetchSession implements RangeFetchSessionLike {
         return
       }
       if (msg.type === "DELEGATE_FETCH") {
+        const delegateToken = typeof msg.delegateToken === "string" ? msg.delegateToken : ""
+        req.delegateToken = delegateToken
         const candidates = Array.isArray(msg.candidateUrls)
           ? msg.candidateUrls.filter((u: unknown): u is string => typeof u === "string" && u.length > 0)
           : []
         const start = typeof msg.start === "number" ? msg.start : -1
         const end = typeof msg.end === "number" ? msg.end : -1
         const allowEofShortening = msg.allowEofShortening === true
-        void this.executeDelegatedFetch(reqId, req, candidates, start, end, allowEofShortening)
+        void this.executeDelegatedFetch(
+          reqId,
+          delegateToken,
+          req,
+          candidates,
+          start,
+          end,
+          allowEofShortening
+        )
         return
       }
       if (msg.type === "CHUNK" && typeof msg.data === "string") {
@@ -380,10 +398,12 @@ class ClipFetchSession implements RangeFetchSessionLike {
 
   private async executeDelegatedFetch(
     requestId: string,
+    delegateToken: string,
     req: {
       targetView: Uint8Array | null
       timer: ReturnType<typeof setTimeout>
       delegatedAbortCtrl: AbortController | null
+      delegateToken?: string
       onChunkBytes?: (writtenBytes: number) => void
       onUsedUrl?: (url: string, degraded?: boolean) => void
       resolve: (data: Uint8Array) => void
@@ -399,6 +419,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
       this.pending.delete(requestId)
       this.safeNotifyDelegatedSettled({
         requestId,
+        delegateToken,
         ok: false,
         code: "INVALID_URL",
         error: "缺少已核验的 CDN 候选地址"
@@ -416,7 +437,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
     let lastErr: unknown = null
 
     for (let i = 0; i < candidateUrls.length; i++) {
-      if (delCtrl.signal.aborted || this.closed || !this.pending.has(requestId)) return
+      if (delCtrl.signal.aborted || this.closed || this.pending.get(requestId) !== req) return
       const tryUrl = candidateUrls[i]
       try {
         buffer = await fetchValidatedCdnRange(tryUrl, start, end, delCtrl.signal, {
@@ -428,7 +449,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
         break
       } catch (err) {
         lastErr = err
-        if (delCtrl.signal.aborted || this.closed || !this.pending.has(requestId)) return
+        if (delCtrl.signal.aborted || this.closed || this.pending.get(requestId) !== req) return
         const code = err instanceof CdnGuardError ? err.code : undefined
         if (
           code === "HTTP_RATE_LIMITED" ||
@@ -445,7 +466,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
       }
     }
 
-    if (delCtrl.signal.aborted || this.closed || !this.pending.has(requestId)) return
+    if (delCtrl.signal.aborted || this.closed || this.pending.get(requestId) !== req) return
     globalThis.clearTimeout(req.timer)
     this.pending.delete(requestId)
 
@@ -454,6 +475,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
       const errMsg = lastErr instanceof Error ? lastErr.message : "CDN 分片拉取失败"
       this.safeNotifyDelegatedSettled({
         requestId,
+        delegateToken,
         ok: false,
         code: errCode,
         error: errMsg
@@ -467,6 +489,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
         const msg = `分片接收长度 (${buffer.byteLength}) 与请求长度 (${req.targetView.byteLength}) 不一致`
         this.safeNotifyDelegatedSettled({
           requestId,
+          delegateToken,
           ok: false,
           code: "LENGTH_MISMATCH",
           error: msg
@@ -483,6 +506,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
     req.onUsedUrl?.(usedUrl, usedIdx > 0 || sawRateLimitOrFlake)
     this.safeNotifyDelegatedSettled({
       requestId,
+      delegateToken,
       ok: true,
       byteLength: buffer.byteLength,
       candidateIndex: usedIdx
@@ -492,6 +516,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
 
   private safeNotifyDelegatedSettled(payload: {
     requestId: string
+    delegateToken: string
     ok: boolean
     byteLength?: number
     candidateIndex?: number

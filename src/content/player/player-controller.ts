@@ -274,6 +274,9 @@ export class BiliShotPlayerController {
           this.clipController.close()
         }
         return true
+      },
+      onOverlayPanelStateChange: () => {
+        this.positionOnboardingTip()
       }
     })
 
@@ -965,7 +968,7 @@ export class BiliShotPlayerController {
       this.isNativeVideoFullscreen() ||
       (this.microMenuEl && this.microMenuEl.isConnected) ||
       this.clipController.isOpen() ||
-      this.stitchController.isModalOpen() ||
+      this.stitchController.hasActivePanel() ||
       Boolean(this.settingsModalEl && this.settingsModalEl.isConnected)
     ) {
       tip.hidden = true
@@ -1716,6 +1719,7 @@ export class BiliShotPlayerController {
     const closeModal = () => {
       backdrop.remove()
       this.settingsModalEl = null
+      this.positionOnboardingTip()
       const target =
         this.settingsModalReturnEl && this.settingsModalReturnEl.isConnected
           ? this.settingsModalReturnEl
@@ -2085,6 +2089,7 @@ export class BiliShotPlayerController {
     backdrop.appendChild(modal)
     root.appendChild(backdrop)
     this.settingsModalEl = backdrop
+    this.positionOnboardingTip()
     if (typeof options?.restoreScrollTop === "number" && options.restoreScrollTop > 0) {
       body.scrollTop = options.restoreScrollTop
     }

@@ -7,9 +7,14 @@ export const SUBTITLE_FINE_SAMPLE_COUNT =
   SUBTITLE_FINE_SAMPLE_WIDTH * SUBTITLE_FINE_SAMPLE_HEIGHT
 export const WEBGPU_STATS_BYTE_LENGTH = 32
 
-const GLYPH_MIN_ACTIVE_CELLS = 36
+const GLYPH_MIN_ACTIVE_CELLS = 30
 const GLYPH_SAME_CUE_DICE_THRESHOLD = 0.65
 const GLYPH_STEADY_PEND_DICE_THRESHOLD = 0.72
+const GLYPH_LOCAL_TILE_SWAP_THRESHOLD = 3
+const GLYPH_LOCAL_COMBO_TILE_SWAP = 3
+const GLYPH_LOCAL_COMBO_TOTAL_SWAP = 3
+const GLYPH_PEND_MAX_TILE_SWAP = 3
+const GLYPH_SWAP_STABILITY_THRESHOLD = 0.72
 
 export interface LumaDiffMetrics {
   /** Mean Absolute Difference across pixels (0..255) */
@@ -473,28 +478,49 @@ export interface GlyphMaskSimilarity {
   activeA: number
   activeB: number
   matched: number
+  maxTileSwap12: number
+  totalSwap12: number
+}
+
+function resolveFineBandRows(
+  height: number,
+  yPad: number,
+  bestBandY?: number
+): { y0: number; y1: number } {
+  if (typeof bestBandY !== "number" || !Number.isFinite(bestBandY)) {
+    return { y0: yPad, y1: height - yPad }
+  }
+  const scaleY = height / 32
+  const y0 = Math.max(yPad, Math.floor(bestBandY * 2 * scaleY))
+  const y1 = Math.min(height - yPad, Math.ceil(((bestBandY + 3) * 2 + 2) * scaleY))
+  return y1 > y0 ? { y0, y1 } : { y0: yPad, y1: height - yPad }
 }
 
 /**
- * Computes exact ternary Sørensen–Dice overlap (`1` vs `1` and `2` vs `2`) inside the central
- * subtitle interior (`y in [4..27], x in [12..115]` at `128x32`), matching `SUBTITLE_DIFF_WGSL`.
+ * Computes exact ternary Sørensen–Dice overlap (`1` vs `1` and `2` vs `2`) plus 16-tile local
+ * foreground core-to-outline (`1 <-> 2`) mutation counts inside the subtitle band (`R3-P2-5` & `R4-P2-1`),
+ * matching `SUBTITLE_DIFF_WGSL`.
  */
 export function computeGlyphMaskDice(
   maskA: Uint8Array,
   maskB: Uint8Array,
   width = SUBTITLE_FINE_SAMPLE_WIDTH,
-  height = SUBTITLE_FINE_SAMPLE_HEIGHT
+  height = SUBTITLE_FINE_SAMPLE_HEIGHT,
+  bestBandY?: number
 ): GlyphMaskSimilarity {
   const total = width * height
   if (width < 16 || height < 8 || maskA.length < total || maskB.length < total) {
-    return { dice: 0, activeA: 0, activeB: 0, matched: 0 }
+    return { dice: 0, activeA: 0, activeB: 0, matched: 0, maxTileSwap12: 0, totalSwap12: 0 }
   }
   const xPad = Math.max(1, Math.floor((width * 12) / 128))
   const yPad = Math.max(1, Math.floor((height * 4) / 32))
+  const { y0, y1 } = resolveFineBandRows(height, yPad, bestBandY)
+  const tileSwaps = new Uint16Array(16)
   let activeA = 0
   let activeB = 0
   let matched = 0
-  for (let y = yPad; y < height - yPad; y++) {
+  let totalSwap12 = 0
+  for (let y = y0; y < y1; y++) {
     const rs = y * width
     for (let x = xPad; x < width - xPad; x++) {
       const a = maskA[rs + x]
@@ -502,15 +528,57 @@ export function computeGlyphMaskDice(
       if (a !== 0) activeA++
       if (b !== 0) activeB++
       if (a !== 0 && a === b) matched++
+      if ((a === 1 && b === 2) || (a === 2 && b === 1)) {
+        const t = Math.min(15, Math.floor((x * 16) / width))
+        tileSwaps[t]++
+        totalSwap12++
+      }
     }
+  }
+  let maxTileSwap12 = 0
+  for (let t = 0; t < 16; t++) {
+    if (tileSwaps[t] > maxTileSwap12) maxTileSwap12 = tileSwaps[t]
   }
   const denom = activeA + activeB
   return {
     dice: denom > 0 ? (2 * matched) / denom : 0,
     activeA,
     activeB,
-    matched
+    matched,
+    maxTileSwap12,
+    totalSwap12
   }
+}
+
+function computeGlyphSwapTemporalStability(
+  curMask: Uint8Array,
+  lastMask: Uint8Array,
+  pendMask: Uint8Array,
+  width: number,
+  height: number,
+  bestBandY: number
+): number {
+  const xPad = Math.max(1, Math.floor((width * 12) / 128))
+  const yPad = Math.max(1, Math.floor((height * 4) / 32))
+  const { y0, y1 } = resolveFineBandRows(height, yPad, bestBandY)
+  let swapCur = 0
+  let swapPend = 0
+  let swapAgree = 0
+  for (let y = y0; y < y1; y++) {
+    const rs = y * width
+    for (let x = xPad; x < width - xPad; x++) {
+      const c = curMask[rs + x]
+      const l = lastMask[rs + x]
+      const p = pendMask[rs + x]
+      const cSwap = (c === 1 && l === 2) || (c === 2 && l === 1)
+      const pSwap = (p === 1 && l === 2) || (p === 2 && l === 1)
+      if (cSwap) swapCur++
+      if (pSwap) swapPend++
+      if (cSwap && pSwap && c === p) swapAgree++
+    }
+  }
+  const denom = swapCur + swapPend
+  return denom > 0 ? (2 * swapAgree) / denom : 0
 }
 
 // Calibrated scale factors mapping raw 4-row center-band stroke MAD (`13.8` change / `7.8` settle) to option defaults (`12.0` / `5.5`)
@@ -647,6 +715,10 @@ export class SubtitleChangeDetector {
       ? null
       : this.extractFineGlyphMask(currentLuma, width, height, fineLuma)
 
+    let globalDiceHighVsLast = false
+    let localGlyphMutatedVsLast = false
+    let strongPinnedCharSwap = false
+
     if (this.lastCapturedLuma && this.lastCapturedStroke) {
       if (
         curGlyphInfo &&
@@ -658,13 +730,19 @@ export class SubtitleChangeDetector {
           curGlyphInfo.mask,
           this.lastCapturedGlyphMask,
           curGlyphInfo.w,
-          curGlyphInfo.h
+          curGlyphInfo.h,
+          geom.bestBandY
         )
-        if (
+        localGlyphMutatedVsLast =
+          gs.maxTileSwap12 >= GLYPH_LOCAL_TILE_SWAP_THRESHOLD ||
+          (gs.maxTileSwap12 >= GLYPH_LOCAL_COMBO_TILE_SWAP &&
+            gs.totalSwap12 >= GLYPH_LOCAL_COMBO_TOTAL_SWAP)
+        globalDiceHighVsLast =
           gs.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
           gs.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
           gs.dice >= GLYPH_SAME_CUE_DICE_THRESHOLD
-        ) {
+        strongPinnedCharSwap = globalDiceHighVsLast && localGlyphMutatedVsLast
+        if (globalDiceHighVsLast && !localGlyphMutatedVsLast) {
           this.clearPending()
           return "idle"
         }
@@ -684,8 +762,9 @@ export class SubtitleChangeDetector {
         ? diffFromLast.mad
         : diffFromLast.mad * STROKE_MAD_TO_CHANGE_SCALE
       const isDistinct =
-        scaledMad >= this.changeMadThreshold &&
-        diffFromLast.changedRatio >= this.changeRatioThreshold
+        (scaledMad >= this.changeMadThreshold &&
+          diffFromLast.changedRatio >= this.changeRatioThreshold) ||
+        strongPinnedCharSwap
       if (!isDistinct) {
         this.clearPending()
         return "idle"
@@ -729,6 +808,7 @@ export class SubtitleChangeDetector {
       ? diffFromPending.mad
       : diffFromPending.mad * STROKE_MAD_TO_SETTLE_SCALE
     let steadyGlyphPend = false
+    let forceResetPending = false
     if (
       curGlyphInfo &&
       this.pendingGlyphMask &&
@@ -739,14 +819,43 @@ export class SubtitleChangeDetector {
         curGlyphInfo.mask,
         this.pendingGlyphMask,
         curGlyphInfo.w,
-        curGlyphInfo.h
+        curGlyphInfo.h,
+        geom.bestBandY
       )
+      if (gp.maxTileSwap12 >= GLYPH_LOCAL_COMBO_TILE_SWAP) {
+        // R4-P2-1: A similar new sentence arriving mid-pending must start its own stability window!
+        forceResetPending = true
+      } else if (
+        globalDiceHighVsLast &&
+        localGlyphMutatedVsLast &&
+        this.lastCapturedGlyphMask &&
+        this.lastCapturedGlyphW === curGlyphInfo.w &&
+        this.lastCapturedGlyphH === curGlyphInfo.h
+      ) {
+        // R4-P2-1: Require local glyph swaps vs `last` to remain temporally pinned across pending->cur
+        const swapStab = computeGlyphSwapTemporalStability(
+          curGlyphInfo.mask,
+          this.lastCapturedGlyphMask,
+          this.pendingGlyphMask,
+          curGlyphInfo.w,
+          curGlyphInfo.h,
+          geom.bestBandY
+        )
+        if (
+          swapStab < GLYPH_SWAP_STABILITY_THRESHOLD ||
+          gp.maxTileSwap12 >= GLYPH_PEND_MAX_TILE_SWAP
+        ) {
+          forceResetPending = true
+        }
+      }
       steadyGlyphPend =
+        !forceResetPending &&
         gp.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
         gp.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
-        gp.dice >= GLYPH_STEADY_PEND_DICE_THRESHOLD
+        gp.dice >= GLYPH_STEADY_PEND_DICE_THRESHOLD &&
+        gp.maxTileSwap12 < GLYPH_PEND_MAX_TILE_SWAP
     }
-    if (!steadyGlyphPend && scaledPendMad > this.settleMadThreshold) {
+    if (forceResetPending || (!steadyGlyphPend && scaledPendMad > this.settleMadThreshold)) {
       this.pendingLuma = new Uint8Array(currentLuma)
       this.pendingStroke = new Uint8Array(curStroke)
       this.pendingUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
@@ -909,9 +1018,17 @@ var<workgroup> wgBandCnt: array<f32, 256>;
 var<workgroup> wgMatchPend: array<f32, 256>;
 var<workgroup> wgRowEdge: array<f32, 16>;
 var<workgroup> wgRowBright: array<f32, 16>;
+var<workgroup> wgTileSwapLast: array<atomic<u32>, 16>;
+var<workgroup> wgTileSwapPend: array<atomic<u32>, 16>;
+var<workgroup> wgSwapLastTot: atomic<u32>;
+var<workgroup> wgSwapPendVsLastTot: atomic<u32>;
+var<workgroup> wgSwapAgreePend: atomic<u32>;
 var<workgroup> wgBestBandY: u32;
 var<workgroup> wgSameGlyphLast: u32;
+var<workgroup> wgStrongLocalLast: u32;
+var<workgroup> wgForceResetPend: u32;
 var<workgroup> wgSteadyGlyphPend: u32;
+var<workgroup> wgLocalSwapPacked: u32;
 var<workgroup> wgEdgeEnergy: f32;
 var<workgroup> wgMaxRow: f32;
 var<workgroup> wgBgRowEdge: f32;
@@ -1162,13 +1279,30 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   workgroupBarrier();
 
   let smallTex = tw < 16u || subH < 8u;
+  let bestY = wgBestBandY;
+  let gyFine0 = max(4u, bestY * 2u);
+  let gyFine1 = min(28u, (bestY + 3u) * 2u + 2u);
 
-  // Stage 4: Parallel 128x32 ternary glyph Sørensen–Dice reduction vs lastPacked & pendingPacked (R3-P2-5)
+  if (tid < 16u) {
+    atomicStore(&wgTileSwapLast[tid], 0u);
+    atomicStore(&wgTileSwapPend[tid], 0u);
+  }
+  if (tid == 0u) {
+    atomicStore(&wgSwapLastTot, 0u);
+    atomicStore(&wgSwapPendVsLastTot, 0u);
+    atomicStore(&wgSwapAgreePend, 0u);
+  }
+  workgroupBarrier();
+
+  // Stage 4: Parallel 128x32 ternary glyph Sørensen–Dice + 16-tile local 1<->2 mutation reduction (R3-P2-5 & R4-P2-1)
   var gActCur: f32 = 0.0;
   var gActLast: f32 = 0.0;
   var gMatchLast: f32 = 0.0;
   var gActPend: f32 = 0.0;
   var gMatchPend: f32 = 0.0;
+  var sLastTot: u32 = 0u;
+  var sPendLastTot: u32 = 0u;
+  var sAgree: u32 = 0u;
 
   for (var k: u32 = 0u; k < 4u; k = k + 1u) {
     let idx = tid + k * 256u;
@@ -1180,7 +1314,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     for (var sIdx: u32 = 0u; sIdx < 4u; sIdx = sIdx + 1u) {
       let gx128 = gx * 2u + (sIdx & 1u);
       let gy128 = gy * 2u + (sIdx >> 1u);
-      if (gy128 >= 4u && gy128 < 28u && gx128 >= 12u && gx128 < 116u) {
+      if (gy128 >= gyFine0 && gy128 < gyFine1 && gx128 >= 12u && gx128 < 116u) {
+        let tileIdx = gx128 >> 3u;
         let shift = 16u + sIdx * 2u;
         let cCode = (cp >> shift) & 3u;
         if (cCode != 0u) {
@@ -1194,6 +1329,21 @@ fn main(@builtin(local_invocation_index) tid: u32) {
               gMatchLast = gMatchLast + 1.0;
             }
           }
+          let cSwap = (cCode == 1u && lCode == 2u) || (cCode == 2u && lCode == 1u);
+          if (cSwap) {
+            atomicAdd(&wgTileSwapLast[tileIdx], 1u);
+            sLastTot = sLastTot + 1u;
+          }
+          if (params.hasPending != 0u) {
+            let pCode = (pp >> shift) & 3u;
+            let pSwap = (pCode == 1u && lCode == 2u) || (pCode == 2u && lCode == 1u);
+            if (pSwap) {
+              sPendLastTot = sPendLastTot + 1u;
+            }
+            if (cSwap && pSwap && cCode == pCode) {
+              sAgree = sAgree + 1u;
+            }
+          }
         }
         if (params.hasPending != 0u) {
           let pCode = (pp >> shift) & 3u;
@@ -1203,11 +1353,23 @@ fn main(@builtin(local_invocation_index) tid: u32) {
               gMatchPend = gMatchPend + 1.0;
             }
           }
+          if ((cCode == 1u && pCode == 2u) || (cCode == 2u && pCode == 1u)) {
+            atomicAdd(&wgTileSwapPend[tileIdx], 1u);
+          }
         }
       }
     }
   }
 
+  if (sLastTot > 0u) {
+    atomicAdd(&wgSwapLastTot, sLastTot);
+  }
+  if (sPendLastTot > 0u) {
+    atomicAdd(&wgSwapPendVsLastTot, sPendLastTot);
+  }
+  if (sAgree > 0u) {
+    atomicAdd(&wgSwapAgreePend, sAgree);
+  }
   wgAbsLast[tid] = gActCur;
   wgChgLast[tid] = gActLast;
   wgAbsPend[tid] = gMatchLast;
@@ -1237,29 +1399,52 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let matchLast = wgAbsPend[0];
     let actPend = wgBandCnt[0];
     let matchPend = wgMatchPend[0];
-    wgSameGlyphLast = select(
-      0u,
-      1u,
+    var maxTileSwapLast: u32 = 0u;
+    var maxTileSwapPend: u32 = 0u;
+    for (var tIdx: u32 = 1u; tIdx <= 14u; tIdx = tIdx + 1u) {
+      maxTileSwapLast = max(maxTileSwapLast, atomicLoad(&wgTileSwapLast[tIdx]));
+      maxTileSwapPend = max(maxTileSwapPend, atomicLoad(&wgTileSwapPend[tIdx]));
+    }
+    let swapLastTotF = f32(atomicLoad(&wgSwapLastTot));
+    let swapPendLastTotF = f32(atomicLoad(&wgSwapPendVsLastTot));
+    let swapAgreeF = f32(atomicLoad(&wgSwapAgreePend));
+
+    let localMutated = maxTileSwapLast >= 3u;
+    let globalHighLast =
       !smallTex &&
-        params.hasLast != 0u &&
-        actCur >= 36.0 &&
-        actLast >= 36.0 &&
-        (2.0 * matchLast) >= 0.65 * (actCur + actLast)
-    );
+      params.hasLast != 0u &&
+      actCur >= 30.0 &&
+      actLast >= 30.0 &&
+      (2.0 * matchLast) >= 0.65 * (actCur + actLast);
+
+    wgSameGlyphLast = select(0u, 1u, globalHighLast && !localMutated);
+    wgStrongLocalLast = select(0u, 1u, globalHighLast && localMutated);
+
+    let swapStable =
+      (swapLastTotF + swapPendLastTotF) > 0.0 &&
+      (2.0 * swapAgreeF) >= 0.72 * (swapLastTotF + swapPendLastTotF) &&
+      maxTileSwapPend < 3u;
+    let resetPendMidChange = !smallTex && params.hasPending != 0u && maxTileSwapPend >= 3u;
+    let resetPendUnstableLocal =
+      !smallTex && params.hasPending != 0u && globalHighLast && localMutated && !swapStable;
+    wgForceResetPend = select(0u, 1u, resetPendMidChange || resetPendUnstableLocal);
+
     wgSteadyGlyphPend = select(
       0u,
       1u,
       !smallTex &&
         params.hasPending != 0u &&
-        actCur >= 36.0 &&
-        actPend >= 36.0 &&
-        (2.0 * matchPend) >= 0.72 * (actCur + actPend)
+        wgForceResetPend == 0u &&
+        actCur >= 30.0 &&
+        actPend >= 30.0 &&
+        (2.0 * matchPend) >= 0.72 * (actCur + actPend) &&
+        maxTileSwapPend < 3u
     );
+    wgLocalSwapPacked = min(255u, maxTileSwapLast) | (min(255u, maxTileSwapPend) << 8u);
   }
   workgroupBarrier();
 
   // Stage 5: Parallel 64x16 stroke-band difference reduction
-  let bestY = wgBestBandY;
   let bandY0 = bestY;
   let bandY1 = min(15u, bestY + 3u);
 
@@ -1325,13 +1510,21 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let chgLast = wgChgLast[0] / denom;
     let scaledPendMad = (wgAbsPend[0] / denom) * pendScale;
 
+    let boostedMadLast = select(scaledMadLast, max(scaledMadLast, 13.5), wgStrongLocalLast != 0u);
+    let boostedChgLast = select(chgLast, max(chgLast, 0.10), wgStrongLocalLast != 0u);
+    let settledPendMad = select(
+      select(scaledPendMad, min(scaledPendMad, 2.0), wgSteadyGlyphPend != 0u),
+      max(scaledPendMad, 99.0),
+      wgForceResetPend != 0u
+    );
+
     statsOut.edgeEnergy = wgEdgeEnergy;
-    statsOut.madFromLast = select(scaledMadLast, 0.0, wgSameGlyphLast != 0u);
-    statsOut.changedRatioFromLast = select(chgLast, 0.0, wgSameGlyphLast != 0u);
-    statsOut.madFromPending = select(scaledPendMad, min(scaledPendMad, 2.0), wgSteadyGlyphPend != 0u);
+    statsOut.madFromLast = select(boostedMadLast, 0.0, wgSameGlyphLast != 0u);
+    statsOut.changedRatioFromLast = select(boostedChgLast, 0.0, wgSameGlyphLast != 0u);
+    statsOut.madFromPending = settledPendMad;
     statsOut.upperMadFromLast = wgBgRowEdge;
     statsOut.upperMadFromPending = wgProminence;
-    statsOut.nonSubtitlePenalty = wgPenalty;
+    statsOut.nonSubtitlePenalty = select(-f32(wgLocalSwapPacked), wgPenalty, wgPenalty > 0.0);
     statsOut.maxRowEdge = max(wgEdgeEnergy, wgMaxRow);
   }
 }
@@ -1373,6 +1566,8 @@ export interface WebGpuFrameStats {
   upperMadFromPending: number
   nonSubtitlePenalty: number
   maxRowEdge: number
+  localMaxTileSwapLast?: number
+  localMaxTileSwapPending?: number
 }
 
 /**
@@ -1861,6 +2056,8 @@ export class WebGpuSubtitleDetector {
         staging.unmap()
       }
 
+      const rawPackedSwap =
+        nonSubtitlePenalty <= 0 ? Math.max(0, Math.round(-nonSubtitlePenalty)) : 0
       const stats: WebGpuFrameStats = {
         edgeEnergy,
         madFromLast,
@@ -1868,8 +2065,10 @@ export class WebGpuSubtitleDetector {
         madFromPending,
         upperMadFromLast,
         upperMadFromPending,
-        nonSubtitlePenalty,
-        maxRowEdge
+        nonSubtitlePenalty: nonSubtitlePenalty > 0 ? nonSubtitlePenalty : 0,
+        maxRowEdge,
+        localMaxTileSwapLast: rawPackedSwap & 0xff,
+        localMaxTileSwapPending: (rawPackedSwap >> 8) & 0xff
       }
 
       if (edgeEnergy < this.minTextEdgeEnergy || nonSubtitlePenalty > 0) {

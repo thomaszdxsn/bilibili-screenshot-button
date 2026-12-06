@@ -2291,6 +2291,8 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-amber-pill,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream-group,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) [data-role="clip-toggle-engine-btn"],
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) [data-role="clip-loop-btn"],
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-film-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-seg-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
@@ -2324,6 +2326,85 @@ textarea:focus-visible,
   flex: 1 0 100%;
   padding: 4px 8px;
   gap: 3px;
+}
+
+/* R4-P2-5: Ultra-narrow + ultra-short fullscreen micro ribbon (e.g. 295x235):
+   strictly <= 56px total height across max 2 crisp rows while keeping A-B summary,
+   Dock, Expand, Close, Preview, and Save clip (MP4) 100% visible & hit-testable! */
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) {
+  padding: 3px 6px;
+  gap: 2px 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title > svg,
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title-text {
+  display: none;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-head {
+  flex: 1 1 100%;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-height: 20px;
+  min-width: 0;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-micro-range-pill {
+  display: block;
+  flex: 0 1 auto;
+  font-size: 9.5px;
+  padding: 1px 4px;
+  line-height: 1.25;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-head-right {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-link-btn {
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 1px 2px;
+  white-space: nowrap;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) [data-role="clip-close-btn"] {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-actions {
+  flex: 1 1 100%;
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-actions .bs-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.2;
+  min-height: 21px;
+  white-space: nowrap;
 }
 
 .bs-clip-bar.bs-clip-micro .bs-film-well {
@@ -2743,6 +2824,23 @@ textarea:focus-visible,
   font-size: 12px;
 }
 
+.bs-clip-compliance-card .bs-clip-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bs-clip-compliance-card .bs-clip-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.bs-clip-compliance-card [data-role="clip-close-btn"] {
+  flex-shrink: 0;
+}
+
 .bs-compliance-banner {
   display: flex;
   align-items: flex-start;
@@ -2754,6 +2852,14 @@ textarea:focus-visible,
   color: var(--bs-amber);
   font-size: 12px;
   line-height: 1.5;
+  min-width: 0;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.bs-compliance-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .bs-clip-details {
