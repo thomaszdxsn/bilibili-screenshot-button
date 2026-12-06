@@ -249,7 +249,11 @@ async function initPopup(): Promise<void> {
     const loaded = await loadSettingsWithStatus(240)
     settings = loaded.fromStorage
       ? loaded.settings
-      : { ...loaded.settings, themeMode: readCachedThemeMode() }
+      : {
+          ...loaded.settings,
+          themeMode: readCachedThemeMode(),
+          languageMode: readCachedLanguageMode()
+        }
     windowThemeLocked = !loaded.fromStorage
   }
 
@@ -287,9 +291,13 @@ async function initPopup(): Promise<void> {
   ) as HTMLInputElement
   const subStyleEl = document.getElementById("subtitleRenderStyle") as HTMLSelectElement
 
-  const applyToDom = (s: BiliShotSettings, syncThemeCache = true) => {
+  const applyToDom = (
+    s: BiliShotSettings,
+    syncThemeCache = true,
+    syncLanguageCache = syncThemeCache
+  ) => {
     setLanguageMode(s.languageMode)
-    if (syncThemeCache) {
+    if (syncLanguageCache) {
       writeCachedLanguageMode(s.languageMode)
     }
     applyLocalizedStaticCopy(true)
@@ -304,7 +312,7 @@ async function initPopup(): Promise<void> {
     updateDynamicPreview(s)
   }
 
-  applyToDom(settings, !windowThemeLocked)
+  applyToDom(settings, !windowThemeLocked, !windowThemeLocked)
 
   // P2-R5-2: Maintain authoritative `confirmedSettings` separately from optimistic UI display `settings`.
   // Rollbacks ALWAYS restore from `confirmedSettings`, never from an earlier unconfirmed optimistic click!
@@ -327,6 +335,7 @@ async function initPopup(): Promise<void> {
   subscribeSettings((live, changedKeys) => {
     if (changedKeys.length === 0) return
     let changedTheme = false
+    let changedLanguage = false
     const nextConfirmed = { ...confirmedSettings }
     const nextDisplay = { ...settings }
 
@@ -334,6 +343,9 @@ async function initPopup(): Promise<void> {
       ;(nextConfirmed as Record<string, unknown>)[k] = live[k]
       if (k === "themeMode") {
         changedTheme = true
+      }
+      if (k === "languageMode") {
+        changedLanguage = true
       }
       // Only update display if no newer local write is still in-flight for this field
       if (!inFlightByField.has(k)) {
@@ -343,6 +355,7 @@ async function initPopup(): Promise<void> {
 
     confirmedSettings = nextConfirmed
     liveSyncCount += 1
+    const shouldSyncLanguageCache = changedLanguage && !inFlightByField.has("languageMode")
     if (windowThemeLocked) {
       if (changedTheme) {
         windowThemeLocked = false
@@ -355,13 +368,13 @@ async function initPopup(): Promise<void> {
         nextDisplay.themeMode = settings.themeMode
       }
       settings = nextDisplay
-      applyToDom(settings, changedTheme)
+      applyToDom(settings, changedTheme, shouldSyncLanguageCache)
       syncSaveStateDataset()
       return
     }
 
     settings = nextDisplay
-    applyToDom(settings, changedTheme)
+    applyToDom(settings, changedTheme, shouldSyncLanguageCache)
     syncSaveStateDataset()
   })
 
@@ -409,7 +422,7 @@ async function initPopup(): Promise<void> {
 
     // Immediate visual feedback while strict per-field write runs, WITHOUT touching confirmedSettings or cache
     settings = { ...settings, ...patch }
-    applyToDom(settings, false)
+    applyToDom(settings, false, false)
 
     try {
       // P1-R5-1 & P1-R4-1: Strict per-field isolated write — NEVER clobbers unrelated preferences!
@@ -448,7 +461,7 @@ async function initPopup(): Promise<void> {
       }
 
       settings = nextDisplay
-      applyToDom(settings, patch.themeMode !== undefined)
+      applyToDom(settings, patch.themeMode !== undefined, patch.languageMode !== undefined)
       setStatusPill(t("已保存", "Saved", getUiLocale()), false, true)
     } catch {
       // P2-R5-2: Roll back ONLY fields where this failed op was the latest in-flight intent,
@@ -463,7 +476,7 @@ async function initPopup(): Promise<void> {
       settings = rolled
       saveFailureCount += 1
       syncSaveStateDataset()
-      applyToDom(settings, false)
+      applyToDom(settings, false, false)
       // Persistent error state — NEVER auto-reverts to green "Auto-saved"!
       setStatusPill(t("保存失败，请重试", "Could not save", getUiLocale()), true, false)
     }

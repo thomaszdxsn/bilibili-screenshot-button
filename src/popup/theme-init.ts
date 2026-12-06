@@ -12,6 +12,7 @@ import {
   normalizeSettings,
   resolveSettingsFromStorageRecord,
   type BiliShotSettings,
+  type LanguageMode,
   type RecordedStorageEvent,
   type ThemeMode
 } from "../shared/settings"
@@ -62,6 +63,23 @@ function getLatestExplicitV2ThemeFromEvents(
       resolved = null
     } else {
       resolved = normalizeSettings({ themeMode: nextVal as ThemeMode }).themeMode
+    }
+  }
+  return resolved
+}
+
+function getLatestExplicitV2LanguageFromEvents(
+  events: ReadonlyArray<RecordedStorageEvent>
+): LanguageMode | null {
+  const v2LangKey = getSettingFieldStorageKey("languageMode")
+  let resolved: LanguageMode | null = null
+  for (const ev of events) {
+    if (!Object.prototype.hasOwnProperty.call(ev.changes, v2LangKey)) continue
+    const nextVal = ev.changes[v2LangKey].newValue
+    if (nextVal === undefined) {
+      resolved = null
+    } else {
+      resolved = normalizeSettings({ languageMode: nextVal as LanguageMode }).languageMode
     }
   }
   return resolved
@@ -180,8 +198,10 @@ function getLatestExplicitV2ThemeFromEvents(
   try {
     const params = new URLSearchParams(window.location.search)
     const paramLang = params.get("lang")
-    if (paramLang === "zh" || paramLang === "en" || paramLang === "system") {
-      setLanguageMode(paramLang)
+    const explicitLang: LanguageMode | undefined =
+      paramLang === "zh" || paramLang === "en" || paramLang === "system" ? paramLang : undefined
+    if (explicitLang) {
+      setLanguageMode(explicitLang)
     }
     const paramTheme = params.get("theme")
     const explicit: EffectiveTheme | undefined =
@@ -190,7 +210,11 @@ function getLatestExplicitV2ThemeFromEvents(
     if (explicit) {
       applyDocumentTheme(explicit, document, explicit)
       settleLateRawRecord(null)
-      settle({ ...DEFAULT_SETTINGS, themeMode: explicit }, "explicit", explicit)
+      settle(
+        { ...DEFAULT_SETTINGS, themeMode: explicit, languageMode: explicitLang ?? cachedLang },
+        "explicit",
+        explicit
+      )
       return
     }
 
@@ -222,9 +246,19 @@ function getLatestExplicitV2ThemeFromEvents(
           handle.userTouchedTheme = true
           writeCachedThemeMode(earlyExplicitV2Theme)
         }
+        const earlyExplicitV2Lang = getLatestExplicitV2LanguageFromEvents(earlyEvents)
+        const revealLang = earlyExplicitV2Lang ?? cachedLang
+        if (earlyExplicitV2Lang) {
+          writeCachedLanguageMode(earlyExplicitV2Lang)
+        }
+        setLanguageMode(revealLang)
         applyDocumentTheme(revealMode, document)
         reveal()
-        settle({ ...DEFAULT_SETTINGS, themeMode: revealMode }, "timeout", revealMode)
+        settle(
+          { ...DEFAULT_SETTINGS, themeMode: revealMode, languageMode: revealLang },
+          "timeout",
+          revealMode
+        )
       }, 240)
 
       chrome.storage.local
@@ -277,22 +311,37 @@ function getLatestExplicitV2ThemeFromEvents(
           handle.lateSettled = true
           settleLateRawRecord(null)
           if (!settled) {
+            setLanguageMode(cachedLang)
             applyDocumentTheme(cachedMode, document)
             reveal()
-            settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
+            settle(
+              { ...DEFAULT_SETTINGS, themeMode: cachedMode, languageMode: cachedLang },
+              "cache-fallback",
+              cachedMode
+            )
           }
         })
     } else {
       handle.lateSettled = true
       settleLateRawRecord(null)
-      settle({ ...DEFAULT_SETTINGS, themeMode: cachedMode }, "cache-fallback", cachedMode)
+      settle(
+        { ...DEFAULT_SETTINGS, themeMode: cachedMode, languageMode: cachedLang },
+        "cache-fallback",
+        cachedMode
+      )
     }
   } catch {
     const fallback = readCachedThemeMode()
+    const fallbackLang = readCachedLanguageMode()
+    setLanguageMode(fallbackLang)
     applyDocumentTheme(fallback, document)
     document.documentElement.style.visibility = ""
     handle.lateSettled = true
     settleLateRawRecord(null)
-    settle({ ...DEFAULT_SETTINGS, themeMode: fallback }, "cache-fallback", fallback)
+    settle(
+      { ...DEFAULT_SETTINGS, themeMode: fallback, languageMode: fallbackLang },
+      "cache-fallback",
+      fallback
+    )
   }
 })()

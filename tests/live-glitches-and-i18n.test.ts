@@ -86,6 +86,29 @@ function createMockPort() {
   }
 }
 
+async function waitForPageReady(
+  evalInPage: <R>(expr: string) => Promise<R>,
+  readyExpr = "true",
+  timeoutMs = 15_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  let lastErr = ""
+  while (Date.now() < deadline) {
+    try {
+      const ready = await evalInPage<boolean>(
+        `(() => window.location.href !== "about:blank" && document.readyState === "complete" && Boolean(${readyExpr}))()`
+      )
+      if (ready) return
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err)
+    }
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  throw new Error(
+    `Timed out waiting for page ready (${readyExpr})${lastErr ? `: ${lastErr}` : ""}`
+  )
+}
+
 async function runChromeHarness<T>(
   chromePath: string,
   url: string,
@@ -93,7 +116,8 @@ async function runChromeHarness<T>(
     evalInPage: <R>(expr: string) => Promise<R>,
     sendCdp: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>
   ) => Promise<T>,
-  extraArgs: string[] = []
+  extraArgs: string[] = [],
+  readyExpr = "true"
 ): Promise<T> {
   const userData = mkdtempSync(join(tmpdir(), "bilishot-live-glitch-e2e-"))
   const proc = spawn(
@@ -174,11 +198,6 @@ async function runChromeHarness<T>(
     })) as { sessionId: string }
     const sid = attached.sessionId
 
-    await sendCdp("Page.enable", {}, sid)
-    await sendCdp("Runtime.enable", {}, sid)
-    await sendCdp("Page.navigate", { url }, sid)
-    await new Promise((r) => setTimeout(r, 450))
-
     const evalInPage = async <R,>(expression: string): Promise<R> => {
       const res = (await sendCdp(
         "Runtime.evaluate",
@@ -192,6 +211,11 @@ async function runChromeHarness<T>(
       }
       return res.result?.value as R
     }
+
+    await sendCdp("Page.enable", {}, sid)
+    await sendCdp("Runtime.enable", {}, sid)
+    await sendCdp("Page.navigate", { url }, sid)
+    await waitForPageReady(evalInPage, readyExpr)
 
     return await fn(evalInPage, (m, p) => sendCdp(m, p, sid))
   } finally {
@@ -413,6 +437,62 @@ describe("Item 3: CDN mirror ranking, failover, multi-quality extraction & accur
     const failedFetchErr = toFriendlyClipError(new TypeError("Failed to fetch"), "en")
     expect(failedFetchErr.summary.toLowerCase()).toContain("try again")
     expect(hasChinese(failedFetchErr.summary)).toBe(false)
+  })
+
+  it("N-5: unregisters active abort controllers with the same leaseId key on CANCEL and port disconnect", async () => {
+    const mirrorUrl = "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s"
+    const registered: string[] = []
+    const unregistered: string[] = []
+
+    const mock = createMockPort()
+    attachClipFetchPortHandler(mock.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: () => ({ allowedUrls: new Set([mirrorUrl]) }),
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {},
+      registerActiveAbort: (leaseId) => {
+        registered.push(leaseId)
+      },
+      unregisterActiveAbort: (leaseId) => {
+        unregistered.push(leaseId)
+      },
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"))
+          })
+        })
+    })
+
+    mock.sendFromClient({ type: "START_JOB", jobId: "j_lease", grantId: "gr_lease" })
+    mock.sendFromClient({
+      type: "FETCH_RANGE",
+      jobId: "j_lease",
+      requestId: "r_cancel",
+      url: mirrorUrl,
+      start: 0,
+      end: 63
+    })
+    mock.sendFromClient({
+      type: "FETCH_RANGE",
+      jobId: "j_lease",
+      requestId: "r_disc",
+      url: mirrorUrl,
+      start: 64,
+      end: 127
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+    expect(registered).toEqual(["j_lease:r_cancel", "j_lease:r_disc"])
+
+    mock.sendFromClient({ type: "CANCEL", requestId: "r_cancel" })
+    expect(unregistered).toContain("j_lease:r_cancel")
+    expect(unregistered).not.toContain("r_cancel")
+
+    mock.port.disconnect()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(unregistered).toContain("j_lease:r_disc")
+    expect(unregistered).not.toContain("r_disc")
   })
 })
 
@@ -835,7 +915,9 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
               }
             };
           })()`)
-        }
+        },
+        [],
+        "Boolean(window.__BiliShotTest)"
       )
 
       // 1) Onboarding dot must be a true 7x7 circle (ratio ~1.0), NEVER squashed!
@@ -973,17 +1055,6 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
       const popupUrl = `chrome-extension://${extId}/popup.html`
       const permUrl = `chrome-extension://${extId}/permission.html?req=test1&canRecord=1`
 
-      const openAndAttach = async (url: string) => {
-        const created = (await sendCdp("Target.createTarget", { url })) as { targetId: string }
-        const att = (await sendCdp("Target.attachToTarget", {
-          targetId: created.targetId,
-          flatten: true
-        })) as { sessionId: string }
-        await sendCdp("Runtime.enable", {}, att.sessionId)
-        await new Promise((r) => setTimeout(r, 400))
-        return att.sessionId
-      }
-
       const evalSid = async <R,>(sid: string, expression: string): Promise<R> => {
         const res = (await sendCdp(
           "Runtime.evaluate",
@@ -998,8 +1069,22 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
         return res.result?.value as R
       }
 
-      const popupSid = await openAndAttach(popupUrl)
-      const permSid = await openAndAttach(permUrl)
+      const openAndAttach = async (url: string, readyExpr: string) => {
+        const created = (await sendCdp("Target.createTarget", { url })) as { targetId: string }
+        const att = (await sendCdp("Target.attachToTarget", {
+          targetId: created.targetId,
+          flatten: true
+        })) as { sessionId: string }
+        await sendCdp("Runtime.enable", {}, att.sessionId)
+        await waitForPageReady(
+          (expr) => evalSid(att.sessionId, expr),
+          `window.location.href.startsWith("chrome-extension://") && (${readyExpr})`
+        )
+        return att.sessionId
+      }
+
+      const popupSid = await openAndAttach(popupUrl, 'document.documentElement.dataset.popupReady === "1"')
+      const permSid = await openAndAttach(permUrl, 'Boolean(document.getElementById("permTitle")?.textContent)')
 
       // 1) Click English in popup -> verify English with zero Chinese leakage (excluding 简体中文 button itself)
       //    AND live propagation to open permission.html!
@@ -1059,7 +1144,7 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
       expect(permZh.title).toContain("开启公开片段快速保存")
 
       // 3) Open a brand-new popup tab -> verifies persistence across reload/reopen without resetting to en-US!
-      const popupSid2 = await openAndAttach(popupUrl)
+      const popupSid2 = await openAndAttach(popupUrl, 'document.documentElement.dataset.popupReady === "1"')
       const persistedZh = await evalSid<{ lang: string; heading: string; zhActive: boolean }>(
         popupSid2,
         `({
@@ -1338,7 +1423,9 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
               emptyAutoClose
             };
           })()`)
-        }
+        },
+        [],
+        "Boolean(window.__StitchCloseTest)"
       )
 
       expect(res.enLabels.capClose).toContain("Close and clear")
@@ -1384,4 +1471,693 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
       server.close()
     }
   }, 35_000)
+
+  it("N-1/N-2/N-3 E2E: live ClipBar validation/cancel/error i18n, inline settings Auto focus + Esc return, and auto-CC confirm pause + focus fallback", async () => {
+    const chromePath = findChromeBinary()
+    if (!chromePath) throw new Error("Chrome binary required for E2E regression test")
+
+    const bundleResult = await esbuild.build({
+      stdin: {
+        contents: `
+          import { BiliShotPlayerController } from "./src/content/player/player-controller";
+          import { StitchWorkbenchController } from "./src/ui/stitch-drawer/stitch-controller";
+          import { ClipBarController } from "./src/ui/clip-bar/clip-controller";
+          import { ClipPortError } from "./src/core/clipper/dash-clipper";
+          import { OVERLAY_SHADOW_CSS } from "./src/content/player/overlay-styles";
+          import { setLanguageMode, getUiLocale } from "./src/shared/i18n";
+          window.__Pr7PolishTest = {
+            BiliShotPlayerController,
+            StitchWorkbenchController,
+            ClipBarController,
+            ClipPortError,
+            OVERLAY_SHADOW_CSS,
+            setLanguageMode,
+            getUiLocale
+          };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      write: false,
+      format: "iife",
+      target: "chrome111"
+    })
+    const harnessJs = bundleResult.outputFiles[0].text
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      body { margin: 0; background: #121013; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+      .bpx-player-container { position: relative; width: 960px; height: 540px; margin: 20px auto; background: #1e1e1e; overflow: hidden; }
+      .bpx-player-video-wrap video { width: 100%; height: 100%; display: block; }
+      .bpx-player-control-bottom { position: absolute; left: 0; right: 0; bottom: 0; height: 42px; display: flex; align-items: center; justify-content: flex-end; padding: 0 12px; }
+      .bpx-player-control-bottom-right { display: flex; align-items: center; gap: 10px; }
+      .bpx-player-ctrl-btn { height: 22px; display: inline-flex; align-items: center; color: #fff; font-size: 12px; }
+      .bpx-player-subtitle-panel-text { position: absolute; bottom: 60px; left: 50%; transform: translateX(-50%); color: #fff; font-size: 16px; }
+    </style></head><body>
+      <div class="bpx-player-container" id="player-box">
+        <div class="bpx-player-video-wrap"><video id="v"></video></div>
+        <div class="bpx-player-subtitle-panel-text" id="cc-line">Line 1</div>
+        <div class="bpx-player-control-bottom">
+          <div class="bpx-player-control-bottom-right">
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-quality">1080P 高清</div>
+            <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume">Vol</div>
+          </div>
+        </div>
+      </div>
+      <script>${harnessJs}</script>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const addr = server.address() as { port: number }
+
+    try {
+      const res = await runChromeHarness(
+        chromePath,
+        `http://127.0.0.1:${addr.port}/video/BV1ezkhzKECA/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            n1: {
+              verifyErrEn: string
+              verifyErrZh: string
+              draftErrAfterSwitchZh: string
+              draftErrRetranslatedEn: string
+              cancelToastZh: string
+              noticeErrZh: string
+              noticeErrEn: string
+            }
+            n2: {
+              focusedGroup: string | null
+              focusedVal: string | null
+              themeGroupExists: boolean
+              langGroupExists: boolean
+              modalClosedAfterEsc: boolean
+              focusReturnedToChevron: boolean
+            }
+            n3: {
+              framesDuringConfirm: number
+              originalBadgeBtnConnectedBeforeRefresh: boolean
+              originalBadgeBtnConnectedAfterRefresh: boolean
+              focusedRoleAfterCompactEsc: string | null
+              focusedConnectedAfterCompactEsc: boolean
+              focusedRoleAfterCapsuleEsc: string | null
+              focusedConnectedAfterCapsuleEsc: boolean
+            }
+          }>(`(async () => {
+            const {
+              BiliShotPlayerController,
+              StitchWorkbenchController,
+              ClipBarController,
+              ClipPortError,
+              OVERLAY_SHADOW_CSS,
+              setLanguageMode
+            } = window.__Pr7PolishTest;
+
+            const store = {
+              bilishot_setting_v2_themeMode: "system",
+              bilishot_setting_v2_languageMode: "zh",
+              bilishot_setting_v2_onboardingTipSeen: true
+            };
+            const listeners = new Set();
+            window.chrome = {
+              i18n: { getUILanguage: () => "en-US" },
+              storage: {
+                local: {
+                  get: async (keys) => {
+                    const out = {};
+                    for (const k of (Array.isArray(keys) ? keys : [keys])) {
+                      if (k in store) out[k] = store[k];
+                    }
+                    return out;
+                  },
+                  set: async (items) => {
+                    const changes = {};
+                    for (const [k, v] of Object.entries(items)) {
+                      changes[k] = { oldValue: store[k], newValue: v };
+                      store[k] = v;
+                    }
+                    for (const fn of listeners) fn(changes, "local");
+                  }
+                },
+                onChanged: {
+                  addListener: (fn) => listeners.add(fn),
+                  removeListener: (fn) => listeners.delete(fn)
+                }
+              }
+            };
+
+            const playerBox = document.getElementById("player-box");
+            const v = document.getElementById("v");
+            Object.defineProperty(v, "videoWidth", { value: 1280, configurable: true });
+            Object.defineProperty(v, "videoHeight", { value: 720, configurable: true });
+            Object.defineProperty(v, "readyState", { value: 4, configurable: true });
+            Object.defineProperty(v, "duration", { value: 600, configurable: true });
+            Object.defineProperty(v, "currentTime", { value: 45, writable: true, configurable: true });
+            Object.defineProperty(v, "paused", { value: false, writable: true, configurable: true });
+            Object.defineProperty(v, "ended", { value: false, writable: true, configurable: true });
+
+            // ---- N-2: Inline settings modal Auto focus + Esc returns to chevronBtnEl ----
+            const player = new BiliShotPlayerController();
+            await player.init();
+            const chevronBtn = document.querySelector(".bpx-player-ctrl-bilishot-more");
+            chevronBtn.focus();
+            player.openInlineSettingsModal();
+            const host = document.getElementById("bilishot-overlay-host");
+            const shadow = host.shadowRoot;
+
+            const themeGroup = shadow.querySelector('[data-setting-group="themeMode"]');
+            const langGroup = shadow.querySelector('[data-setting-group="languageMode"]');
+            const langAutoBtn = shadow.querySelector('[data-setting-group="languageMode"] button[role="radio"][data-val="system"]');
+            langAutoBtn.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            const activeAfterAuto = shadow.activeElement;
+            const focusedGroup = activeAfterAuto?.closest?.("[data-setting-group]")?.dataset.settingGroup || null;
+            const focusedVal = activeAfterAuto?.dataset?.val || null;
+
+            const modalBackdrop = shadow.querySelector(".bs-modal-backdrop");
+            modalBackdrop.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            const modalClosedAfterEsc = !shadow.querySelector(".bs-settings-modal");
+            const focusReturnedToChevron = document.activeElement === chevronBtn;
+            player.destroy();
+
+            // ---- N-1: ClipBar open during live locale switch ----
+            setLanguageMode("en");
+            const clipHost = document.createElement("div");
+            clipHost.setAttribute("data-theme", "light");
+            clipHost.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:99;";
+            const clipShadow = clipHost.attachShadow({ mode: "open" });
+            const st1 = document.createElement("style");
+            st1.textContent = OVERLAY_SHADOW_CSS;
+            clipShadow.appendChild(st1);
+            playerBox.appendChild(clipHost);
+
+            const toasts = [];
+            let verifyShouldFail = true;
+            let dashMode = "hang";
+            const clipCtrl = new ClipBarController({
+              getVideo: () => v,
+              getMediaSnapshot: () => ({
+                videoEl: v,
+                videoSrc: "blob:https://www.bilibili.com/demo",
+                href: "https://www.bilibili.com/video/BV1ezkhzKECA/",
+                videoKey: "/video/BV1ezkhzKECA/",
+                bvid: "BV1ezkhzKECA",
+                routeGeneration: 0
+              }),
+              getOverlayRoot: () => clipShadow,
+              isDrmDetected: () => false,
+              showToast: (msg) => {
+                toasts.push(msg);
+              },
+              checkPermissions: async () => ({ granted: true }),
+              verifyPublicMedia: async () => {
+                if (verifyShouldFail) {
+                  return { ok: false, reasonCode: "TIMEOUT", reason: "timed out" };
+                }
+                return {
+                  ok: true,
+                  grantId: "gr_n1",
+                  bvid: "BV1ezkhzKECA",
+                  cid: 44188,
+                  authoritativeDurationSec: 600,
+                  isPublicUgc: true,
+                  hasDash: true,
+                  rawHadAudio: true,
+                  playInfo: {
+                    pageUrl: "https://www.bilibili.com/video/BV1ezkhzKECA/",
+                    bvid: "BV1ezkhzKECA",
+                    cid: 44188,
+                    routeGeneration: 0,
+                    durationSec: 600,
+                    isDrm: false,
+                    capturedAt: Date.now(),
+                    dash: {
+                      durationSec: 600,
+                      rawHadAudio: true,
+                      acceptQualities: [32],
+                      video: [
+                        { id: 32, baseUrl: "https://upos-sz-mirrorcoso1.bilivideo.com/v480.m4s", codecs: "avc1.64001f", mimeType: "video/mp4", width: 852, height: 480, qualityLabel: "480P" }
+                      ],
+                      audio: [
+                        { id: 30280, baseUrl: "https://upos-sz-estgoss.bilivideo.com/a.m4s", codecs: "mp4a.40.2", mimeType: "audio/mp4" }
+                      ]
+                    }
+                  }
+                };
+              },
+              clipDash: async (p) => {
+                if (dashMode === "hang") {
+                  return await new Promise((_res, rej) => {
+                    p.signal.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")));
+                  });
+                }
+                throw new ClipPortError("too large", "SIZE_LIMIT_EXCEEDED");
+              },
+              downloadClip: () => {}
+            });
+            clipCtrl.getComplianceStatus = () => ({ allowed: true, category: "public-ugc" });
+
+            clipCtrl.show();
+            await new Promise((r) => setTimeout(r, 30));
+            const verifyErrEn = clipShadow.querySelector(".bs-clip-status .bs-clip-err")?.textContent || "";
+
+            // Switch to ZH while open -> existing verificationError re-translates immediately!
+            setLanguageMode("zh");
+            clipCtrl.refreshLocale();
+            const verifyErrZh = clipShadow.querySelector(".bs-clip-status .bs-clip-err")?.textContent || "";
+
+            // Succeed verification, then type invalid time while open after switching EN -> ZH
+            verifyShouldFail = false;
+            await clipCtrl.verifyCurrentMediaNow();
+            const startInput = clipShadow.getElementById("bs-clip-start");
+            startInput.value = "99:99";
+            startInput.dispatchEvent(new Event("input", { bubbles: true }));
+            startInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            const draftErrAfterSwitchZh = clipShadow.querySelector(".bs-inline-field-err")?.textContent || "";
+
+            // Switch back to EN while draft error is displayed -> re-translates in place!
+            setLanguageMode("en");
+            clipCtrl.refreshLocale();
+            const draftErrRetranslatedEn = clipShadow.querySelector(".bs-inline-field-err")?.textContent || "";
+
+            // Fix input, start export, switch to ZH mid-export, click Cancel -> Cancel Toast must be ZH!
+            startInput.value = "00:10";
+            startInput.dispatchEvent(new Event("input", { bubbles: true }));
+            startInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            toasts.length = 0;
+            const exportPromise = clipCtrl.exportClip(false);
+            await new Promise((r) => setTimeout(r, 30));
+            setLanguageMode("zh");
+            clipCtrl.refreshLocale();
+            const cancelBtn = clipShadow.querySelector(".bs-clip-actions .danger-ghost");
+            cancelBtn.click();
+            await exportPromise;
+            const cancelToastZh = toasts[0] || "";
+
+            // Trigger SIZE_LIMIT_EXCEEDED notice in ZH, then switch to EN -> notice re-translates!
+            dashMode = "size-err";
+            await clipCtrl.exportClip(false);
+            const noticeErrZh = clipShadow.querySelector(".bs-clip-fallback span")?.textContent || "";
+            setLanguageMode("en");
+            clipCtrl.refreshLocale();
+            const noticeErrEn = clipShadow.querySelector(".bs-clip-fallback span")?.textContent || "";
+
+            clipCtrl.destroy();
+            clipHost.remove();
+
+            // ---- N-3: Auto-capture pauses during confirm modal & disconnected returnFocusEl falls back by role ----
+            setLanguageMode("en");
+            const stHost = document.createElement("div");
+            stHost.setAttribute("data-theme", "light");
+            stHost.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:99;";
+            const stShadow = stHost.attachShadow({ mode: "open" });
+            const st2 = document.createElement("style");
+            st2.textContent = OVERLAY_SHADOW_CSS;
+            stShadow.appendChild(st2);
+            playerBox.appendChild(stHost);
+
+            const makeCanvas = () => {
+              const c = document.createElement("canvas");
+              c.width = 320;
+              c.height = 180;
+              return c;
+            };
+
+            const stitch = new StitchWorkbenchController({
+              getVideo: () => v,
+              getOverlayRoot: () => stShadow,
+              getSettings: () => ({
+                defaultAction: "save",
+                defaultFormat: "png",
+                jpegQuality: 90,
+                filenameTemplate: "{title}_{time}",
+                shortcutsEnabled: true,
+                includeExternalSubtitle: false,
+                subtitleRenderStyle: "outline",
+                stitchSubtitleHeightPct: 18,
+                stitchBottomOffsetPct: 0,
+                onboardingTipSeen: true,
+                themeMode: "light",
+                languageMode: "en"
+              }),
+              showToast: () => {}
+            });
+
+            stitch.frames = [1, 2].map((i) => ({
+              id: "f_" + i,
+              canvas: makeCanvas(),
+              width: 320,
+              height: 180,
+              timestampSec: 10 * i,
+              isMain: i === 1,
+              hidden: false,
+              subtitleText: "Line " + i,
+              subtitleEnabled: true,
+              customCrop: null
+            }));
+            stitch.sourceVideoKey = "/video/BV1ezkhzKECA/";
+            stitch.userCollapsed = true;
+            document.getElementById("cc-line").textContent = "Line 2";
+            stitch.startAutoCapture();
+
+            const origCompactCloseBtn = stShadow.querySelector('[data-role="compact-close-btn"]');
+            origCompactCloseBtn.click();
+            // Subtitle changes while confirm modal is open + wait past 220ms interval
+            document.getElementById("cc-line").textContent = "Line 3 brand new subtitle";
+            stitch.pollAutoCcTick();
+            await new Promise((r) => setTimeout(r, 300));
+            const framesDuringConfirm = stitch.getFrameCount();
+            const originalBadgeBtnConnectedBeforeRefresh = origCompactCloseBtn.isConnected;
+
+            // External locale switch rebuilds badge behind confirm modal -> origCompactCloseBtn disconnects
+            setLanguageMode("zh");
+            stitch.refreshLocale();
+            const originalBadgeBtnConnectedAfterRefresh = origCompactCloseBtn.isConnected;
+
+            stShadow.querySelector('[data-role="clear-confirm-backdrop"]').dispatchEvent(
+              new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+            );
+            const focusedAfterCompactEsc = stShadow.activeElement;
+            const focusedRoleAfterCompactEsc = focusedAfterCompactEsc?.dataset?.role || null;
+            const focusedConnectedAfterCompactEsc = Boolean(focusedAfterCompactEsc?.isConnected);
+
+            // Also verify expanded capsule stitch-close-btn fallback after locale refresh
+            stitch.openOrStart();
+            const origCapCloseBtn = stShadow.querySelector('[data-role="stitch-close-btn"]');
+            origCapCloseBtn.click();
+            setLanguageMode("en");
+            stitch.refreshLocale();
+            stShadow.querySelector('[data-role="clear-confirm-backdrop"]').dispatchEvent(
+              new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+            );
+            const focusedAfterCapsuleEsc = stShadow.activeElement;
+            const focusedRoleAfterCapsuleEsc = focusedAfterCapsuleEsc?.dataset?.role || null;
+            const focusedConnectedAfterCapsuleEsc = Boolean(focusedAfterCapsuleEsc?.isConnected);
+
+            stitch.destroy();
+            stHost.remove();
+
+            return {
+              n1: {
+                verifyErrEn,
+                verifyErrZh,
+                draftErrAfterSwitchZh,
+                draftErrRetranslatedEn,
+                cancelToastZh,
+                noticeErrZh,
+                noticeErrEn
+              },
+              n2: {
+                focusedGroup,
+                focusedVal,
+                themeGroupExists: Boolean(themeGroup),
+                langGroupExists: Boolean(langGroup),
+                modalClosedAfterEsc,
+                focusReturnedToChevron
+              },
+              n3: {
+                framesDuringConfirm,
+                originalBadgeBtnConnectedBeforeRefresh,
+                originalBadgeBtnConnectedAfterRefresh,
+                focusedRoleAfterCompactEsc,
+                focusedConnectedAfterCompactEsc,
+                focusedRoleAfterCapsuleEsc,
+                focusedConnectedAfterCapsuleEsc
+              }
+            };
+          })()`)
+        },
+        [],
+        "Boolean(window.__Pr7PolishTest)"
+      )
+
+      // N-1 assertions
+      expect(/[\u4e00-\u9fff]/.test(res.n1.verifyErrEn)).toBe(false)
+      expect(res.n1.verifyErrEn.length).toBeGreaterThan(0)
+      expect(/[\u4e00-\u9fff]/.test(res.n1.verifyErrZh)).toBe(true)
+      expect(res.n1.draftErrAfterSwitchZh).toContain("请填写视频以内的时间")
+      expect(res.n1.draftErrRetranslatedEn).toContain("Enter valid time")
+      expect(/[\u4e00-\u9fff]/.test(res.n1.draftErrRetranslatedEn)).toBe(false)
+      expect(res.n1.cancelToastZh).toBe("已取消保存片段")
+      expect(/[\u4e00-\u9fff]/.test(res.n1.noticeErrZh)).toBe(true)
+      expect(res.n1.noticeErrEn.toLowerCase()).toContain("too large")
+      expect(/[\u4e00-\u9fff]/.test(res.n1.noticeErrEn)).toBe(false)
+
+      // N-2 assertions
+      expect(res.n2.themeGroupExists).toBe(true)
+      expect(res.n2.langGroupExists).toBe(true)
+      expect(res.n2.focusedGroup).toBe("languageMode")
+      expect(res.n2.focusedVal).toBe("system")
+      expect(res.n2.modalClosedAfterEsc).toBe(true)
+      expect(res.n2.focusReturnedToChevron).toBe(true)
+
+      // N-3 assertions
+      expect(res.n3.framesDuringConfirm).toBe(2)
+      expect(res.n3.originalBadgeBtnConnectedBeforeRefresh).toBe(true)
+      expect(res.n3.originalBadgeBtnConnectedAfterRefresh).toBe(false)
+      expect(res.n3.focusedRoleAfterCompactEsc).toBe("compact-close-btn")
+      expect(res.n3.focusedConnectedAfterCompactEsc).toBe(true)
+      expect(res.n3.focusedRoleAfterCapsuleEsc).toBe("stitch-close-btn")
+      expect(res.n3.focusedConnectedAfterCapsuleEsc).toBe(true)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("N-4 E2E: theme-init.ts preserves cachedLang on 240ms timeout/error & popup.ts syncs language cache on language-only onChanged without breaking theme lock", async () => {
+    const chromePath = findChromeBinary()
+    if (!chromePath) throw new Error("Chrome binary required for E2E regression test")
+
+    const [themeInitBuild, popupBuild] = await Promise.all([
+      esbuild.build({
+        entryPoints: [resolve(ROOT, "src/popup/theme-init.ts")],
+        bundle: true,
+        write: false,
+        format: "iife",
+        target: "chrome111"
+      }),
+      esbuild.build({
+        entryPoints: [resolve(ROOT, "src/popup/popup.ts")],
+        bundle: true,
+        write: false,
+        format: "iife",
+        target: "chrome111"
+      })
+    ])
+    const themeInitJs = themeInitBuild.outputFiles[0].text
+    const popupJs = popupBuild.outputFiles[0].text
+    const popupHtmlRaw = readFileSync(resolve(ROOT, "src/popup/popup.html"), "utf8")
+    const popupBodyMatch = popupHtmlRaw.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
+    const popupBodyClean = (popupBodyMatch?.[1] ?? "").replace(/<script[^>]*><\/script>/gi, "")
+
+    const buildPopupHarnessPage = (mode: "timeout" | "error" | "hydrated") => `<!doctype html>
+      <html><head><meta charset="utf-8"><script>
+        localStorage.setItem("bilishot_theme_mode_v1", "${mode === "hydrated" ? "light" : "dark"}");
+        localStorage.setItem("bilishot_language_mode_cache_v1", "${mode === "hydrated" ? "en" : "zh"}");
+        const __listeners = new Set();
+        const __store = {
+          bilishot_setting_v2_themeMode: "${mode === "hydrated" ? "light" : "light"}",
+          bilishot_setting_v2_languageMode: "${mode === "hydrated" ? "en" : "zh"}"
+        };
+        window.__emitStorageChange = (changes) => {
+          for (const [k, c] of Object.entries(changes)) {
+            if ("newValue" in c) __store[k] = c.newValue;
+          }
+          for (const fn of __listeners) fn(changes, "local");
+        };
+        window.__slowGetResolvers = [];
+        window.__resolveSlowGets = () => {
+          const batch = window.__slowGetResolvers.splice(0);
+          for (const fn of batch) fn();
+        };
+        window.chrome = {
+          i18n: { getUILanguage: () => "en-US" },
+          storage: {
+            local: {
+              get: (keys) => {
+                if ("${mode}" === "timeout") {
+                  return new Promise((resolve) => {
+                    window.__slowGetResolvers.push(() => {
+                      const out = {};
+                      for (const k of (Array.isArray(keys) ? keys : [keys])) {
+                        if (k in __store) out[k] = __store[k];
+                      }
+                      resolve(out);
+                    });
+                  });
+                }
+                if ("${mode}" === "error") {
+                  return Promise.reject(new Error("storage offline"));
+                }
+                const out = {};
+                for (const k of (Array.isArray(keys) ? keys : [keys])) {
+                  if (k in __store) out[k] = __store[k];
+                }
+                return Promise.resolve(out);
+              },
+              set: async (items) => {
+                const changes = {};
+                for (const [k, v] of Object.entries(items)) {
+                  changes[k] = { oldValue: __store[k], newValue: v };
+                  __store[k] = v;
+                }
+                for (const fn of __listeners) fn(changes, "local");
+              }
+            },
+            onChanged: {
+              addListener: (fn) => __listeners.add(fn),
+              removeListener: (fn) => __listeners.delete(fn)
+            }
+          }
+        };
+      </script>
+      <script>${themeInitJs}</script>
+      </head><body>
+      ${popupBodyClean}
+      <script>${popupJs}</script>
+      </body></html>`
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1")
+      const mode = (url.searchParams.get("mode") as "timeout" | "error" | "hydrated") || "timeout"
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(buildPopupHarnessPage(mode))
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const addr = server.address() as { port: number }
+
+    try {
+      // 1) Timeout fallback preserves cachedLang = "zh", then language-only onChanged updates cache to "en" without breaking theme lock!
+      const timeoutRes = await runChromeHarness(
+        chromePath,
+        `http://127.0.0.1:${addr.port}/popup?mode=timeout`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            bootSource: string
+            bootLang: string
+            langAfterTimeout: string
+            cachedLangAfterTimeout: string | null
+            themeAfterTimeout: string | null
+            langAfterOnChanged: string
+            headingAfterOnChanged: string
+            cachedLangAfterOnChanged: string | null
+            themeAfterOnChanged: string | null
+            cachedThemeAfterOnChanged: string | null
+          }>(`(async () => {
+            const boot = await window.__bilishotBootstrap.ready;
+            const langAfterTimeout = document.documentElement.lang;
+            const cachedLangAfterTimeout = localStorage.getItem("bilishot_language_mode_cache_v1");
+            const themeAfterTimeout = document.documentElement.getAttribute("data-theme");
+
+            // Simulate Bilibili inline modal changing ONLY languageMode to "en"
+            // while this timed-out window still has windowThemeLocked = true,
+            // then allow the late initial storage.get() to settle and linearize!
+            window.__emitStorageChange({
+              bilishot_setting_v2_languageMode: { oldValue: "zh", newValue: "en" }
+            });
+            window.__resolveSlowGets();
+            await new Promise((r) => setTimeout(r, 60));
+
+            return {
+              bootSource: boot.source,
+              bootLang: boot.settings.languageMode,
+              langAfterTimeout,
+              cachedLangAfterTimeout,
+              themeAfterTimeout,
+              langAfterOnChanged: document.documentElement.lang,
+              headingAfterOnChanged: document.getElementById("guideHeading")?.textContent || "",
+              cachedLangAfterOnChanged: localStorage.getItem("bilishot_language_mode_cache_v1"),
+              themeAfterOnChanged: document.documentElement.getAttribute("data-theme"),
+              cachedThemeAfterOnChanged: localStorage.getItem("bilishot_theme_mode_v1")
+            };
+          })()`)
+        },
+        [],
+        'document.documentElement.dataset.popupReady === "1"'
+      )
+
+      expect(timeoutRes.bootSource).toBe("timeout")
+      expect(timeoutRes.bootLang).toBe("zh")
+      expect(timeoutRes.langAfterTimeout).toBe("zh-CN")
+      expect(timeoutRes.cachedLangAfterTimeout).toBe("zh")
+      expect(timeoutRes.themeAfterTimeout).toBe("dark")
+      expect(timeoutRes.langAfterOnChanged).toBe("en")
+      expect(timeoutRes.headingAfterOnChanged).toBe("Quick Start")
+      expect(timeoutRes.cachedLangAfterOnChanged).toBe("en")
+      expect(timeoutRes.themeAfterOnChanged).toBe("dark")
+      expect(timeoutRes.cachedThemeAfterOnChanged).toBe("light")
+
+      // 2) Storage rejection cache-fallback preserves cachedLang = "zh"
+      const errorRes = await runChromeHarness(
+        chromePath,
+        `http://127.0.0.1:${addr.port}/popup?mode=error`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            bootSource: string
+            bootLang: string
+            docLang: string
+            cachedLang: string | null
+          }>(`(async () => {
+            const boot = await window.__bilishotBootstrap.ready;
+            return {
+              bootSource: boot.source,
+              bootLang: boot.settings.languageMode,
+              docLang: document.documentElement.lang,
+              cachedLang: localStorage.getItem("bilishot_language_mode_cache_v1")
+            };
+          })()`)
+        },
+        [],
+        'document.documentElement.dataset.popupReady === "1"'
+      )
+
+      expect(errorRes.bootSource).toBe("cache-fallback")
+      expect(errorRes.bootLang).toBe("zh")
+      expect(errorRes.docLang).toBe("zh-CN")
+      expect(errorRes.cachedLang).toBe("zh")
+
+      // 3) Normal hydrated popup: language-only onChanged updates localStorage language cache while leaving theme cache untouched
+      const hydratedRes = await runChromeHarness(
+        chromePath,
+        `http://127.0.0.1:${addr.port}/popup?mode=hydrated`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            cachedLangBefore: string | null
+            cachedLangAfter: string | null
+            docLangAfter: string
+            headingAfter: string
+            cachedThemeAfter: string | null
+          }>(`(async () => {
+            await window.__bilishotBootstrap.ready;
+            const cachedLangBefore = localStorage.getItem("bilishot_language_mode_cache_v1");
+            window.__emitStorageChange({
+              bilishot_setting_v2_languageMode: { oldValue: "en", newValue: "zh" }
+            });
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              cachedLangBefore,
+              cachedLangAfter: localStorage.getItem("bilishot_language_mode_cache_v1"),
+              docLangAfter: document.documentElement.lang,
+              headingAfter: document.getElementById("guideHeading")?.textContent || "",
+              cachedThemeAfter: localStorage.getItem("bilishot_theme_mode_v1")
+            };
+          })()`)
+        },
+        [],
+        'document.documentElement.dataset.popupReady === "1"'
+      )
+
+      expect(hydratedRes.cachedLangBefore).toBe("en")
+      expect(hydratedRes.cachedLangAfter).toBe("zh")
+      expect(hydratedRes.docLangAfter).toBe("zh-CN")
+      expect(hydratedRes.headingAfter).toBe("快速上手")
+      expect(hydratedRes.cachedThemeAfter).toBe("light")
+    } finally {
+      server.close()
+    }
+  }, 45_000)
 })

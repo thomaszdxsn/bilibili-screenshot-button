@@ -75,7 +75,7 @@ export function attachClipFetchPortHandler(
   port: MinimalPort,
   deps: ClipPortHandlerDeps
 ): void {
-  const activeRequests = new Map<string, AbortController>()
+  const activeRequests = new Map<string, { controller: AbortController; leaseId: string }>()
   let activeJob: ActiveJobState | null = null
   let startJobPending: Promise<void> | null = null
   let startJobFailure: StartJobFailure | null = null
@@ -92,9 +92,9 @@ export function attachClipFetchPortHandler(
 
   port.onDisconnect.addListener(() => {
     portDisconnected = true
-    for (const [reqId, ctrl] of activeRequests.entries()) {
-      ctrl.abort()
-      deps.unregisterActiveAbort(reqId)
+    for (const { controller, leaseId } of activeRequests.values()) {
+      controller.abort()
+      deps.unregisterActiveAbort(leaseId)
     }
     activeRequests.clear()
   })
@@ -204,11 +204,11 @@ export function attachClipFetchPortHandler(
     }
 
     if (msg.type === "CANCEL" && typeof msg.requestId === "string") {
-      const ctrl = activeRequests.get(msg.requestId)
-      if (ctrl) {
-        ctrl.abort()
+      const entry = activeRequests.get(msg.requestId)
+      if (entry) {
+        entry.controller.abort()
         activeRequests.delete(msg.requestId)
-        deps.unregisterActiveAbort(msg.requestId)
+        deps.unregisterActiveAbort(entry.leaseId)
       }
       return
     }
@@ -309,7 +309,7 @@ export function attachClipFetchPortHandler(
 
         const userAbortCtrl = new AbortController()
         const leaseId = `${activeJob.jobId}:${requestId}`
-        activeRequests.set(requestId, userAbortCtrl)
+        activeRequests.set(requestId, { controller: userAbortCtrl, leaseId })
         deps.registerActiveAbort(leaseId, userAbortCtrl)
 
         void (async () => {
