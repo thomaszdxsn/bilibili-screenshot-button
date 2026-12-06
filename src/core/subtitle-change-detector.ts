@@ -1,7 +1,15 @@
 export const SUBTITLE_SAMPLE_WIDTH = 64
 export const SUBTITLE_SAMPLE_HEIGHT = 16
 export const SUBTITLE_SAMPLE_COUNT = SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT
+export const SUBTITLE_FINE_SAMPLE_WIDTH = SUBTITLE_SAMPLE_WIDTH * 2
+export const SUBTITLE_FINE_SAMPLE_HEIGHT = SUBTITLE_SAMPLE_HEIGHT * 2
+export const SUBTITLE_FINE_SAMPLE_COUNT =
+  SUBTITLE_FINE_SAMPLE_WIDTH * SUBTITLE_FINE_SAMPLE_HEIGHT
 export const WEBGPU_STATS_BYTE_LENGTH = 32
+
+const GLYPH_MIN_ACTIVE_CELLS = 36
+const GLYPH_SAME_CUE_DICE_THRESHOLD = 0.65
+const GLYPH_STEADY_PEND_DICE_THRESHOLD = 0.72
 
 export interface LumaDiffMetrics {
   /** Mean Absolute Difference across pixels (0..255) */
@@ -414,6 +422,95 @@ export function computeSubtitleStripBounds(
 export interface SampledVideoBands {
   subtitleLuma: Uint8Array
   upperLuma: Uint8Array | null
+  fineLuma?: Uint8Array | null
+}
+
+/**
+ * Extracts a ternary foreground glyph + dark-outline mask (`128x32` default) to separate
+ * spatially pinned burned-in CJK characters from moving background textures behind them (`R3-P2-5`):
+ * - `1`: bright glyph stroke core (`luma >= 185` paired with local dark outline `minL <= 95`, `luma - minL >= 95`)
+ * - `2`: dark glyph outline (`luma <= 80` paired with local bright glyph core `maxL >= 185`, `maxL - luma >= 105`)
+ * - `0`: background (smooth highlights, fruit flesh, wood grain, hands, game terrain)
+ */
+export function buildSubtitleGlyphMask(
+  luma: Uint8Array,
+  width = SUBTITLE_FINE_SAMPLE_WIDTH,
+  height = SUBTITLE_FINE_SAMPLE_HEIGHT
+): Uint8Array {
+  const total = Math.max(0, width * height)
+  const out = new Uint8Array(total)
+  if (width < 16 || height < 8 || luma.length < total) {
+    return out
+  }
+  const dxMax = width >= 96 ? 2 : 1
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * width
+    for (let x = dxMax; x < width - dxMax; x++) {
+      const l = luma[rowOff + x]
+      if (l > 80 && l < 185) continue
+      let minL = 255
+      let maxL = 0
+      for (let dy = -1; dy <= 1; dy++) {
+        const rs = (y + dy) * width
+        for (let dx = -dxMax; dx <= dxMax; dx++) {
+          const v = luma[rs + x + dx]
+          if (v < minL) minL = v
+          if (v > maxL) maxL = v
+        }
+      }
+      if (l >= 185 && minL <= 95 && l - minL >= 95) {
+        out[rowOff + x] = 1
+      } else if (l <= 80 && maxL >= 185 && maxL - l >= 105) {
+        out[rowOff + x] = 2
+      }
+    }
+  }
+  return out
+}
+
+export interface GlyphMaskSimilarity {
+  dice: number
+  activeA: number
+  activeB: number
+  matched: number
+}
+
+/**
+ * Computes exact ternary Sørensen–Dice overlap (`1` vs `1` and `2` vs `2`) inside the central
+ * subtitle interior (`y in [4..27], x in [12..115]` at `128x32`), matching `SUBTITLE_DIFF_WGSL`.
+ */
+export function computeGlyphMaskDice(
+  maskA: Uint8Array,
+  maskB: Uint8Array,
+  width = SUBTITLE_FINE_SAMPLE_WIDTH,
+  height = SUBTITLE_FINE_SAMPLE_HEIGHT
+): GlyphMaskSimilarity {
+  const total = width * height
+  if (width < 16 || height < 8 || maskA.length < total || maskB.length < total) {
+    return { dice: 0, activeA: 0, activeB: 0, matched: 0 }
+  }
+  const xPad = Math.max(1, Math.floor((width * 12) / 128))
+  const yPad = Math.max(1, Math.floor((height * 4) / 32))
+  let activeA = 0
+  let activeB = 0
+  let matched = 0
+  for (let y = yPad; y < height - yPad; y++) {
+    const rs = y * width
+    for (let x = xPad; x < width - xPad; x++) {
+      const a = maskA[rs + x]
+      const b = maskB[rs + x]
+      if (a !== 0) activeA++
+      if (b !== 0) activeB++
+      if (a !== 0 && a === b) matched++
+    }
+  }
+  const denom = activeA + activeB
+  return {
+    dice: denom > 0 ? (2 * matched) / denom : 0,
+    activeA,
+    activeB,
+    matched
+  }
 }
 
 // Calibrated scale factors mapping raw 4-row center-band stroke MAD (`13.8` change / `7.8` settle) to option defaults (`12.0` / `5.5`)
@@ -439,10 +536,16 @@ export class SubtitleChangeDetector {
   private lastCapturedLuma: Uint8Array | null = null
   private lastCapturedStroke: Uint8Array | null = null
   private lastCapturedUpperLuma: Uint8Array | null = null
+  private lastCapturedGlyphMask: Uint8Array | null = null
+  private lastCapturedGlyphW = 0
+  private lastCapturedGlyphH = 0
   private lastCaptureTimeMs = -Infinity
   private pendingLuma: Uint8Array | null = null
   private pendingStroke: Uint8Array | null = null
   private pendingUpperLuma: Uint8Array | null = null
+  private pendingGlyphMask: Uint8Array | null = null
+  private pendingGlyphW = 0
+  private pendingGlyphH = 0
   private pendingSinceMs = 0
 
   constructor(options: SubtitleChangeDetectorOptions = {}) {
@@ -459,18 +562,48 @@ export class SubtitleChangeDetector {
     this.lastCapturedLuma = null
     this.lastCapturedStroke = null
     this.lastCapturedUpperLuma = null
+    this.lastCapturedGlyphMask = null
+    this.lastCapturedGlyphW = 0
+    this.lastCapturedGlyphH = 0
     this.lastCaptureTimeMs = -Infinity
-    this.pendingLuma = null
-    this.pendingStroke = null
-    this.pendingUpperLuma = null
-    this.pendingSinceMs = 0
+    this.clearPending()
   }
 
   public clearPending(): void {
     this.pendingLuma = null
     this.pendingStroke = null
     this.pendingUpperLuma = null
+    this.pendingGlyphMask = null
+    this.pendingGlyphW = 0
+    this.pendingGlyphH = 0
     this.pendingSinceMs = 0
+  }
+
+  private extractFineGlyphMask(
+    luma: Uint8Array,
+    width: number,
+    height: number,
+    fineLuma: Uint8Array | null
+  ): { mask: Uint8Array; w: number; h: number } | null {
+    if (fineLuma && fineLuma.length >= SUBTITLE_FINE_SAMPLE_COUNT) {
+      return {
+        mask: buildSubtitleGlyphMask(
+          fineLuma,
+          SUBTITLE_FINE_SAMPLE_WIDTH,
+          SUBTITLE_FINE_SAMPLE_HEIGHT
+        ),
+        w: SUBTITLE_FINE_SAMPLE_WIDTH,
+        h: SUBTITLE_FINE_SAMPLE_HEIGHT
+      }
+    }
+    if (width >= 96 && height >= 24 && luma.length >= width * height) {
+      return {
+        mask: buildSubtitleGlyphMask(luma, width, height),
+        w: width,
+        h: height
+      }
+    }
+    return null
   }
 
   public seedCapturedFrame(
@@ -478,16 +611,18 @@ export class SubtitleChangeDetector {
     nowMs: number,
     upperLuma: Uint8Array | null = null,
     width = SUBTITLE_SAMPLE_WIDTH,
-    height = SUBTITLE_SAMPLE_HEIGHT
+    height = SUBTITLE_SAMPLE_HEIGHT,
+    fineLuma: Uint8Array | null = null
   ): void {
     this.lastCapturedLuma = new Uint8Array(luma)
     this.lastCapturedStroke = buildSubtitleStrokeMap(luma, width, height)
     this.lastCapturedUpperLuma = upperLuma ? new Uint8Array(upperLuma) : null
+    const glyphInfo = this.extractFineGlyphMask(luma, width, height, fineLuma)
+    this.lastCapturedGlyphMask = glyphInfo ? glyphInfo.mask : null
+    this.lastCapturedGlyphW = glyphInfo ? glyphInfo.w : 0
+    this.lastCapturedGlyphH = glyphInfo ? glyphInfo.h : 0
     this.lastCaptureTimeMs = nowMs
-    this.pendingLuma = null
-    this.pendingStroke = null
-    this.pendingUpperLuma = null
-    this.pendingSinceMs = 0
+    this.clearPending()
   }
 
   public evaluate(
@@ -495,7 +630,8 @@ export class SubtitleChangeDetector {
     nowMs: number,
     width = SUBTITLE_SAMPLE_WIDTH,
     height = SUBTITLE_SAMPLE_HEIGHT,
-    currentUpperLuma: Uint8Array | null = null
+    currentUpperLuma: Uint8Array | null = null,
+    fineLuma: Uint8Array | null = null
   ): AutoCaptureDecision {
     const geom = analyzeSubtitleStripGeometry(currentLuma, width, height)
     if (geom.edgeEnergy < this.minTextEdgeEnergy || !geom.isSubtitleLike) {
@@ -507,8 +643,33 @@ export class SubtitleChangeDetector {
     const curStroke = useSmallFallback
       ? currentLuma
       : buildSubtitleStrokeMap(currentLuma, width, height)
+    const curGlyphInfo = useSmallFallback
+      ? null
+      : this.extractFineGlyphMask(currentLuma, width, height, fineLuma)
 
     if (this.lastCapturedLuma && this.lastCapturedStroke) {
+      if (
+        curGlyphInfo &&
+        this.lastCapturedGlyphMask &&
+        this.lastCapturedGlyphW === curGlyphInfo.w &&
+        this.lastCapturedGlyphH === curGlyphInfo.h
+      ) {
+        const gs = computeGlyphMaskDice(
+          curGlyphInfo.mask,
+          this.lastCapturedGlyphMask,
+          curGlyphInfo.w,
+          curGlyphInfo.h
+        )
+        if (
+          gs.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
+          gs.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
+          gs.dice >= GLYPH_SAME_CUE_DICE_THRESHOLD
+        ) {
+          this.clearPending()
+          return "idle"
+        }
+      }
+
       const diffFromLast = useSmallFallback
         ? computeLumaDiff(currentLuma, this.lastCapturedLuma, this.pixelDeltaThreshold)
         : computeSubtitleBandStrokeDiff(
@@ -547,6 +708,9 @@ export class SubtitleChangeDetector {
       this.pendingLuma = new Uint8Array(currentLuma)
       this.pendingStroke = new Uint8Array(curStroke)
       this.pendingUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
+      this.pendingGlyphMask = curGlyphInfo ? curGlyphInfo.mask : null
+      this.pendingGlyphW = curGlyphInfo ? curGlyphInfo.w : 0
+      this.pendingGlyphH = curGlyphInfo ? curGlyphInfo.h : 0
       this.pendingSinceMs = nowMs
       return "pending"
     }
@@ -564,10 +728,31 @@ export class SubtitleChangeDetector {
     const scaledPendMad = useSmallFallback
       ? diffFromPending.mad
       : diffFromPending.mad * STROKE_MAD_TO_SETTLE_SCALE
-    if (scaledPendMad > this.settleMadThreshold) {
+    let steadyGlyphPend = false
+    if (
+      curGlyphInfo &&
+      this.pendingGlyphMask &&
+      this.pendingGlyphW === curGlyphInfo.w &&
+      this.pendingGlyphH === curGlyphInfo.h
+    ) {
+      const gp = computeGlyphMaskDice(
+        curGlyphInfo.mask,
+        this.pendingGlyphMask,
+        curGlyphInfo.w,
+        curGlyphInfo.h
+      )
+      steadyGlyphPend =
+        gp.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
+        gp.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
+        gp.dice >= GLYPH_STEADY_PEND_DICE_THRESHOLD
+    }
+    if (!steadyGlyphPend && scaledPendMad > this.settleMadThreshold) {
       this.pendingLuma = new Uint8Array(currentLuma)
       this.pendingStroke = new Uint8Array(curStroke)
       this.pendingUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
+      this.pendingGlyphMask = curGlyphInfo ? curGlyphInfo.mask : null
+      this.pendingGlyphW = curGlyphInfo ? curGlyphInfo.w : 0
+      this.pendingGlyphH = curGlyphInfo ? curGlyphInfo.h : 0
       this.pendingSinceMs = nowMs
       return "pending"
     }
@@ -579,6 +764,9 @@ export class SubtitleChangeDetector {
       this.lastCapturedLuma = new Uint8Array(currentLuma)
       this.lastCapturedStroke = new Uint8Array(curStroke)
       this.lastCapturedUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
+      this.lastCapturedGlyphMask = curGlyphInfo ? curGlyphInfo.mask : null
+      this.lastCapturedGlyphW = curGlyphInfo ? curGlyphInfo.w : 0
+      this.lastCapturedGlyphH = curGlyphInfo ? curGlyphInfo.h : 0
       this.lastCaptureTimeMs = nowMs
       this.clearPending()
       return "capture"
@@ -712,33 +900,63 @@ struct StatsOut {
 @group(0) @binding(4) var<storage, read> pendingPacked: array<u32, 1024>;
 @group(0) @binding(5) var<storage, read_write> statsOut: StatsOut;
 
-var<workgroup> sharedSub: array<f32, 1024>;
-var<workgroup> sharedStroke: array<f32, 1024>;
+var<workgroup> wgLuma128Packed: array<u32, 1024>;
+var<workgroup> sharedPacked64: array<u32, 1024>;
 var<workgroup> wgAbsLast: array<f32, 256>;
 var<workgroup> wgChgLast: array<f32, 256>;
 var<workgroup> wgAbsPend: array<f32, 256>;
 var<workgroup> wgBandCnt: array<f32, 256>;
+var<workgroup> wgMatchPend: array<f32, 256>;
 var<workgroup> wgRowEdge: array<f32, 16>;
 var<workgroup> wgRowBright: array<f32, 16>;
 var<workgroup> wgBestBandY: u32;
+var<workgroup> wgSameGlyphLast: u32;
+var<workgroup> wgSteadyGlyphPend: u32;
 var<workgroup> wgEdgeEnergy: f32;
 var<workgroup> wgMaxRow: f32;
 var<workgroup> wgBgRowEdge: f32;
 var<workgroup> wgProminence: f32;
 var<workgroup> wgPenalty: f32;
 
-fn sampleBoxLuma(tw: u32, th: u32, gx: u32, gy: u32, yBase: u32, bandH: u32) -> f32 {
-  let sx0 = min(tw - 1u, ((gx * 2u) * tw + tw / 2u) / 128u);
-  let sx1 = min(tw - 1u, ((gx * 2u + 1u) * tw + tw / 2u) / 128u);
-  let sy0 = min(th - 1u, yBase + min(bandH - 1u, ((gy * 2u) * bandH + bandH / 2u) / 32u));
-  let sy1 = min(th - 1u, yBase + min(bandH - 1u, ((gy * 2u + 1u) * bandH + bandH / 2u) / 32u));
+fn samplePointLuma128(tw: u32, th: u32, gx128: u32, gy128: u32, yBase: u32, bandH: u32) -> u32 {
+  let sx = min(tw - 1u, (gx128 * tw + tw / 2u) / 128u);
+  let sy = min(th - 1u, yBase + min(bandH - 1u, (gy128 * bandH + bandH / 2u) / 32u));
+  let c = textureLoad(srcTex, vec2<i32>(i32(sx), i32(sy)), 0);
+  let luma = clamp(round((0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) * 255.0), 0.0, 255.0);
+  return u32(luma);
+}
 
-  let c00 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy0)), 0);
-  let c10 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy0)), 0);
-  let c01 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy1)), 0);
-  let c11 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy1)), 0);
-  let avg = (c00 + c10 + c01 + c11) * 0.25;
-  return clamp(round((0.2126 * avg.r + 0.7152 * avg.g + 0.0722 * avg.b) * 255.0), 0.0, 255.0);
+fn readLuma128(gx128: u32, gy128: u32) -> u32 {
+  let idx128 = gy128 * 128u + gx128;
+  return (wgLuma128Packed[idx128 >> 2u] >> ((idx128 & 3u) * 8u)) & 255u;
+}
+
+fn classifyGlyph128(gx128: u32, gy128: u32) -> u32 {
+  if (gy128 < 1u || gy128 >= 31u || gx128 < 2u || gx128 >= 126u) {
+    return 0u;
+  }
+  let l = readLuma128(gx128, gy128);
+  if (l > 80u && l < 185u) {
+    return 0u;
+  }
+  var minL: u32 = 255u;
+  var maxL: u32 = 0u;
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    let ny = u32(i32(gy128) + dy);
+    for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
+      let nx = u32(i32(gx128) + dx);
+      let v = readLuma128(nx, ny);
+      minL = min(minL, v);
+      maxL = max(maxL, v);
+    }
+  }
+  if (l >= 185u && minL <= 95u && (l - minL) >= 95u) {
+    return 1u;
+  }
+  if (l <= 80u && maxL >= 185u && (maxL - l) >= 105u) {
+    return 2u;
+  }
+  return 0u;
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -747,42 +965,86 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   let th = max(1u, params.texHeight);
   let subH = max(1u, params.subHeight);
 
+  // Stage 1: Sample 128x32 fine luma grid into 4KB packed workgroup SRAM
+  for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+    let pIdx = tid + k * 256u;
+    var packed4: u32 = 0u;
+    for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+      let idx128 = pIdx * 4u + j;
+      let gx128 = idx128 % 128u;
+      let gy128 = idx128 / 128u;
+      let l = samplePointLuma128(tw, th, gx128, gy128, params.subYOffset, subH);
+      packed4 = packed4 | ((l & 255u) << (j * 8u));
+    }
+    wgLuma128Packed[pIdx] = packed4;
+  }
+  workgroupBarrier();
+
+  // Stage 2: Downsample 2x2 box luma to 64x16 (bits 0..7) + pack 4x 2-bit 128x32 ternary glyph codes (bits 16..23)
   for (var k: u32 = 0u; k < 4u; k = k + 1u) {
     let idx = tid + k * 256u;
     let gx = idx % 64u;
     let gy = idx / 64u;
-    sharedSub[idx] = sampleBoxLuma(tw, th, gx, gy, params.subYOffset, subH);
+    let l00 = readLuma128(gx * 2u, gy * 2u);
+    let l10 = readLuma128(gx * 2u + 1u, gy * 2u);
+    let l01 = readLuma128(gx * 2u, gy * 2u + 1u);
+    let l11 = readLuma128(gx * 2u + 1u, gy * 2u + 1u);
+    let subU = (l00 + l10 + l01 + l11 + 2u) >> 2u;
+    let g0 = classifyGlyph128(gx * 2u, gy * 2u);
+    let g1 = classifyGlyph128(gx * 2u + 1u, gy * 2u);
+    let g2 = classifyGlyph128(gx * 2u, gy * 2u + 1u);
+    let g3 = classifyGlyph128(gx * 2u + 1u, gy * 2u + 1u);
+    let gBits = g0 | (g1 << 2u) | (g2 << 4u) | (g3 << 6u);
+    sharedPacked64[idx] = (subU & 255u) | (gBits << 16u);
   }
   workgroupBarrier();
 
+  // Stage 3: Read-only pass on sharedPacked64 to compute signed horizontal strokeVal (bits 8..15) + row edges
+  var p0: u32 = 0u;
+  var p1: u32 = 0u;
+  var p2: u32 = 0u;
+  var p3: u32 = 0u;
   for (var k: u32 = 0u; k < 4u; k = k + 1u) {
     let idx = tid + k * 256u;
     let gx = idx % 64u;
-    let subLuma = sharedSub[idx];
+    let basePacked = sharedPacked64[idx];
+    let subLuma = f32(basePacked & 255u);
     var strokeVal: f32 = 128.0;
     if (gx > 0u) {
-      let d = subLuma - sharedSub[idx - 1u];
+      let prevLuma = f32(sharedPacked64[idx - 1u] & 255u);
+      let d = subLuma - prevLuma;
       if (abs(d) >= 16.0) {
         strokeVal = 128.0 + clamp(d, -120.0, 120.0);
       }
     }
-    sharedStroke[idx] = strokeVal;
-    curPacked[idx] = (u32(subLuma) & 255u) | ((u32(strokeVal) & 255u) << 8u);
+    let finalPacked = basePacked | ((u32(strokeVal) & 255u) << 8u);
+    curPacked[idx] = finalPacked;
+    if (k == 0u) {
+      p0 = finalPacked;
+    } else if (k == 1u) {
+      p1 = finalPacked;
+    } else if (k == 2u) {
+      p2 = finalPacked;
+    } else {
+      p3 = finalPacked;
+    }
   }
 
   if (tid < 16u) {
     let rowBase = tid * 64u;
     var rAbs: f32 = 0.0;
     var rBright: f32 = 0.0;
-    if (sharedSub[rowBase] >= 200.0) {
+    let firstVal = f32(sharedPacked64[rowBase] & 255u);
+    if (firstVal >= 200.0) {
       rBright = rBright + 1.0;
     }
     for (var x: u32 = 1u; x < 64u; x = x + 1u) {
-      let cur = sharedSub[rowBase + x];
+      let cur = f32(sharedPacked64[rowBase + x] & 255u);
+      let prev = f32(sharedPacked64[rowBase + x - 1u] & 255u);
       if (cur >= 200.0) {
         rBright = rBright + 1.0;
       }
-      rAbs = rAbs + abs(cur - sharedSub[rowBase + x - 1u]);
+      rAbs = rAbs + abs(cur - prev);
     }
     wgRowEdge[tid] = rAbs / 63.0;
     wgRowBright[tid] = rBright;
@@ -836,7 +1098,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     for (var cx: u32 = 1u; cx < 64u; cx = cx + 1u) {
       var colHasSharp: bool = false;
       for (var cy: u32 = y0; cy <= y1; cy = cy + 1u) {
-        let d = sharedSub[cy * 64u + cx] - sharedSub[cy * 64u + cx - 1u];
+        let curSub = f32(sharedPacked64[cy * 64u + cx] & 255u);
+        let prevSub = f32(sharedPacked64[cy * 64u + cx - 1u] & 255u);
+        let d = curSub - prevSub;
         if (d >= 18.0) {
           totPos = totPos + 1u;
           colHasSharp = true;
@@ -897,10 +1161,107 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   }
   workgroupBarrier();
 
+  let smallTex = tw < 16u || subH < 8u;
+
+  // Stage 4: Parallel 128x32 ternary glyph Sørensen–Dice reduction vs lastPacked & pendingPacked (R3-P2-5)
+  var gActCur: f32 = 0.0;
+  var gActLast: f32 = 0.0;
+  var gMatchLast: f32 = 0.0;
+  var gActPend: f32 = 0.0;
+  var gMatchPend: f32 = 0.0;
+
+  for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+    let idx = tid + k * 256u;
+    let gx = idx % 64u;
+    let gy = idx / 64u;
+    let cp = select(select(p0, p1, k == 1u), select(p2, p3, k == 3u), k >= 2u);
+    let lp = select(0u, lastPacked[idx], params.hasLast != 0u);
+    let pp = select(0u, pendingPacked[idx], params.hasPending != 0u);
+    for (var sIdx: u32 = 0u; sIdx < 4u; sIdx = sIdx + 1u) {
+      let gx128 = gx * 2u + (sIdx & 1u);
+      let gy128 = gy * 2u + (sIdx >> 1u);
+      if (gy128 >= 4u && gy128 < 28u && gx128 >= 12u && gx128 < 116u) {
+        let shift = 16u + sIdx * 2u;
+        let cCode = (cp >> shift) & 3u;
+        if (cCode != 0u) {
+          gActCur = gActCur + 1.0;
+        }
+        if (params.hasLast != 0u) {
+          let lCode = (lp >> shift) & 3u;
+          if (lCode != 0u) {
+            gActLast = gActLast + 1.0;
+            if (cCode == lCode) {
+              gMatchLast = gMatchLast + 1.0;
+            }
+          }
+        }
+        if (params.hasPending != 0u) {
+          let pCode = (pp >> shift) & 3u;
+          if (pCode != 0u) {
+            gActPend = gActPend + 1.0;
+            if (cCode == pCode) {
+              gMatchPend = gMatchPend + 1.0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  wgAbsLast[tid] = gActCur;
+  wgChgLast[tid] = gActLast;
+  wgAbsPend[tid] = gMatchLast;
+  wgBandCnt[tid] = gActPend;
+  wgMatchPend[tid] = gMatchPend;
+  workgroupBarrier();
+
+  var gStride: u32 = 128u;
+  loop {
+    if (tid < gStride) {
+      wgAbsLast[tid] = wgAbsLast[tid] + wgAbsLast[tid + gStride];
+      wgChgLast[tid] = wgChgLast[tid] + wgChgLast[tid + gStride];
+      wgAbsPend[tid] = wgAbsPend[tid] + wgAbsPend[tid + gStride];
+      wgBandCnt[tid] = wgBandCnt[tid] + wgBandCnt[tid + gStride];
+      wgMatchPend[tid] = wgMatchPend[tid] + wgMatchPend[tid + gStride];
+    }
+    workgroupBarrier();
+    if (gStride == 1u) {
+      break;
+    }
+    gStride = gStride >> 1u;
+  }
+
+  if (tid == 0u) {
+    let actCur = wgAbsLast[0];
+    let actLast = wgChgLast[0];
+    let matchLast = wgAbsPend[0];
+    let actPend = wgBandCnt[0];
+    let matchPend = wgMatchPend[0];
+    wgSameGlyphLast = select(
+      0u,
+      1u,
+      !smallTex &&
+        params.hasLast != 0u &&
+        actCur >= 36.0 &&
+        actLast >= 36.0 &&
+        (2.0 * matchLast) >= 0.65 * (actCur + actLast)
+    );
+    wgSteadyGlyphPend = select(
+      0u,
+      1u,
+      !smallTex &&
+        params.hasPending != 0u &&
+        actCur >= 36.0 &&
+        actPend >= 36.0 &&
+        (2.0 * matchPend) >= 0.72 * (actCur + actPend)
+    );
+  }
+  workgroupBarrier();
+
+  // Stage 5: Parallel 64x16 stroke-band difference reduction
   let bestY = wgBestBandY;
   let bandY0 = bestY;
   let bandY1 = min(15u, bestY + 3u);
-  let smallTex = tw < 16u || subH < 8u;
 
   var aLast: f32 = 0.0;
   var cLast: f32 = 0.0;
@@ -913,7 +1274,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let gy = idx / 64u;
     if (smallTex || (gy >= bandY0 && gy <= bandY1 && gx >= 8u && gx < 56u)) {
       bCnt = bCnt + 1.0;
-      let curVal = select(sharedStroke[idx], sharedSub[idx], smallTex);
+      let cp = select(select(p0, p1, k == 1u), select(p2, p3, k == 3u), k >= 2u);
+      let curSub = f32(cp & 255u);
+      let curStroke = f32((cp >> 8u) & 255u);
+      let curVal = select(curStroke, curSub, smallTex);
       if (params.hasLast != 0u) {
         let lp = lastPacked[idx];
         let lastVal = select(f32((lp >> 8u) & 255u), f32(lp & 255u), smallTex);
@@ -957,10 +1321,14 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let rawMadLast = wgAbsLast[0] / denom;
     let madScale = select(12.0 / 13.8, 1.0, smallTex);
     let pendScale = select(5.5 / 7.8, 1.0, smallTex);
+    let scaledMadLast = rawMadLast * madScale;
+    let chgLast = wgChgLast[0] / denom;
+    let scaledPendMad = (wgAbsPend[0] / denom) * pendScale;
+
     statsOut.edgeEnergy = wgEdgeEnergy;
-    statsOut.madFromLast = rawMadLast * madScale;
-    statsOut.changedRatioFromLast = wgChgLast[0] / denom;
-    statsOut.madFromPending = (wgAbsPend[0] / denom) * pendScale;
+    statsOut.madFromLast = select(scaledMadLast, 0.0, wgSameGlyphLast != 0u);
+    statsOut.changedRatioFromLast = select(chgLast, 0.0, wgSameGlyphLast != 0u);
+    statsOut.madFromPending = select(scaledPendMad, min(scaledPendMad, 2.0), wgSteadyGlyphPend != 0u);
     statsOut.upperMadFromLast = wgBgRowEdge;
     statsOut.upperMadFromPending = wgProminence;
     statsOut.nonSubtitlePenalty = wgPenalty;
@@ -1673,7 +2041,8 @@ export class VideoSubtitleSampler {
       const rgba = ctx.getImageData(0, 0, w2, h2).data
       return {
         upperLuma: null,
-        subtitleLuma: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
+        subtitleLuma: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0),
+        fineLuma: rgbaToGrayscaleLuma(rgba, w2, h2)
       }
     }
 
@@ -1802,7 +2171,14 @@ export class AdaptiveSubtitleChangeDetector {
     if (this.destroyed) return
     const bands = this.cpuSampler.sampleBands(video)
     if (bands) {
-      this.cpuDetector.seedCapturedFrame(bands.subtitleLuma, nowMs, bands.upperLuma)
+      this.cpuDetector.seedCapturedFrame(
+        bands.subtitleLuma,
+        nowMs,
+        bands.upperLuma,
+        SUBTITLE_SAMPLE_WIDTH,
+        SUBTITLE_SAMPLE_HEIGHT,
+        bands.fineLuma ?? null
+      )
     }
     if (!this.gpuDetector.isUnavailableOrLost() && !this.gpuDetector.isBusy()) {
       const seeded = await this.gpuDetector.seedCapturedFrame(video, nowMs)
@@ -1841,7 +2217,10 @@ export class AdaptiveSubtitleChangeDetector {
             this.cpuDetector.seedCapturedFrame(
               committedBands.subtitleLuma,
               nowMs,
-              committedBands.upperLuma
+              committedBands.upperLuma,
+              SUBTITLE_SAMPLE_WIDTH,
+              SUBTITLE_SAMPLE_HEIGHT,
+              committedBands.fineLuma ?? null
             )
           }
         }
@@ -1862,7 +2241,8 @@ export class AdaptiveSubtitleChangeDetector {
       nowMs,
       SUBTITLE_SAMPLE_WIDTH,
       SUBTITLE_SAMPLE_HEIGHT,
-      bands.upperLuma
+      bands.upperLuma,
+      bands.fineLuma ?? null
     )
   }
 

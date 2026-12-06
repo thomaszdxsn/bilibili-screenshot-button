@@ -2804,6 +2804,21 @@ export class StitchWorkbenchController {
     window.removeEventListener("scroll", this.onOverlayViewportResizeBound, true)
   }
 
+  private getVisibleClientWidth(): number {
+    const rawW =
+      typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0
+        ? window.innerWidth
+        : 0
+    const docW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    return rawW > 0 && docW > 0 ? Math.min(rawW, docW) : docW || rawW
+  }
+
   private syncOverlayPositioning(): void {
     if (!this.capsuleEl && !this.compactBadgeEl) {
       this.detachOverlayResizeListener()
@@ -2822,10 +2837,7 @@ export class StitchWorkbenchController {
         const r = container.getBoundingClientRect()
         cWidth = r.width
         cHeight = r.height
-        const vw =
-          typeof window !== "undefined" && typeof window.innerWidth === "number"
-            ? window.innerWidth
-            : 0
+        const vw = this.getVisibleClientWidth()
         if (vw > 0 && r.width > 0) {
           rightOverflowPx = Math.max(0, Math.ceil(r.right - vw))
           const visLeft = Math.max(0, r.left)
@@ -2838,19 +2850,19 @@ export class StitchWorkbenchController {
     }
 
     if (this.capsuleEl && this.capsuleEl.isConnected) {
-      this.capsuleEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 10}px` : ""
+      this.capsuleEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
       this.capsuleEl.style.maxWidth =
         rightOverflowPx > 0 && visibleWidth > 0
-          ? `${Math.max(160, visibleWidth - 20)}px`
+          ? `${Math.max(160, visibleWidth - 16)}px`
           : ""
     }
 
     if (this.compactBadgeEl && this.compactBadgeEl.isConnected) {
       this.compactBadgeEl.style.right =
-        rightOverflowPx > 0 ? `${rightOverflowPx + 12}px` : ""
+        rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
       this.compactBadgeEl.style.maxWidth =
         rightOverflowPx > 0 && visibleWidth > 0
-          ? `${Math.max(150, visibleWidth - 20)}px`
+          ? `${Math.max(150, visibleWidth - 16)}px`
           : ""
 
       let customTopPx: number | null = null
@@ -3076,10 +3088,7 @@ export class StitchWorkbenchController {
       if (parent && typeof parent.getBoundingClientRect === "function") {
         const r = parent.getBoundingClientRect()
         if (r.width > 0) {
-          const vw =
-            typeof window !== "undefined" && typeof window.innerWidth === "number"
-              ? window.innerWidth
-              : 0
+          const vw = this.getVisibleClientWidth()
           if (vw > 0 && r.right > vw) {
             const visLeft = Math.max(0, r.left)
             const visRight = Math.min(vw, r.right)
@@ -5395,13 +5404,31 @@ export class StitchWorkbenchController {
 
     const gen = this.queueGeneration
     const expectedVideoKey = this.sourceVideoKey
+    const preSrc = video.currentSrc || video.src || ""
     const prevTime = video.currentTime
+    const safeTarget = Math.max(0, frame.timestampSec)
+    let ownSeekIssued = false
+    let awaitingOwnSeeking = false
+    let userManuallySeeked = false
     let newUrl: string | null = null
     let snap: CapturedFrameBlobSnapshot | null = null
     let bitmapCommitted = false
 
+    const onSeeking = () => {
+      if (awaitingOwnSeeking && Math.abs(video.currentTime - safeTarget) < 0.08) {
+        awaitingOwnSeeking = false
+        return
+      }
+      userManuallySeeked = true
+    }
+    video.addEventListener("seeking", onSeeking)
+
     try {
-      await seekVideoAndWait(video, frame.timestampSec)
+      await seekVideoAndWait(video, safeTarget, undefined, () => {
+        ownSeekIssued = true
+        awaitingOwnSeeking = true
+      })
+      awaitingOwnSeeking = false
       if (
         this.exportInFlight ||
         gen !== this.queueGeneration ||
@@ -5451,8 +5478,6 @@ export class StitchWorkbenchController {
 
       this.editRevision++
 
-      void seekVideoAndWait(video, prevTime).catch(() => {})
-
       if (this.modalOpen) {
         this.refreshSliceCanvasesInPlace()
       }
@@ -5466,8 +5491,25 @@ export class StitchWorkbenchController {
       const f = toFriendlyImageError(err, "capture", locale)
       this.deps.showToast(f.summary, "error", { detail: f.detail })
     } finally {
+      video.removeEventListener("seeking", onSeeking)
       if (!bitmapCommitted && snap) {
         snap.disposeBitmap()
+      }
+      // R3-P2-4: Always restore `prevTime` in unified `finally` (including when aborted early by
+      // a concurrent `exportInFlight`!) unless the user manually seeked or navigated away!
+      const curVideo = this.deps.getVideo()
+      const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+      if (
+        ownSeekIssued &&
+        !this.destroyed &&
+        !userManuallySeeked &&
+        !this.retroInFlight &&
+        curVideo === video &&
+        (!preSrc || curSrc === preSrc) &&
+        getVideoMetadata().videoKey === expectedVideoKey &&
+        Math.abs(video.currentTime - prevTime) > 0.05
+      ) {
+        await seekVideoAndWait(video, prevTime).catch(() => {})
       }
     }
   }

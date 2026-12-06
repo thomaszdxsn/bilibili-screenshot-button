@@ -112,10 +112,19 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
   const activeDnrLeases = new Set<string>()
   let dnrInstalled = false
   let dnrSessionRuleUnavailable = false
+  let pendingNativeOps = 0
   let nativeChain: Promise<void> = Promise.resolve()
 
   const enqueueNative = (op: () => Promise<void>): Promise<void> => {
-    const next = nativeChain.then(op, op)
+    pendingNativeOps++
+    const run = async () => {
+      try {
+        await op()
+      } finally {
+        pendingNativeOps = Math.max(0, pendingNativeOps - 1)
+      }
+    }
+    const next = nativeChain.then(run, run)
     nativeChain = next.catch(() => {})
     return next
   }
@@ -139,7 +148,14 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
       )
     })
 
-  const runNativeRemove = async (): Promise<void> => {
+  /**
+   * Attempts to remove `deps.ruleId` on the serialized native queue (`R3-P2-1`):
+   * - Sets `dnrInstalled = false` ONLY when `updateSessionRules({ removeRuleIds })` actually resolves
+   *   (or when no DNR API exists).
+   * - If `updateSessionRules({ removeRuleIds })` rejects, preserves `dnrInstalled = true` so subsequent
+   *   `releaseDnrLease` / `clearIdleRuleOnBoot` / `revokeAllLeasesAndClearRule` calls will retry!
+   */
+  const tryRemoveNativeRule = async (): Promise<void> => {
     const dnr = deps.getDnrApi()
     if (!dnr?.updateSessionRules) {
       dnrInstalled = false
@@ -156,21 +172,22 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
   const clearIdleRuleOnBoot = async (): Promise<void> => {
     const dnr = deps.getDnrApi()
     if (dnrSessionRuleUnavailable || !dnr?.updateSessionRules) {
-      dnrInstalled = false
+      if (!dnr?.updateSessionRules) {
+        dnrInstalled = false
+      }
       return
     }
     try {
       await withCallerDeadline(
         enqueueNative(async () => {
           if (activeDnrLeases.size === 0) {
-            await runNativeRemove()
+            await tryRemoveNativeRule()
           }
         })
       )
     } catch (err) {
       if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
         dnrSessionRuleUnavailable = true
-        dnrInstalled = false
       }
     }
   }
@@ -186,57 +203,74 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     }
 
     activeDnrLeases.add(leaseId)
-    if (dnrInstalled) return
+    // R3-P2-1: Fast path is ONLY legal when rule is confirmed installed AND zero native ops
+    // (such as an in-flight `removeRuleIds` from the previous last lease!) are pending!
+    if (dnrInstalled && pendingNativeOps === 0) {
+      return
+    }
 
     let timedOut = false
-    const nativeAddPromise = enqueueNative(async () => {
-      if (activeDnrLeases.size === 0 || timedOut || dnrSessionRuleUnavailable) {
+    const nativeEnsureInstalledPromise = enqueueNative(async () => {
+      if (
+        !activeDnrLeases.has(leaseId) ||
+        activeDnrLeases.size === 0 ||
+        timedOut ||
+        dnrSessionRuleUnavailable
+      ) {
+        if (activeDnrLeases.size === 0 && dnrInstalled) {
+          await tryRemoveNativeRule()
+        }
         return
       }
-      const liveDnr = deps.getDnrApi()
-      if (!liveDnr?.updateSessionRules) {
-        throw new Error("declarativeNetRequest unavailable")
-      }
-      await liveDnr.updateSessionRules({
-        removeRuleIds: [deps.ruleId],
-        addRules: [
-          {
-            id: deps.ruleId,
-            priority: 1,
-            action: {
-              type: liveDnr.RuleActionType.MODIFY_HEADERS,
-              requestHeaders: [
-                {
-                  header: "Referer",
-                  operation: liveDnr.HeaderOperation.SET,
-                  value: "https://www.bilibili.com/"
-                }
-              ]
-            },
-            condition: {
-              initiatorDomains: [deps.runtimeId],
-              requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
-              resourceTypes: [
-                liveDnr.ResourceType.XMLHTTPREQUEST,
-                liveDnr.ResourceType.OTHER
-              ]
-            }
-          }
-        ]
-      })
-      dnrInstalled = true
 
-      // R2-P2-1: Reconcile late completion! If our 1500ms deadline already tripped (`timedOut`) or
+      if (!dnrInstalled) {
+        const liveDnr = deps.getDnrApi()
+        if (!liveDnr?.updateSessionRules) {
+          throw new Error("declarativeNetRequest unavailable")
+        }
+        await liveDnr.updateSessionRules({
+          removeRuleIds: [deps.ruleId],
+          addRules: [
+            {
+              id: deps.ruleId,
+              priority: 1,
+              action: {
+                type: liveDnr.RuleActionType.MODIFY_HEADERS,
+                requestHeaders: [
+                  {
+                    header: "Referer",
+                    operation: liveDnr.HeaderOperation.SET,
+                    value: "https://www.bilibili.com/"
+                  }
+                ]
+              },
+              condition: {
+                initiatorDomains: [deps.runtimeId],
+                requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
+                resourceTypes: [
+                  liveDnr.ResourceType.XMLHTTPREQUEST,
+                  liveDnr.ResourceType.OTHER
+                ]
+              }
+            }
+          ]
+        })
+        dnrInstalled = true
+      }
+
+      // R2-P2-1 & R3-P2-1: Reconcile late completion! If our 1500ms deadline already tripped (`timedOut`) or
       // all leases were released/revoked while `updateSessionRules` was pending in Chrome,
-      // immediately remove the rule so rule 9101 NEVER leaks as an orphan session rule!
+      // remove the rule via `tryRemoveNativeRule()` (preserving `dnrInstalled = true` if remove rejects!).
       if (timedOut || dnrSessionRuleUnavailable || activeDnrLeases.size === 0) {
-        dnrInstalled = false
-        await liveDnr.updateSessionRules({ removeRuleIds: [deps.ruleId] }).catch(() => {})
+        await tryRemoveNativeRule()
       }
     })
 
     try {
-      await withCallerDeadline(nativeAddPromise)
+      await withCallerDeadline(nativeEnsureInstalledPromise)
+      if (!activeDnrLeases.has(leaseId) || !dnrInstalled) {
+        throw new Error("防盗链会话规则未处于生效状态")
+      }
     } catch (err) {
       activeDnrLeases.delete(leaseId)
       if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
@@ -252,19 +286,18 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
 
   const releaseDnrLease = async (leaseId: string): Promise<void> => {
     activeDnrLeases.delete(leaseId)
-    if (activeDnrLeases.size > 0 || !dnrInstalled) return
+    if (activeDnrLeases.size > 0 || (!dnrInstalled && pendingNativeOps === 0)) return
     try {
       await withCallerDeadline(
         enqueueNative(async () => {
           if (activeDnrLeases.size === 0 && dnrInstalled) {
-            await runNativeRemove()
+            await tryRemoveNativeRule()
           }
         })
       )
     } catch (err) {
       if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
         dnrSessionRuleUnavailable = true
-        dnrInstalled = false
       }
     }
   }
@@ -277,7 +310,7 @@ export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManage
     activeDnrLeases.clear()
     void enqueueNative(async () => {
       if (activeDnrLeases.size === 0) {
-        await runNativeRemove()
+        await tryRemoveNativeRule()
       }
     })
   }
@@ -463,7 +496,13 @@ export function attachClipFetchPortHandler(
   deps: ClipPortHandlerDeps
 ): ClipPortHandlerInspection {
   const activeRequests = new Map<string, ActiveRequestEntry>()
-  const pendingDelegated = new Map<string, (settlement: DelegatedSettlementMsg) => void>()
+  const pendingDelegated = new Map<
+    string,
+    {
+      reqEntry: ActiveRequestEntry
+      settle: (settlement: DelegatedSettlementMsg) => void
+    }
+  >()
   let activeJob: ActiveJobState | null = null
   let startJobPending: Promise<void> | null = null
   let startJobFailure: StartJobFailure | null = null
@@ -480,7 +519,7 @@ export function attachClipFetchPortHandler(
 
   port.onDisconnect.addListener(() => {
     portDisconnected = true
-    for (const settle of pendingDelegated.values()) {
+    for (const { settle } of pendingDelegated.values()) {
       settle({ ok: false, code: "PORT_DISCONNECTED" })
     }
     pendingDelegated.clear()
@@ -701,10 +740,10 @@ export function attachClipFetchPortHandler(
     }
 
     if (msg.type === "DELEGATE_SETTLED" && typeof msg.requestId === "string") {
-      const waiter = pendingDelegated.get(msg.requestId)
-      if (!waiter) return
+      const delEntry = pendingDelegated.get(msg.requestId)
+      if (!delEntry) return
       pendingDelegated.delete(msg.requestId)
-      waiter({
+      delEntry.settle({
         ok: msg.ok === true,
         byteLength: typeof msg.byteLength === "number" ? msg.byteLength : undefined,
         candidateIndex:
@@ -720,14 +759,14 @@ export function attachClipFetchPortHandler(
       const entry = activeRequests.get(msg.requestId)
       if (entry) {
         entry.cancelledByClient = true
-        entry.controller.abort()
         activeRequests.delete(msg.requestId)
         deps.unregisterActiveAbort(entry.leaseId)
-      }
-      const delegatedWaiter = pendingDelegated.get(msg.requestId)
-      if (delegatedWaiter) {
-        pendingDelegated.delete(msg.requestId)
-        delegatedWaiter({ ok: false, code: "ABORTED" })
+        const delEntry = pendingDelegated.get(msg.requestId)
+        if (delEntry && delEntry.reqEntry === entry) {
+          pendingDelegated.delete(msg.requestId)
+          delEntry.settle({ ok: false, code: "ABORTED" })
+        }
+        entry.controller.abort()
       }
       return
     }
@@ -872,43 +911,63 @@ export function attachClipFetchPortHandler(
           }
 
           const delegateAt = nowPerfMs()
+          let timerHandle: ReturnType<typeof setTimeout> | null = null
+          let delegatedRecord: {
+            reqEntry: ActiveRequestEntry
+            settle: (settlement: DelegatedSettlementMsg) => void
+          } | null = null
+
           const onRevokeAbort = () => {
-            safePost({ type: "ABORT_DELEGATED", requestId })
-            const waiter = pendingDelegated.get(requestId)
-            if (waiter) {
+            if (!reqEntry.cancelledByClient) {
+              safePost({ type: "ABORT_DELEGATED", requestId })
+            }
+            if (delegatedRecord && pendingDelegated.get(requestId) === delegatedRecord) {
               pendingDelegated.delete(requestId)
-              waiter({ ok: false, code: "ABORTED" })
+              delegatedRecord.settle({ ok: false, code: "ABORTED" })
             }
           }
 
-          let timerHandle: ReturnType<typeof setTimeout> | null = null
           const settlementPromise = new Promise<DelegatedSettlementMsg>((resolve) => {
+            delegatedRecord = {
+              reqEntry,
+              settle: (res) => {
+                if (timerHandle !== null) {
+                  globalThis.clearTimeout(timerHandle)
+                  timerHandle = null
+                }
+                resolve(res)
+              }
+            }
             timerHandle = globalThis.setTimeout(() => {
-              pendingDelegated.delete(requestId)
+              if (delegatedRecord && pendingDelegated.get(requestId) === delegatedRecord) {
+                pendingDelegated.delete(requestId)
+              }
               resolve({
                 ok: false,
                 code: "TIMEOUT"
               })
             }, DELEGATE_ACK_TIMEOUT_MS)
 
-            pendingDelegated.set(requestId, (res) => {
-              if (timerHandle !== null) {
-                globalThis.clearTimeout(timerHandle)
-                timerHandle = null
-              }
-              resolve(res)
-            })
+            if (activeRequests.get(requestId) === reqEntry) {
+              pendingDelegated.set(requestId, delegatedRecord)
+            }
           })
 
           userAbortCtrl.signal.addEventListener("abort", onRevokeAbort, { once: true })
 
           try {
-            if (userAbortCtrl.signal.aborted || portDisconnected) {
+            if (
+              userAbortCtrl.signal.aborted ||
+              portDisconnected ||
+              activeRequests.get(requestId) !== reqEntry
+            ) {
               if (timerHandle !== null) {
                 globalThis.clearTimeout(timerHandle)
                 timerHandle = null
               }
-              pendingDelegated.delete(requestId)
+              if (delegatedRecord && pendingDelegated.get(requestId) === delegatedRecord) {
+                pendingDelegated.delete(requestId)
+              }
               sendRevokedTerminalIfNeeded()
               return
             }
@@ -1255,8 +1314,16 @@ export function attachClipFetchPortHandler(
             if (!delivered && !delegatedDispatched) {
               jobRef.totalBytes = Math.max(0, jobRef.totalBytes - rangeCheck.requestedLength)
             }
-            pendingDelegated.delete(requestId)
-            activeRequests.delete(requestId)
+            // R3-P2-2: Strictly match request-instance identity (`reqEntry`) before deleting
+            // from `pendingDelegated` / `activeRequests` so a cancelled older request's late
+            // `finally` can NEVER evict a newer request that reused the same client `requestId`!
+            const curDel = pendingDelegated.get(requestId)
+            if (curDel && curDel.reqEntry === reqEntry) {
+              pendingDelegated.delete(requestId)
+            }
+            if (activeRequests.get(requestId) === reqEntry) {
+              activeRequests.delete(requestId)
+            }
             deps.unregisterActiveAbort(leaseId)
             if (acquiredLease) {
               await deps.releaseDnrLease(leaseId)

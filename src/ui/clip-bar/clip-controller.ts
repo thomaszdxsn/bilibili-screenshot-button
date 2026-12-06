@@ -755,17 +755,28 @@ export class ClipBarController {
       }
     }
 
-    const vw =
-      typeof window.innerWidth === "number" && window.innerWidth > 0
-        ? window.innerWidth
+    // R3-P2-3: Respect `document.documentElement.clientWidth` so desktop vertical scrollbars (~15px)
+    // never clip the right edge of ClipBar or its buttons!
+    const rawInnerW =
+      typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 0
+    const rawDocClientW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
         : 0
+    const vw =
+      rawInnerW > 0 && rawDocClientW > 0
+        ? Math.min(rawInnerW, rawDocClientW)
+        : rawDocClientW || rawInnerW
     const visLeft = vw > 0 ? Math.max(0, cRect.left) : cRect.left
     const visRight = vw > 0 ? Math.min(vw, cRect.right) : cRect.right
-    const visWidth = vw > 0 ? Math.max(180, Math.floor(visRight - visLeft)) : cRect.width
+    const visWidth = vw > 0 ? Math.max(168, Math.floor(visRight - visLeft)) : cRect.width
     const effectiveAvailWidth = Math.min(cRect.width, visWidth)
     const isHorizontalViewportClipped =
       vw > 0 && (cRect.right > vw + 0.5 || cRect.left < -0.5)
-    const applyHorizontalViewportClamp = (sideMarginPx: number) => {
+    const applyHorizontalViewportClamp = (sideMarginPx: number, maxBarWidth = 740) => {
       if (!this.barEl) return
       if (!isHorizontalViewportClipped) {
         this.barEl.style.width = ""
@@ -775,9 +786,9 @@ export class ClipBarController {
         return
       }
       const clampedW = Math.max(
-        180,
+        168,
         Math.min(
-          740,
+          maxBarWidth,
           Math.floor(cRect.width - sideMarginPx * 2),
           Math.floor(visWidth - sideMarginPx * 2)
         )
@@ -819,9 +830,20 @@ export class ClipBarController {
       applyHorizontalViewportClamp(8)
       this.barEl.style.maxHeight = ""
 
+      const scrollBodyEl = this.barEl.querySelector<HTMLElement>(".bs-clip-scroll-body")
+      const headEl = this.barEl.querySelector<HTMLElement>(".bs-clip-head")
+      const primaryBarEl = this.barEl.querySelector<HTMLElement>(".bs-clip-primary-bar")
+      const unclippedNaturalH =
+        scrollBodyEl && headEl && primaryBarEl
+          ? headEl.scrollHeight + scrollBodyEl.scrollHeight + primaryBarEl.scrollHeight + 22
+          : 0
       const measuredH = Math.max(
         110,
-        this.barEl.scrollHeight || this.barEl.getBoundingClientRect().height || barRect.height || 175
+        unclippedNaturalH ||
+          this.barEl.scrollHeight ||
+          this.barEl.getBoundingClientRect().height ||
+          barRect.height ||
+          175
       )
       const maxBottomH = Math.max(48, Math.floor(bottomLimit - cRect.top - 12))
       const effectiveBottomH = Math.min(measuredH, maxBottomH)
@@ -921,7 +943,6 @@ export class ClipBarController {
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
-    applyHorizontalViewportClamp(8)
 
     let useBottomBand: boolean
     let strictMaxH: number
@@ -944,6 +965,7 @@ export class ClipBarController {
     const isMicro = strictMaxH < 130 || cRect.height < 280
     this.barEl.classList.toggle("bs-clip-micro", isMicro)
     this.barEl.classList.toggle("is-micro-expanded", isMicro && this.microExpanded)
+    applyHorizontalViewportClamp(8, isMicro && !this.microExpanded ? 880 : 740)
     if (this.refs?.microExpandBtn) {
       this.refs.microExpandBtn.hidden = !isMicro
       this.refs.microExpandBtn.setAttribute("aria-expanded", String(isMicro && this.microExpanded))
@@ -2201,7 +2223,7 @@ export class ClipBarController {
     })
 
     actionsDiv.append(previewBtn, loopBtn, cancelBtn, exportBtn)
-    controlsRow.append(presetWell, points, actionsDiv)
+    controlsRow.append(presetWell, points)
 
     // Secondary status line (errors, retry, pre-notice)
     const foot = document.createElement("div")
@@ -2273,7 +2295,19 @@ export class ClipBarController {
     const detailsPre = document.createElement("pre")
     detailsWrap.append(detailsSummary, detailsPre)
 
-    bar.append(head, filmWell, controlsRow, foot, progressWrap, noticeWrap, detailsWrap)
+    // R3-P2-3: 3-zone structure so Close/Dock (top) and Save/Cancel/Preview (bottom) stay 100%
+    // visible & clickable without scrolling even on 295px viewports!
+    const scrollBody = document.createElement("div")
+    scrollBody.className = "bs-clip-scroll-body"
+    scrollBody.dataset.role = "clip-scroll-body"
+    scrollBody.append(filmWell, controlsRow, foot, noticeWrap, detailsWrap)
+
+    const primaryBar = document.createElement("div")
+    primaryBar.className = "bs-clip-primary-bar"
+    primaryBar.dataset.role = "clip-primary-bar"
+    primaryBar.append(actionsDiv, progressWrap)
+
+    bar.append(head, scrollBody, primaryBar)
     root.appendChild(bar)
     this.barEl = bar
     this.refs = {

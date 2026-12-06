@@ -287,7 +287,8 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(290px, calc(100vw - 16px));
+  min-width: min(204px, calc(100vw - 24px));
+  max-width: min(290px, calc(100vw - 24px));
 }
 
 .bs-onboard-tip .bs-dot {
@@ -303,7 +304,9 @@ textarea:focus-visible,
 .bs-onboard-tip > span:not(.bs-dot) {
   min-width: 0;
   flex: 1 1 auto;
-  overflow-wrap: anywhere;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .bs-onboard-tip button {
@@ -2114,6 +2117,35 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 5px;
+  overflow: hidden;
+}
+
+/* R3-P2-3: 3-zone ClipBar layout — pinned header (Dock/Close) + scrollable middle body + pinned primary Save/Cancel bar */
+.bs-clip-head {
+  flex-shrink: 0;
+}
+
+.bs-clip-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.bs-clip-primary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.bs-clip-bar .bs-seg-well {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .bs-clip-bar.bs-clip-external {
@@ -2121,8 +2153,7 @@ textarea:focus-visible,
   transform: none;
   width: min(740px, calc(100vw - 24px));
   max-height: calc(100vh - 16px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
   padding: 9px 12px;
   gap: 6px;
   z-index: 2147483001;
@@ -2132,8 +2163,11 @@ textarea:focus-visible,
   width: min(740px, calc(100% - 16px));
   padding: 6px 9px;
   gap: 4px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-scroll-body {
+  gap: 4px;
 }
 
 .bs-clip-bar.bs-clip-compact .bs-clip-controls-row,
@@ -2152,18 +2186,33 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-ultra-narrow {
-  padding: 5px 8px;
+  padding: 5px 7px;
   gap: 4px;
   max-width: calc(100vw - 16px);
 }
 
+.bs-clip-bar.bs-clip-ultra-narrow .bs-amber-pill {
+  display: none;
+}
+
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head-right,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-scroll-body,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-controls-row,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-points,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-foot {
   gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-seg-btn {
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-primary-bar {
+  padding-top: 3px;
+  border-top: 1px solid var(--bs-border);
 }
 
 .bs-clip-bar.bs-clip-ultra-narrow .bs-btn {
@@ -2202,8 +2251,7 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro {
   padding: 5px 10px;
   gap: 5px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
 }
 
 .bs-clip-bar.bs-clip-micro .bs-micro-range-pill {
@@ -2219,6 +2267,14 @@ textarea:focus-visible,
   justify-content: space-between;
   gap: 6px;
   overflow: hidden;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-scroll-body {
+  display: none !important;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-primary-bar {
+  display: contents;
 }
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-title {
@@ -2249,7 +2305,13 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-actions {
+  flex: 0 0 auto;
+  width: auto;
   gap: 5px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-actions .bs-btn.primary {
+  margin-left: 0;
 }
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-btn.primary,
@@ -2577,8 +2639,14 @@ textarea:focus-visible,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   min-width: 0;
+  width: 100%;
+}
+
+.bs-clip-actions .bs-btn.primary {
+  margin-left: auto;
 }
 
 .bs-clip-foot {

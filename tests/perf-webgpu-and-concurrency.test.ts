@@ -43,8 +43,14 @@ import {
 import {
   AdaptiveSubtitleChangeDetector,
   analyzeSubtitleStripGeometry,
+  buildSubtitleGlyphMask,
+  computeGlyphMaskDice,
   computeSubtitleStripBounds,
+  rgba2xBoxToGrayscaleLuma,
+  rgbaToGrayscaleLuma,
   startVideoFrameCadence,
+  SUBTITLE_FINE_SAMPLE_HEIGHT,
+  SUBTITLE_FINE_SAMPLE_WIDTH,
   SUBTITLE_SAMPLE_HEIGHT,
   SUBTITLE_SAMPLE_WIDTH,
   SubtitleChangeDetector,
@@ -1082,12 +1088,16 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
       })
     ).rejects.toMatchObject({ code: "HTTP_RATE_LIMITED" })
 
-    // Abort mid-120ms backoff on BOTH single-slice and multi-slice (uses real 120ms retryDelayMs)!
+    // Abort mid-5000ms backoff on BOTH single-slice and multi-slice (proves abort interrupts backoff immediately without waiting 5000ms)!
     for (const rangeEnd of [49, 249]) {
       const abortMidBackoff = new AbortController()
+      let abortedAt = 0
       const timeoutOnceSession: RangeFetchSessionLike = {
         async fetchRange() {
-          setTimeout(() => abortMidBackoff.abort(), 15)
+          setTimeout(() => {
+            abortedAt = Date.now()
+            abortMidBackoff.abort()
+          }, 15)
           throw new ClipPortError("timeout", "TIMEOUT")
         }
       }
@@ -1100,10 +1110,12 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
           rangeEnd,
           abortMidBackoff.signal,
           undefined,
-          { chunkSizeBytes: 100, retryDelayMs: 120 }
+          { chunkSizeBytes: 100, retryDelayMs: 5_000 }
         )
       ).rejects.toMatchObject({ name: "AbortError" })
-      expect(Date.now() - tStart).toBeLessThan(95)
+      expect(Date.now() - tStart).toBeLessThan(2_000)
+      expect(abortedAt).toBeGreaterThan(0)
+      expect(Date.now() - abortedAt).toBeLessThan(250)
     }
 
     // 3) Port handler GRANT_EXPIRED, CANCEL & Port.onDisconnect mid-flight -> exact job.totalBytes refund, lease cleanup & full-cap re-use!
@@ -3517,10 +3529,11 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
             };
           })()`)
 
-          // === 5) N-2 & R1-N-3 & R2-P2-7: Strict existence, visibility, bounds & zero-button-clipping across 960/520/390/295px in EN & ZH! ===
+          // === 5) N-2, R1-N-3, R2-P2-7 & R3-P2-3: Scrollbar-aware clientWidth, first-run onboarding tip, top+bottom dock & zero-scroll elementFromPoint hit-testing across 960/520/390/295px in EN & ZH! ===
           const narrowRightChecks: Array<{
             locale: "en" | "zh"
             vw: number
+            clientWidth: number
             capsuleExists: boolean
             capsuleWidth: number
             capsuleLeft: number
@@ -3530,17 +3543,28 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
             badgeWidth: number
             badgeLeft: number
             badgeRight: number
-            clipBarExists: boolean
-            clipBarWidth: number
-            clipBarLeft: number
-            clipBarRight: number
-            clipBarClippedButtons: string[]
-            dockBtnVisible: boolean
-            closeBtnVisible: boolean
-            saveBtnVisible: boolean
+            onboardTipClosedWidth: number
+            onboardTipClosedHeight: number
+            onboardTipClosedRight: number
+            onboardTipHiddenWhenClipOpen: boolean
+            dockChecks: Array<{
+              dock: "bottom" | "top"
+              clipBarExists: boolean
+              clipBarWidth: number
+              clipBarLeft: number
+              clipBarRight: number
+              clipBarClippedButtons: string[]
+              segHorizontalOverflow: number
+              bodyHorizontalOverflow: number
+              dockBtnHit: boolean
+              closeBtnHit: boolean
+              saveBtnHit: boolean
+            }>
           }> = []
           for (const locale of ["en", "zh"] as const) {
             await evalInPage<void>(`(() => {
+              document.body.style.minHeight = "220vh";
+              document.documentElement.style.overflowY = "scroll";
               window.__R2BrowserSuite.setLocaleOverride(${JSON.stringify(locale)});
             })()`)
             for (const vw of [960, 520, 390, 295]) {
@@ -3550,6 +3574,7 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
                 sid
               )
               const rCheck = await evalInPage<{
+                clientWidth: number
                 capsuleExists: boolean
                 capsuleWidth: number
                 capsuleLeft: number
@@ -3559,19 +3584,49 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
                 badgeWidth: number
                 badgeLeft: number
                 badgeRight: number
-                clipBarExists: boolean
-                clipBarWidth: number
-                clipBarLeft: number
-                clipBarRight: number
-                clipBarClippedButtons: string[]
-                dockBtnVisible: boolean
-                closeBtnVisible: boolean
-                saveBtnVisible: boolean
+                onboardTipClosedWidth: number
+                onboardTipClosedHeight: number
+                onboardTipClosedRight: number
+                onboardTipHiddenWhenClipOpen: boolean
+                dockChecks: Array<{
+                  dock: "bottom" | "top"
+                  clipBarExists: boolean
+                  clipBarWidth: number
+                  clipBarLeft: number
+                  clipBarRight: number
+                  clipBarClippedButtons: string[]
+                  segHorizontalOverflow: number
+                  bodyHorizontalOverflow: number
+                  dockBtnHit: boolean
+                  closeBtnHit: boolean
+                  saveBtnHit: boolean
+                }>
               }>(`(async () => {
                 const { BiliShotPlayerController } = window.__R2BrowserSuite;
+                const ctrl = window.__r2Ctrl;
+                ctrl.refreshAllUiLocale();
                 window.dispatchEvent(new Event("resize"));
                 await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
                 const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+                const clientWidth = Math.min(
+                  window.innerWidth,
+                  document.documentElement.clientWidth || window.innerWidth
+                );
+
+                // Ensure ClipBar is closed first & mount/reposition first-run onboarding tip across 960->520->390->295px!
+                ctrl.clipController.close();
+                ctrl.settings.onboardingTipSeen = false;
+                const splitAnchor = document.querySelector(".bpx-player-ctrl-bilishot-split");
+                if (splitAnchor) {
+                  ctrl.maybeShowOnboardingTip(splitAnchor);
+                }
+                ctrl.positionOnboardingTip();
+                await new Promise((r) => requestAnimationFrame(() => r()));
+                const tipEl = shadow.querySelector(".bs-onboard-tip");
+                const tipRect = tipEl && !tipEl.hidden ? tipEl.getBoundingClientRect() : null;
+                const onboardTipClosedWidth = tipRect ? tipRect.width : 0;
+                const onboardTipClosedHeight = tipRect ? tipRect.height : 0;
+                const onboardTipClosedRight = tipRect ? tipRect.right : 0;
 
                 // Ensure expanded capsule is active first
                 const preExpand = shadow.querySelector('[data-role="compact-expand-btn"]');
@@ -3618,53 +3673,96 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
                   badge && badgeCs && badgeCs.display !== "none" && badgeCs.visibility !== "hidden"
                 );
 
-                // Open ClipBar at this viewport width and inspect bounds + controls
+                // Open ClipBar at this viewport width and inspect BOTH bottom and top dock modes at scrollTop = 0!
                 const ccEl = document.getElementById("cc");
                 ccEl.style.display = "none";
                 ccEl.textContent = "";
-                window.__r2Ctrl.clipController.show();
+                ctrl.clipController.dockPreference = "bottom";
+                ctrl.clipController.show();
                 await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-                const bar = shadow.querySelector(".bs-clip-bar");
-                const barCs = bar ? getComputedStyle(bar) : null;
-                const barRect = bar ? bar.getBoundingClientRect() : null;
-                const clipBarExists = Boolean(
-                  bar && barCs && barCs.display !== "none" && barCs.visibility !== "hidden"
-                );
-                const clipBarClippedButtons = [];
-                let dockBtnVisible = false;
-                let closeBtnVisible = false;
-                let saveBtnVisible = false;
-                if (bar) {
-                  for (const btn of Array.from(bar.querySelectorAll("button"))) {
-                    if (btn.hidden) continue;
-                    const cs = getComputedStyle(btn);
-                    if (cs.display === "none" || cs.visibility === "hidden") continue;
-                    const br = btn.getBoundingClientRect();
-                    if (br.width <= 0 || br.height <= 0) {
-                      clipBarClippedButtons.push((btn.dataset.role || btn.textContent || "btn") + ":zero-size");
-                    } else if (btn.scrollWidth > btn.clientWidth + 1) {
-                      clipBarClippedButtons.push(
-                        (btn.dataset.role || btn.textContent || "btn") +
-                          ":" +
-                          btn.scrollWidth +
-                          ">" +
-                          btn.clientWidth
-                      );
-                    }
-                    const inVw = br.left >= 0 && br.right <= window.innerWidth + 0.5 && br.width > 0;
-                    if (btn.dataset.role === "clip-dock-toggle-btn") dockBtnVisible = inVw;
-                    if (btn.dataset.role === "clip-close-btn") closeBtnVisible = inVw;
-                    if (btn.classList.contains("primary")) saveBtnVisible = inVw;
+                const onboardTipHiddenWhenClipOpen = Boolean(!tipEl || tipEl.hidden);
+
+                const hitTestBtn = (btn) => {
+                  if (!btn || btn.hidden) return false;
+                  const r = btn.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) return false;
+                  if (r.left < -0.5 || r.right > clientWidth + 0.5) return false;
+                  if (r.top < -0.5 || r.bottom > window.innerHeight + 0.5) return false;
+                  const cx = r.left + r.width / 2;
+                  const cy = r.top + r.height / 2;
+                  const hit = shadow.elementFromPoint(cx, cy);
+                  return Boolean(hit && (hit === btn || btn.contains(hit)));
+                };
+
+                const dockChecks = [];
+                for (const dock of ["bottom", "top"]) {
+                  if (dock === "top") {
+                    const dBtn = shadow.querySelector('[data-role="clip-dock-toggle-btn"]');
+                    if (dBtn) dBtn.click();
+                    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
                   }
-                  const closeClip = bar.querySelector('[data-role="clip-close-btn"]');
-                  if (closeClip) closeClip.click();
+                  const bar = shadow.querySelector(".bs-clip-bar");
+                  const scrollBody = bar ? bar.querySelector('[data-role="clip-scroll-body"]') : null;
+                  if (scrollBody) scrollBody.scrollTop = 0;
+                  await new Promise((r) => requestAnimationFrame(() => r()));
+                  const barCs = bar ? getComputedStyle(bar) : null;
+                  const barRect = bar ? bar.getBoundingClientRect() : null;
+                  const clipBarExists = Boolean(
+                    bar && barCs && barCs.display !== "none" && barCs.visibility !== "hidden"
+                  );
+                  const clipBarClippedButtons = [];
+                  if (bar) {
+                    for (const btn of Array.from(bar.querySelectorAll("button"))) {
+                      if (btn.hidden) continue;
+                      const cs = getComputedStyle(btn);
+                      if (cs.display === "none" || cs.visibility === "hidden") continue;
+                      const br = btn.getBoundingClientRect();
+                      if (br.width <= 0 || br.height <= 0) {
+                        clipBarClippedButtons.push((btn.dataset.role || btn.textContent || "btn") + ":zero-size");
+                      } else if (btn.scrollWidth > btn.clientWidth + 1) {
+                        clipBarClippedButtons.push(
+                          (btn.dataset.role || btn.textContent || "btn") +
+                            ":" +
+                            btn.scrollWidth +
+                            ">" +
+                            btn.clientWidth
+                        );
+                      }
+                    }
+                  }
+                  const segWell = bar ? bar.querySelector(".bs-seg-well") : null;
+                  const segHorizontalOverflow = segWell
+                    ? Math.max(0, segWell.scrollWidth - segWell.clientWidth)
+                    : 0;
+                  const bodyHorizontalOverflow = scrollBody
+                    ? Math.max(0, scrollBody.scrollWidth - scrollBody.clientWidth)
+                    : 0;
+                  const dockBtnHit = hitTestBtn(bar?.querySelector('[data-role="clip-dock-toggle-btn"]'));
+                  const closeBtnHit = hitTestBtn(bar?.querySelector('[data-role="clip-close-btn"]'));
+                  const saveBtnHit = hitTestBtn(bar?.querySelector('[data-role="clip-export-btn"]'));
+                  dockChecks.push({
+                    dock,
+                    clipBarExists,
+                    clipBarWidth: barRect ? barRect.width : 0,
+                    clipBarLeft: barRect ? barRect.left : -1,
+                    clipBarRight: barRect ? barRect.right : -1,
+                    clipBarClippedButtons,
+                    segHorizontalOverflow,
+                    bodyHorizontalOverflow,
+                    dockBtnHit,
+                    closeBtnHit,
+                    saveBtnHit
+                  });
                 }
 
+                ctrl.clipController.dockPreference = "bottom";
+                ctrl.clipController.close();
                 const expandBtn = shadow.querySelector('[data-role="compact-expand-btn"]');
                 if (expandBtn) expandBtn.click();
                 await new Promise((r) => requestAnimationFrame(() => r()));
                 void BiliShotPlayerController;
                 return {
+                  clientWidth,
                   capsuleExists,
                   capsuleWidth: capRect ? capRect.width : 0,
                   capsuleLeft: capRect ? capRect.left : -1,
@@ -3674,14 +3772,11 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
                   badgeWidth: badgeRect ? badgeRect.width : 0,
                   badgeLeft: badgeRect ? badgeRect.left : -1,
                   badgeRight: badgeRect ? badgeRect.right : -1,
-                  clipBarExists,
-                  clipBarWidth: barRect ? barRect.width : 0,
-                  clipBarLeft: barRect ? barRect.left : -1,
-                  clipBarRight: barRect ? barRect.right : -1,
-                  clipBarClippedButtons,
-                  dockBtnVisible,
-                  closeBtnVisible,
-                  saveBtnVisible
+                  onboardTipClosedWidth,
+                  onboardTipClosedHeight,
+                  onboardTipClosedRight,
+                  onboardTipHiddenWhenClipOpen,
+                  dockChecks
                 };
               })()`)
               narrowRightChecks.push({ locale, vw, ...rCheck })
@@ -3710,22 +3805,32 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
         expect(c.capsuleExists).toBe(true)
         expect(c.capsuleWidth).toBeGreaterThan(150)
         expect(c.capsuleLeft).toBeGreaterThanOrEqual(0)
-        expect(c.capsuleRight).toBeLessThanOrEqual(c.vw + 0.5)
+        expect(c.capsuleRight).toBeLessThanOrEqual(c.clientWidth + 0.5)
         expect(c.capsuleClippedButtons).toEqual([])
 
         expect(c.badgeExists).toBe(true)
         expect(c.badgeWidth).toBeGreaterThan(100)
         expect(c.badgeLeft).toBeGreaterThanOrEqual(0)
-        expect(c.badgeRight).toBeLessThanOrEqual(c.vw + 0.5)
+        expect(c.badgeRight).toBeLessThanOrEqual(c.clientWidth + 0.5)
 
-        expect(c.clipBarExists).toBe(true)
-        expect(c.clipBarWidth).toBeGreaterThan(170)
-        expect(c.clipBarLeft).toBeGreaterThanOrEqual(0)
-        expect(c.clipBarRight).toBeLessThanOrEqual(c.vw + 0.5)
-        expect(c.clipBarClippedButtons).toEqual([])
-        expect(c.dockBtnVisible).toBe(true)
-        expect(c.closeBtnVisible).toBe(true)
-        expect(c.saveBtnVisible).toBe(true)
+        // R3-P2-3: First-run onboarding tip never wraps into a 1-char vertical tower & hides when ClipBar opens
+        expect(c.onboardTipClosedWidth).toBeGreaterThanOrEqual(180)
+        expect(c.onboardTipClosedHeight).toBeLessThanOrEqual(120)
+        expect(c.onboardTipClosedRight).toBeLessThanOrEqual(c.clientWidth + 0.5)
+        expect(c.onboardTipHiddenWhenClipOpen).toBe(true)
+
+        for (const dc of c.dockChecks) {
+          expect(dc.clipBarExists).toBe(true)
+          expect(dc.clipBarWidth).toBeGreaterThan(165)
+          expect(dc.clipBarLeft).toBeGreaterThanOrEqual(0)
+          expect(dc.clipBarRight).toBeLessThanOrEqual(c.clientWidth + 0.5)
+          expect(dc.clipBarClippedButtons).toEqual([])
+          expect(dc.segHorizontalOverflow).toBeLessThanOrEqual(1)
+          expect(dc.bodyHorizontalOverflow).toBeLessThanOrEqual(1)
+          expect(dc.dockBtnHit).toBe(true)
+          expect(dc.closeBtnHit).toBe(true)
+          expect(dc.saveBtnHit).toBe(true)
+        }
       }
     } finally {
       server.close()
@@ -5344,6 +5449,704 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
       expect(res.endSnapToastText).toContain("(saved 00:10 - 00:16)")
     } finally {
       server.close()
+    }
+  }, 45_000)
+
+  it("R3-P2-1 & R3-P2-2: serializes DNR release->acquire handoff across pending remove, preserves dnrInstalled on remove failure/late-timeout, and isolates duplicate requestId cleanup across CANCEL", async () => {
+    // === 1a) R3-P2-1: Normal release("first") -> acquire("second") handoff while native remove is pending ===
+    let nativeInstalled = false
+    let releaseRemoveGate!: () => void
+    const dnrCalls: string[] = []
+    const mgrHandoff = createDnrLeaseManager({
+      ruleId: 9101,
+      runtimeId: "ext_r3",
+      timeoutMs: 250,
+      getDnrApi: () => ({
+        RuleActionType: { MODIFY_HEADERS: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType },
+        HeaderOperation: { SET: "set" as chrome.declarativeNetRequest.HeaderOperation },
+        ResourceType: {
+          XMLHTTPREQUEST: "xmlhttprequest" as chrome.declarativeNetRequest.ResourceType,
+          OTHER: "other" as chrome.declarativeNetRequest.ResourceType
+        },
+        updateSessionRules: async (opts) => {
+          if (opts.addRules?.length) {
+            dnrCalls.push(`add:${opts.addRules[0].id}`)
+            nativeInstalled = true
+            return
+          }
+          if (opts.removeRuleIds?.length) {
+            dnrCalls.push("remove:start")
+            await new Promise<void>((r) => {
+              releaseRemoveGate = r
+            })
+            nativeInstalled = false
+            dnrCalls.push("remove:done")
+          }
+        }
+      })
+    })
+
+    await mgrHandoff.acquireDnrLease("first")
+    expect(nativeInstalled).toBe(true)
+    const relP = mgrHandoff.releaseDnrLease("first")
+    await Promise.resolve()
+
+    let secondAcknowledged = false
+    const secP = mgrHandoff.acquireDnrLease("second").then(() => {
+      secondAcknowledged = true
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    const acknowledgedDuringRemoval = secondAcknowledged
+    expect(acknowledgedDuringRemoval).toBe(false)
+
+    releaseRemoveGate()
+    await Promise.all([relP, secP])
+    expect(secondAcknowledged).toBe(true)
+    expect(nativeInstalled).toBe(true)
+    expect(mgrHandoff.getState().dnrInstalled).toBe(true)
+    expect(mgrHandoff.getState().activeLeaseCount).toBe(1)
+    expect(dnrCalls).toEqual(["add:9101", "remove:start", "remove:done", "add:9101"])
+
+    // === 1b) R3-P2-1: Native remove rejection preserves dnrInstalled === true and recovers on retry ===
+    let failNextRemove = true
+    let removeAttemptCount = 0
+    const mgrRetry = createDnrLeaseManager({
+      ruleId: 9101,
+      runtimeId: "ext_r3_retry",
+      timeoutMs: 250,
+      getDnrApi: () => ({
+        RuleActionType: { MODIFY_HEADERS: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType },
+        HeaderOperation: { SET: "set" as chrome.declarativeNetRequest.HeaderOperation },
+        ResourceType: {
+          XMLHTTPREQUEST: "xmlhttprequest" as chrome.declarativeNetRequest.ResourceType,
+          OTHER: "other" as chrome.declarativeNetRequest.ResourceType
+        },
+        updateSessionRules: async (opts) => {
+          if (opts.addRules?.length) return
+          if (opts.removeRuleIds?.length) {
+            removeAttemptCount++
+            if (failNextRemove) {
+              failNextRemove = false
+              throw new Error("Transient DNR remove failure")
+            }
+          }
+        }
+      })
+    })
+
+    await mgrRetry.acquireDnrLease("r1")
+    expect(mgrRetry.getState().dnrInstalled).toBe(true)
+    await mgrRetry.releaseDnrLease("r1")
+    expect(removeAttemptCount).toBe(1)
+    expect(mgrRetry.getState().dnrInstalled).toBe(true)
+    expect(mgrRetry.getState().activeLeaseCount).toBe(0)
+
+    await mgrRetry.clearIdleRuleOnBoot()
+    expect(removeAttemptCount).toBe(2)
+    expect(mgrRetry.getState().dnrInstalled).toBe(false)
+
+    // === 1c) R3-P2-1: Late addRules completion after caller timeout + transient late remove failure ===
+    let resolveSlowAdd!: () => void
+    let failLateRemoveOnce = true
+    let lateRemoveCount = 0
+    const mgrLate = createDnrLeaseManager({
+      ruleId: 9101,
+      runtimeId: "ext_r3_late",
+      timeoutMs: 30,
+      getDnrApi: () => ({
+        RuleActionType: { MODIFY_HEADERS: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType },
+        HeaderOperation: { SET: "set" as chrome.declarativeNetRequest.HeaderOperation },
+        ResourceType: {
+          XMLHTTPREQUEST: "xmlhttprequest" as chrome.declarativeNetRequest.ResourceType,
+          OTHER: "other" as chrome.declarativeNetRequest.ResourceType
+        },
+        updateSessionRules: async (opts) => {
+          if (opts.addRules?.length) {
+            await new Promise<void>((r) => {
+              resolveSlowAdd = r
+            })
+            return
+          }
+          if (opts.removeRuleIds?.length) {
+            lateRemoveCount++
+            if (failLateRemoveOnce) {
+              failLateRemoveOnce = false
+              throw new Error("Late cleanup transient error")
+            }
+          }
+        }
+      })
+    })
+
+    await expect(mgrLate.acquireDnrLease("slow_lease")).rejects.toMatchObject({
+      code: PORT_ERROR_DNR_UNAVAILABLE
+    })
+    resolveSlowAdd()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(lateRemoveCount).toBe(1)
+    expect(mgrLate.getState().dnrInstalled).toBe(true)
+
+    mgrLate.revokeAllLeasesAndClearRule(new Map())
+    await new Promise((r) => setTimeout(r, 20))
+    expect(lateRemoveCount).toBe(2)
+    expect(mgrLate.getState().dnrInstalled).toBe(false)
+
+    // === 2a) R3-P2-2: Duplicate requestId across CANCEL on direct SW fetch path ===
+    const makePort = () => {
+      const msgHandlers = new Set<(m: unknown) => void>()
+      const discHandlers = new Set<() => void>()
+      const posted: Array<Record<string, unknown>> = []
+      const port: MinimalPort = {
+        postMessage: (m) => posted.push(m as Record<string, unknown>),
+        disconnect: () => {
+          for (const fn of discHandlers) fn()
+        },
+        onMessage: { addListener: (fn) => msgHandlers.add(fn) },
+        onDisconnect: { addListener: (fn) => discHandlers.add(fn) }
+      }
+      return {
+        port,
+        posted,
+        send: (m: Record<string, unknown>) => {
+          for (const fn of msgHandlers) fn(m)
+        }
+      }
+    }
+
+    const mediaUrl = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/r3-dup.m4s?token=SEC"
+    const validGrant = {
+      grantId: "gr_r3_dup",
+      bvid: "BV1r3dup",
+      cid: 1,
+      partNumber: 1,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      allowedUrls: new Set([mediaUrl])
+    }
+
+    let releaseCallIdx = 0
+    let finishRelease1!: () => void
+    let fetchCallIdx = 0
+    let resolveFetch2!: (resp: Response) => void
+    const pDup = makePort()
+    const ctlDup = attachClipFetchPortHandler(pDup.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => validGrant as never,
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {
+        releaseCallIdx++
+        if (releaseCallIdx === 1) {
+          await new Promise<void>((r) => {
+            finishRelease1 = r
+          })
+        }
+      },
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {},
+      fetchImpl: async (_input, init) => {
+        fetchCallIdx++
+        if (fetchCallIdx === 1) {
+          return await new Promise<Response>((_res, rej) => {
+            init?.signal?.addEventListener("abort", () => {
+              const ab = new Error("Aborted")
+              ab.name = "AbortError"
+              rej(ab)
+            })
+          })
+        }
+        return await new Promise<Response>((r) => {
+          resolveFetch2 = r
+        })
+      }
+    })
+
+    pDup.send({ type: "START_JOB", jobId: "job_dup", grantId: "gr_r3_dup" })
+    pDup.send({
+      type: "FETCH_RANGE",
+      jobId: "job_dup",
+      requestId: "r_dup",
+      url: mediaUrl,
+      start: 0,
+      end: 15
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(ctlDup.getActiveRequestCount()).toBe(1)
+
+    // Cancel request #1 and immediately reuse requestId "r_dup" while #1's releaseDnrLease is still unwinding!
+    pDup.send({ type: "CANCEL", jobId: "job_dup", requestId: "r_dup" })
+    pDup.send({
+      type: "FETCH_RANGE",
+      jobId: "job_dup",
+      requestId: "r_dup",
+      url: mediaUrl,
+      start: 16,
+      end: 31
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(ctlDup.getActiveRequestCount()).toBe(1)
+
+    // Let request #1's finally block run -> MUST NOT delete request #2's activeRequests entry!
+    finishRelease1()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(ctlDup.getActiveRequestCount()).toBe(1)
+
+    const payload16 = new Uint8Array(16).fill(0x5a)
+    resolveFetch2(
+      new Response(payload16, {
+        status: 206,
+        headers: {
+          "Content-Range": "bytes 16-31/1024",
+          "Content-Length": "16"
+        }
+      })
+    )
+    await new Promise((r) => setTimeout(r, 25))
+    expect(pDup.posted.some((m) => m.type === "DONE" && m.requestId === "r_dup")).toBe(true)
+    expect(ctlDup.getActiveRequestCount()).toBe(0)
+
+    // === 2b) R3-P2-2: Duplicate requestId across synchronous CANCEL + FETCH_RANGE on DELEGATE_FETCH / pendingDelegated path ===
+    const pDel = makePort()
+    const ctlDel = attachClipFetchPortHandler(pDel.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => validGrant as never,
+      acquireDnrLease: async () => {
+        const err = new Error("DNR unavailable") as Error & { code?: string }
+        err.code = PORT_ERROR_DNR_UNAVAILABLE
+        throw err
+      },
+      releaseDnrLease: async () => {},
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {}
+    })
+
+    pDel.send({ type: "START_JOB", jobId: "job_del", grantId: "gr_r3_dup" })
+    pDel.send({
+      type: "FETCH_RANGE",
+      jobId: "job_del",
+      requestId: "r_del_dup",
+      url: mediaUrl,
+      start: 0,
+      end: 31
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(
+      pDel.posted.filter((m) => m.type === "DELEGATE_FETCH" && m.requestId === "r_del_dup").length
+    ).toBe(1)
+
+    // Synchronously CANCEL #1 and immediately register #2 under the SAME "r_del_dup" key:
+    // #1's settlement microtask runs AFTER #2 is already in `activeRequests`, proving #1's finally NEVER evicts #2!
+    pDel.send({ type: "CANCEL", jobId: "job_del", requestId: "r_del_dup" })
+    pDel.send({
+      type: "FETCH_RANGE",
+      jobId: "job_del",
+      requestId: "r_del_dup",
+      url: mediaUrl,
+      start: 32,
+      end: 63
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(
+      pDel.posted.filter((m) => m.type === "DELEGATE_FETCH" && m.requestId === "r_del_dup").length
+    ).toBe(2)
+    expect(ctlDel.getActiveRequestCount()).toBe(1)
+
+    pDel.send({
+      type: "DELEGATE_SETTLED",
+      jobId: "job_del",
+      requestId: "r_del_dup",
+      ok: true,
+      byteLength: 32
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(ctlDel.getActiveRequestCount()).toBe(0)
+  })
+
+  it("R3-P2-4 & R3-P2-5: restores video.currentTime when exportInFlight aborts recaptureFrame mid-seek and deduplicates identical burned-in CJK subtitles over moving fruit/kitchen backgrounds across CPU & WebGPU", async () => {
+    // === 1) R3-P2-5 (Deterministic CPU 128x32 ternary glyph + dark-outline mask deduplication) ===
+    const renderSyntheticFruitSubtitle128 = (
+      bgShift: number,
+      sentenceId: number
+    ): { fine: Uint8Array; sub64: Uint8Array } => {
+      const W2 = SUBTITLE_FINE_SAMPLE_WIDTH // 128
+      const H2 = SUBTITLE_FINE_SAMPLE_HEIGHT // 32
+      const rgba = new Uint8Array(W2 * H2 * 4)
+      for (let y = 0; y < H2; y++) {
+        for (let x = 0; x < W2; x++) {
+          // Bright orange grapefruit + moving hand/cutting board (luma ~ 130..195, smooth local contrast)
+          const inGrapefruit =
+            Math.hypot(x - (44 + bgShift * 7), (y - 16) * 1.4) < 26 ||
+            Math.hypot(x - (86 - bgShift * 6), (y - 15) * 1.3) < 22
+          const wave = Math.round(22 * Math.sin((x + bgShift * 9) * 0.18 + y * 0.25))
+          const r = inGrapefruit ? Math.min(245, 225 + wave) : Math.max(35, 115 + wave)
+          const g = inGrapefruit ? Math.min(205, 155 + wave) : Math.max(30, 92 + wave)
+          const b = inGrapefruit ? Math.max(20, 68 + wave) : Math.max(25, 70 + wave)
+          const off = (y * W2 + x) * 4
+          rgba[off] = r
+          rgba[off + 1] = g
+          rgba[off + 2] = b
+          rgba[off + 3] = 255
+        }
+      }
+
+      // Burn CJK-like white glyph core (248) + 2px dark outline (20) at distinct horizontal spans per sentence
+      const charCount = sentenceId === 1 ? 7 : sentenceId === 2 ? 4 : 9
+      const charW = 9
+      const totalW = charCount * charW
+      const startX = Math.floor((W2 - totalW) / 2)
+      // Step 1: 2px dark outline halo around foreground strokes
+      const coreMap = new Uint8Array(W2 * H2)
+      for (let c = 0; c < charCount; c++) {
+        const cx0 = startX + c * charW
+        for (let dy = 0; dy < 10; dy++) {
+          const y = 11 + dy
+          for (let dx = 1; dx < charW - 1; dx++) {
+            const x = cx0 + dx
+            const strokeOn =
+              ((c * 29 + dx * 13 + dy * 17 + sentenceId * 61) % 7) < 3 ||
+              (dy === ((sentenceId * 3 + c) % 8) + 1 && dx >= 1 && dx <= charW - 3)
+            if (strokeOn) {
+              coreMap[y * W2 + x] = 1
+            }
+          }
+        }
+      }
+      for (let y = 9; y <= 22; y++) {
+        for (let x = Math.max(2, startX - 2); x < Math.min(W2 - 2, startX + totalW + 2); x++) {
+          const off = (y * W2 + x) * 4
+          if (coreMap[y * W2 + x]) {
+            rgba[off] = 248
+            rgba[off + 1] = 248
+            rgba[off + 2] = 248
+          } else {
+            let nearCore = false
+            for (let oy = -2; oy <= 2 && !nearCore; oy++) {
+              for (let ox = -2; ox <= 2; ox++) {
+                if (coreMap[(y + oy) * W2 + (x + ox)]) {
+                  nearCore = true
+                  break
+                }
+              }
+            }
+            if (nearCore) {
+              rgba[off] = 18
+              rgba[off + 1] = 18
+              rgba[off + 2] = 20
+            }
+          }
+        }
+      }
+
+      return {
+        fine: rgbaToGrayscaleLuma(rgba, W2, H2),
+        sub64: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
+      }
+    }
+
+    const s1a = renderSyntheticFruitSubtitle128(0, 1)
+    const s1b = renderSyntheticFruitSubtitle128(4, 1)
+    const s2a = renderSyntheticFruitSubtitle128(5, 2)
+    const sameSim = computeGlyphMaskDice(
+      buildSubtitleGlyphMask(s1a.fine),
+      buildSubtitleGlyphMask(s1b.fine)
+    )
+    const diffSim = computeGlyphMaskDice(
+      buildSubtitleGlyphMask(s1b.fine),
+      buildSubtitleGlyphMask(s2a.fine)
+    )
+    expect(sameSim.activeA).toBeGreaterThanOrEqual(36)
+    expect(sameSim.dice).toBeGreaterThanOrEqual(0.85)
+    expect(diffSim.dice).toBeLessThan(0.45)
+
+    const cpuDet = new SubtitleChangeDetector({
+      settleDurationMs: 220,
+      minCaptureIntervalMs: 350
+    })
+    const capturedSentences: number[] = []
+    let simNow = 1000
+    // Sentence 1 stays on screen for 12 frames (~1.44s) while orange grapefruit shifts vigorously every frame -> MUST capture ONCE!
+    for (let f = 0; f < 12; f++) {
+      const fr = renderSyntheticFruitSubtitle128(f, 1)
+      const dec = cpuDet.evaluate(
+        fr.sub64,
+        simNow,
+        SUBTITLE_SAMPLE_WIDTH,
+        SUBTITLE_SAMPLE_HEIGHT,
+        null,
+        fr.fine
+      )
+      if (dec === "capture") capturedSentences.push(1)
+      simNow += 120
+    }
+    // Sentence 2 replaces Sentence 1 -> MUST capture ONCE!
+    for (let f = 0; f < 10; f++) {
+      const fr = renderSyntheticFruitSubtitle128(f + 12, 2)
+      const dec = cpuDet.evaluate(
+        fr.sub64,
+        simNow,
+        SUBTITLE_SAMPLE_WIDTH,
+        SUBTITLE_SAMPLE_HEIGHT,
+        null,
+        fr.fine
+      )
+      if (dec === "capture") capturedSentences.push(2)
+      simNow += 120
+    }
+    // Sentence 3 replaces Sentence 2 over continued motion -> MUST capture ONCE!
+    for (let f = 0; f < 10; f++) {
+      const fr = renderSyntheticFruitSubtitle128(f + 22, 3)
+      const dec = cpuDet.evaluate(
+        fr.sub64,
+        simNow,
+        SUBTITLE_SAMPLE_WIDTH,
+        SUBTITLE_SAMPLE_HEIGHT,
+        null,
+        fr.fine
+      )
+      if (dec === "capture") capturedSentences.push(3)
+      simNow += 120
+    }
+    expect(capturedSentences).toEqual([1, 2, 3])
+
+    // === 2) Real Chromium E2E for R3-P2-4 (recaptureFrame prevTime restore on mid-flight exportInFlight) & R3-P2-5 (WebGPU + CPU CJK deduplication) ===
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "bs-r3-p24-"))
+    const webmPath = join(tmpDir, "r3-seek.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x180:rate=15:duration=3",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "5",
+        "-b:v",
+        "200k",
+        webmPath
+      ],
+      { stdio: "ignore" }
+    )
+    const webmBuf = readFileSync(webmPath)
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+          import { AdaptiveSubtitleChangeDetector, WebGpuSubtitleDetector } from "./src/core/subtitle-change-detector.ts";
+          (window as any).__R3Suite = { BiliShotPlayerController, AdaptiveSubtitleChangeDetector, WebGpuSubtitleDetector };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      target: "chrome113",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      const u = req.url || "/"
+      if (u.startsWith("/bundle.js")) {
+        res.writeHead(200, { "Content-Type": "application/javascript" })
+        res.end(bundleJs)
+        return
+      }
+      if (u.startsWith("/r3-seek.webm")) {
+        res.writeHead(200, {
+          "Content-Type": "video/webm",
+          "Content-Length": String(webmBuf.byteLength),
+          "Accept-Ranges": "bytes"
+        })
+        res.end(webmBuf)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><body style="margin:0;background:#111">
+        <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:640px;height:360px">
+          <div class="bpx-player-video-area" style="position:relative;width:100%;height:100%">
+            <div class="bpx-player-video-perch" style="width:100%;height:100%">
+              <video id="v" src="/r3-seek.webm" muted preload="auto" style="width:100%;height:100%"></video>
+            </div>
+            <div class="bpx-player-control-wrap">
+              <div class="bpx-player-control-bottom" style="display:flex;height:40px">
+                <div class="bpx-player-control-bottom-right" style="display:flex;align-items:center">
+                  <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:32px;height:24px"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <canvas id="c1080" width="1920" height="1080"></canvas>
+        <script src="/bundle.js"></script>
+      </body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const res = await withCustomChromePage(
+        chromePath,
+        ["--enable-unsafe-webgpu"],
+        `http://127.0.0.1:${port}/video/BV1r3verify`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            blobUntouched: boolean
+            seekReachedTargetDuringRecapture: boolean
+            restoredCurrentTime: number
+            cpuCapturedCues: number[]
+            hasGpu: boolean
+            gpuCapturedCues: number[]
+          }>(`(async () => {
+            const { BiliShotPlayerController, AdaptiveSubtitleChangeDetector, WebGpuSubtitleDetector } = window.__R3Suite;
+            const v = document.getElementById("v");
+            if (v.readyState < 2) {
+              await new Promise((r) => v.addEventListener("loadeddata", r, { once: true }));
+            }
+
+            const seekWait = async (t) => {
+              v.currentTime = t;
+              await new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+            };
+
+            const ctrl = new BiliShotPlayerController();
+            await ctrl.init();
+            const stitchCtrl = ctrl.stitchController;
+
+            // Capture frame #0 at t = 0.25s, then advance user playhead to t = 2.15s
+            await seekWait(0.25);
+            await stitchCtrl.addCurrentFrame({ silent: true });
+            const frame0 = stitchCtrl.frames[0];
+            const origBlob = frame0.blob;
+
+            await seekWait(2.15);
+            let seekReachedTargetDuringRecapture = false;
+            const onRecaptureSeeked = () => {
+              if (Math.abs(v.currentTime - 0.25) < 0.35 && !stitchCtrl.exportInFlight) {
+                seekReachedTargetDuringRecapture = true;
+                // Flip exportInFlight mid-recapture AFTER video has already seeked to 0.25s!
+                stitchCtrl.exportInFlight = true;
+              }
+            };
+            v.addEventListener("seeked", onRecaptureSeeked);
+            await stitchCtrl.recaptureFrame(frame0.id);
+            v.removeEventListener("seeked", onRecaptureSeeked);
+            stitchCtrl.exportInFlight = false;
+
+            const blobUntouched = frame0.blob === origBlob;
+            const restoredCurrentTime = v.currentTime;
+            ctrl.destroy();
+
+            // === R3-P2-5 in Real Chromium Canvas2D + WebGPU ===
+            const c = document.getElementById("c1080");
+            const ctx = c.getContext("2d");
+            const lines = [
+              "做了一晚上噩梦",
+              "梦见我爸",
+              "天明的时候又睡着了"
+            ];
+            const paintFruitCue = (cueIdx, bgPhase) => {
+              ctx.fillStyle = "#3a2c22";
+              ctx.fillRect(0, 0, 1920, 1080);
+              // Smooth photographic orange grapefruit + warm cutting-board motion directly behind burned-in subtitle band
+              for (let i = 0; i < 5; i++) {
+                const gx = 360 + ((i * 260 + bgPhase * 110) % 1200);
+                const gy = 890 + ((i * 31 + bgPhase * 17) % 110);
+                const grad = ctx.createRadialGradient(gx, gy, 18, gx, gy, 175);
+                grad.addColorStop(0, i % 2 === 0 ? "rgba(245, 162, 78, 0.92)" : "rgba(222, 184, 132, 0.88)");
+                grad.addColorStop(1, "rgba(58, 44, 34, 0)");
+                ctx.fillStyle = grad;
+                ctx.fillRect(gx - 180, gy - 180, 360, 360);
+              }
+              ctx.font = "bold 58px sans-serif";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.lineJoin = "round";
+              ctx.lineWidth = 11;
+              ctx.strokeStyle = "#101014";
+              ctx.fillStyle = "#fbfbfc";
+              ctx.strokeText(lines[cueIdx], 960, 948);
+              ctx.fillText(lines[cueIdx], 960, 948);
+            };
+
+            const cpuOnly = new AdaptiveSubtitleChangeDetector({
+              settleDurationMs: 220,
+              minCaptureIntervalMs: 350,
+              gpu: undefined
+            });
+            // Force CPU backend explicitly by passing null adapter
+            const cpuDetReal = new AdaptiveSubtitleChangeDetector({
+              settleDurationMs: 220,
+              minCaptureIntervalMs: 350,
+              gpu: { requestAdapter: async () => null }
+            });
+            void cpuOnly.destroy();
+
+            const cpuCapturedCues = [];
+            let tSim = 1000;
+            for (let cue = 0; cue < lines.length; cue++) {
+              for (let f = 0; f < 10; f++) {
+                paintFruitCue(cue, cue * 10 + f);
+                const d = await cpuDetReal.evaluateVideo(c, tSim);
+                if (d === "capture") cpuCapturedCues.push(cue);
+                tSim += 120;
+              }
+            }
+            cpuDetReal.destroy();
+
+            const adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+            let hasGpu = false;
+            const gpuCapturedCues = [];
+            if (adapter) {
+              const gpuDet = new WebGpuSubtitleDetector({
+                settleDurationMs: 220,
+                minCaptureIntervalMs: 350
+              });
+              hasGpu = await gpuDet.init();
+              if (hasGpu) {
+                let tGpu = 1000;
+                for (let cue = 0; cue < lines.length; cue++) {
+                  for (let f = 0; f < 10; f++) {
+                    paintFruitCue(cue, cue * 10 + f);
+                    const d = await gpuDet.evaluateFrame(c, tGpu);
+                    if (d === "capture") gpuCapturedCues.push(cue);
+                    tGpu += 120;
+                  }
+                }
+              }
+              gpuDet.destroy();
+            }
+
+            return {
+              blobUntouched,
+              seekReachedTargetDuringRecapture,
+              restoredCurrentTime,
+              cpuCapturedCues,
+              hasGpu,
+              gpuCapturedCues
+            };
+          })()`)
+        }
+      )
+
+      expect(res.blobUntouched).toBe(true)
+      expect(res.seekReachedTargetDuringRecapture).toBe(true)
+      expect(Math.abs(res.restoredCurrentTime - 2.15)).toBeLessThan(0.25)
+      expect(res.cpuCapturedCues).toEqual([0, 1, 2])
+      if (res.hasGpu) {
+        expect(res.gpuCapturedCues).toEqual([0, 1, 2])
+      }
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 45_000)
 })

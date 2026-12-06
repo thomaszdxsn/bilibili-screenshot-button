@@ -288,9 +288,11 @@ export class BiliShotPlayerController {
           this.stitchController.closeWorkbenchForOtherPanel()
         }
         this.stitchController.setCompactMode(isOpen)
+        this.positionOnboardingTip()
       },
       onDockLayoutChange: (info) => {
         this.stitchController.onClipBarDockLayoutChanged(info)
+        this.positionOnboardingTip()
       }
     })
   }
@@ -928,6 +930,20 @@ export class BiliShotPlayerController {
     })
   }
 
+  private getVisibleViewportSize(): { width: number; height: number } {
+    const rawW = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 0
+    const rawH = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 0
+    const docEl = typeof document !== "undefined" ? document.documentElement : null
+    const clientW =
+      docEl && typeof docEl.clientWidth === "number" && docEl.clientWidth > 0 ? docEl.clientWidth : 0
+    const clientH =
+      docEl && typeof docEl.clientHeight === "number" && docEl.clientHeight > 0 ? docEl.clientHeight : 0
+    return {
+      width: rawW > 0 && clientW > 0 ? Math.min(rawW, clientW) : clientW || rawW,
+      height: rawH > 0 && clientH > 0 ? Math.min(rawH, clientH) : clientH || rawH
+    }
+  }
+
   private positionOnboardingTip(anchorEl: HTMLElement | null = this.onboardAnchorEl): void {
     if (this.destroyed) return
     const tip = this.onboardTipEl
@@ -943,9 +959,14 @@ export class BiliShotPlayerController {
       this.teardownOnboardingTipUi()
       return
     }
+    // R3-P2-3: Hide onboarding tip whenever ClipBar, Stitch modal, Settings modal, or micro-menu
+    // is open so first-run guidance NEVER overlaps or blocks Close / Dock / Save controls!
     if (
       this.isNativeVideoFullscreen() ||
-      (this.microMenuEl && this.microMenuEl.isConnected)
+      (this.microMenuEl && this.microMenuEl.isConnected) ||
+      this.clipController.isOpen() ||
+      this.stitchController.isModalOpen() ||
+      Boolean(this.settingsModalEl && this.settingsModalEl.isConnected)
     ) {
       tip.hidden = true
       return
@@ -962,21 +983,26 @@ export class BiliShotPlayerController {
       container && container !== document.body && typeof container.getBoundingClientRect === "function"
         ? container.getBoundingClientRect()
         : null
-    const viewport = { width: window.innerWidth, height: window.innerHeight }
+    const viewport = this.getVisibleViewportSize()
     const bounds = computeOnboardingTipBounds(cRect, viewport)
     if (!bounds.canFit) {
       tip.hidden = true
       return
     }
 
-    // Apply constrained maxWidth FIRST so text wraps inside narrow players before measuring final size
+    // R3-P2-3: Reset `left`/`top`/`right` to top-left BEFORE measuring `getBoundingClientRect()`!
+    // Otherwise a previous wide-screen `left` (e.g. 200px) compresses `position: fixed` against a
+    // narrowed 280px `clientWidth` into an 80px 1-character-per-line vertical strip!
+    tip.style.left = `${ONBOARD_TIP_EDGE_PX}px`
+    tip.style.top = `${ONBOARD_TIP_EDGE_PX}px`
+    tip.style.right = "auto"
     tip.style.maxWidth = `${bounds.maxWidth}px`
     tip.hidden = false
     const tipRect = tip.getBoundingClientRect()
 
     const pos = computeOnboardingTipPosition({
       anchorRect: rect,
-      tipSize: { width: tipRect.width || 260, height: tipRect.height || 38 },
+      tipSize: { width: tipRect.width || Math.min(260, bounds.maxWidth), height: tipRect.height || 38 },
       containerRect: cRect,
       viewport
     })
@@ -1428,14 +1454,15 @@ export class BiliShotPlayerController {
     const menuW = menuRect.width || 248
     const naturalH = menuRect.height || 248
 
+    const vp = this.getVisibleViewportSize()
     const edge = 8
     const gapTarget = 4
     const availAbove = Math.floor(btnRect.top - gapTarget - edge)
-    const availBelow = Math.floor(window.innerHeight - btnRect.bottom - gapTarget - edge)
+    const availBelow = Math.floor(vp.height - btnRect.bottom - gapTarget - edge)
 
     let left = Math.max(
       edge,
-      Math.min(window.innerWidth - menuW - edge, btnRect.left + btnRect.width / 2 - menuW / 2)
+      Math.min(vp.width - menuW - edge, btnRect.left + btnRect.width / 2 - menuW / 2)
     )
     let top: number
     let allowBridge = false
