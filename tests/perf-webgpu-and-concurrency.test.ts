@@ -4545,8 +4545,16 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
         proc.kill("SIGKILL")
         await new Promise((r) => proc.once("exit", r))
       }
-      rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-      rmSync(mediaDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      try {
+        rmSync(userData, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 })
+      } catch {
+        // ignore delayed Chrome zygote file release on Linux CI
+      }
+      try {
+        rmSync(mediaDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 })
+      } catch {
+        // ignore
+      }
     }
   }, 60_000)
 
@@ -6148,7 +6156,11 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
       }
     } finally {
       server.close()
-      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      try {
+        rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 })
+      } catch {
+        // ignore
+      }
     }
   }, 45_000)
 })
