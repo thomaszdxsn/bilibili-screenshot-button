@@ -8759,10 +8759,12 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
         async (evalInPage) => {
           return await evalInPage<{
             initialized: boolean
+            hasSystemCjkFont: boolean
             phasesTested: number
             cpuExactCount: number
             gpuExactCount: number
             parityCount: number
+            vecCpuExactCount: number
             failures: unknown[]
           }>(`(async () => {
             const M = window.R6OccMod;
@@ -8771,16 +8773,61 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
             const gpu = new M.WebGpuSubtitleDetector();
             const initialized = await gpu.init();
 
+            const probe = document.createElement("canvas");
+            probe.width = 64; probe.height = 64;
+            const pctx = probe.getContext("2d", { willReadFrequently: true });
+            const drawProbe = (ch) => {
+              pctx.fillStyle = "#000";
+              pctx.fillRect(0, 0, 64, 64);
+              pctx.font = "700 44px 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif";
+              pctx.fillStyle = "#fff";
+              pctx.fillText(ch, 8, 48);
+              return pctx.getImageData(0, 0, 64, 64).data;
+            };
+            const dA = drawProbe("昨");
+            const dB = drawProbe("睡");
+            let diffPx = 0;
+            for (let i = 0; i < dA.length; i += 4) if (Math.abs(dA[i] - dB[i]) > 32) diffPx++;
+            const hasSystemCjkFont = diffPx >= 20;
+
             const c = document.createElement("canvas");
             c.width = 640; c.height = 360;
             const ctx = c.getContext("2d");
+
+            // Deterministic outlined multi-stroke Chinese glyph renderer for bare Linux CI runners lacking CJK system fonts
+            const drawVectorCjkLine = (text, cx, cy) => {
+              const chars = Array.from(text);
+              const slotW = 22;
+              const startX = cx - ((chars.length - 1) * slotW) / 2;
+              for (const pass of ["stroke", "fill"]) {
+                ctx.save();
+                ctx.beginPath();
+                chars.forEach((ch, idx) => {
+                  const gx = startX + idx * slotW;
+                  const code = ch.codePointAt(0) || 65;
+                  const v1 = ((code * 17) % 7) - 3;
+                  const v2 = ((code * 31) % 7) - 3;
+                  // Top & bottom horizontal bars + 2 distinct interior verticals/diagonals per character code
+                  ctx.moveTo(gx - 7, cy - 7); ctx.lineTo(gx + 7, cy - 7);
+                  ctx.moveTo(gx - 6, cy); ctx.lineTo(gx + 6, cy + (v1 > 0 ? 1 : -1));
+                  ctx.moveTo(gx - 8, cy + 7); ctx.lineTo(gx + 8, cy + 7);
+                  ctx.moveTo(gx - 4 + (v1 % 2), cy - 8); ctx.lineTo(gx - 3, cy + 8);
+                  ctx.moveTo(gx + 3, cy - 8); ctx.lineTo(gx + 4 + (v2 % 2), cy + 8);
+                });
+                ctx.lineCap = "round";
+                ctx.lineJoin = "round";
+                ctx.lineWidth = pass === "stroke" ? 5.2 : 2.1;
+                ctx.strokeStyle = pass === "stroke" ? "#101010" : "#f7f7f7";
+                ctx.stroke();
+                ctx.restore();
+              }
+            };
 
             // Paint a realistic 640x360 cooking/fruit scene at time tSec (0..8.5s):
             // - 0.0..2.8s: Cue 0 "昨天晚上没睡好" (with skin-toned hand/knife sweeping across 1.0..2.0s covering 1 char, then uncovering 2.0..2.8s!)
             // - 2.9..5.7s: Cue 1 "天明的时候又睡着了" (with bright white bowl/fruit highlight moving near right margin 3.9..5.2s!)
             // - 5.8..8.2s: Cue 2 "发现老公现在越来越开窍了"
-            const paintFrame640 = (tSec) => {
-              // Moving textured kitchen counter background
+            const paintFrame640 = (tSec, forceVector = false) => {
               const shift = tSec * 38;
               for (let band = 0; band < 18; band++) {
                 const y = band * 20;
@@ -8809,17 +8856,21 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
               }
 
               if (text) {
-                ctx.save();
-                ctx.font = "700 22px 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', system-ui, sans-serif";
-                ctx.textAlign = "center";
-                ctx.textBaseline = "middle";
-                ctx.strokeStyle = "#101010";
-                ctx.lineWidth = 4.5;
-                ctx.lineJoin = "round";
-                ctx.fillStyle = "#f7f7f7";
-                ctx.strokeText(text, 320, 318);
-                ctx.fillText(text, 320, 318);
-                ctx.restore();
+                if (hasSystemCjkFont && !forceVector) {
+                  ctx.save();
+                  ctx.font = "700 22px 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', system-ui, sans-serif";
+                  ctx.textAlign = "center";
+                  ctx.textBaseline = "middle";
+                  ctx.strokeStyle = "#101010";
+                  ctx.lineWidth = 4.5;
+                  ctx.lineJoin = "round";
+                  ctx.fillStyle = "#f7f7f7";
+                  ctx.strokeText(text, 320, 318);
+                  ctx.fillText(text, 320, 318);
+                  ctx.restore();
+                } else {
+                  drawVectorCjkLine(text, 320, 318);
+                }
               }
 
               // Partial occlusion 1: skin-toned hand/knife partially occluding "睡" during 1.05..1.95s (held > 400ms!), then uncovering 2.0..2.75s!
@@ -8838,7 +8889,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
               return cueIdx;
             };
 
-            let phasesTested = 0, cpuExactCount = 0, gpuExactCount = 0, parityCount = 0;
+            let phasesTested = 0, cpuExactCount = 0, gpuExactCount = 0, parityCount = 0, vecCpuExactCount = 0;
             const failures = [];
             for (const stepMs of [200, 233]) {
               for (const phaseMs of [0, 67, 133]) {
@@ -8848,7 +8899,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
                 const cpuCues = [];
                 const gpuCues = [];
                 for (let tMs = 200 + phaseMs; tMs <= 8200; tMs += stepMs) {
-                  const cueIdx = paintFrame640(tMs / 1000);
+                  const cueIdx = paintFrame640(tMs / 1000, false);
                   const b = sampler.sampleBands(c);
                   if (cpu.evaluate(b.subtitleLuma, tMs, 64, 16, null, b.fineLuma) === "capture") {
                     cpuCues.push(cueIdx);
@@ -8865,25 +8916,40 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
                 if (gpuOk) gpuExactCount++;
                 if (parOk) parityCount++;
                 if (!cpuOk || !gpuOk || !parOk) {
-                  failures.push({ stepMs, phaseMs, cpuCues, gpuCues });
+                  failures.push({ mode: "primary", stepMs, phaseMs, cpuCues, gpuCues });
                 }
+
+                // Always verify deterministic vector CJK fallback too so macOS proves Linux CI parity!
+                const vecCpu = new M.SubtitleChangeDetector();
+                const vecCues = [];
+                for (let tMs = 200 + phaseMs; tMs <= 8200; tMs += stepMs) {
+                  const cueIdx = paintFrame640(tMs / 1000, true);
+                  const b = sampler.sampleBands(c);
+                  if (vecCpu.evaluate(b.subtitleLuma, tMs, 64, 16, null, b.fineLuma) === "capture") {
+                    vecCues.push(cueIdx);
+                  }
+                }
+                if (JSON.stringify(vecCues) === "[0,1,2]") vecCpuExactCount++;
+                else failures.push({ mode: "vectorFallback", stepMs, phaseMs, vecCues });
               }
             }
 
             sampler.dispose();
             gpu.destroy();
-            return { initialized, phasesTested, cpuExactCount, gpuExactCount, parityCount, failures };
+            return { initialized, hasSystemCjkFont, phasesTested, cpuExactCount, gpuExactCount, parityCount, vecCpuExactCount, failures };
           })()`)
         }
       )
 
       if (process.platform === "darwin") {
         expect(out.initialized).toBe(true)
+        expect(out.hasSystemCjkFont).toBe(true)
       }
       expect(out.failures).toEqual([])
       expect(out.cpuExactCount).toBe(out.phasesTested)
       expect(out.gpuExactCount).toBe(out.phasesTested)
       expect(out.parityCount).toBe(out.phasesTested)
+      expect(out.vecCpuExactCount).toBe(out.phasesTested)
     } finally {
       server.close()
     }
