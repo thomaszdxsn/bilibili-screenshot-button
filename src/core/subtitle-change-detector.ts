@@ -58,6 +58,15 @@ export interface SubtitleChangeDetectorOptions {
 }
 
 /**
+ * Converts a single 8-bit RGB triple into an 8-bit Rec.709 luminance sample using exact integer
+ * fixed-point rounding (`(2126*R + 7152*G + 722*B + 5000) / 10000`), matching `SUBTITLE_DIFF_WGSL`
+ * bit-for-bit across all 16,777,216 RGB combinations (`R6-P2-1`).
+ */
+export function rgbToRec709LumaByte(r: number, g: number, b: number): number {
+  return ((2126 * r + 7152 * g + 722 * b + 5000) / 10000) | 0
+}
+
+/**
  * Converts RGBA pixel buffer into an 8-bit grayscale luminance array (Rec.709).
  */
 export function rgbaToGrayscaleLuma(
@@ -69,16 +78,39 @@ export function rgbaToGrayscaleLuma(
   const out = new Uint8Array(count)
   for (let i = 0; i < count; i++) {
     const off = i * 4
-    out[i] = Math.round(
-      0.2126 * rgba[off] + 0.7152 * rgba[off + 1] + 0.0722 * rgba[off + 2]
-    )
+    out[i] = ((2126 * rgba[off] + 7152 * rgba[off + 1] + 722 * rgba[off + 2] + 5000) / 10000) | 0
   }
   return out
 }
 
 /**
- * Downsamples a 2x-oversampled `(width*2) x (height*2)` RGBA buffer using the exact same
- * 4-tap box average + Rec.709 luma rounding as the WebGPU compute shader.
+ * Downsamples a `(outWidth*2) x (outHeight*2)` 8-bit fine luminance grid to `outWidth x outHeight`
+ * using the exact `(l00 + l10 + l01 + l11 + 2) >>> 2` integer box average from `SUBTITLE_DIFF_WGSL`.
+ */
+export function downsampleFineLuma2xBox(
+  fineLuma: Uint8Array,
+  outWidth = SUBTITLE_SAMPLE_WIDTH,
+  outHeight = SUBTITLE_SAMPLE_HEIGHT,
+  srcRowOffset = 0
+): Uint8Array {
+  const srcStride = outWidth * 2
+  const out = new Uint8Array(outWidth * outHeight)
+  for (let gy = 0; gy < outHeight; gy++) {
+    const r0 = (srcRowOffset + gy * 2) * srcStride
+    const r1 = r0 + srcStride
+    for (let gx = 0; gx < outWidth; gx++) {
+      const sx0 = gx * 2
+      out[gy * outWidth + gx] =
+        (fineLuma[r0 + sx0] + fineLuma[r0 + sx0 + 1] + fineLuma[r1 + sx0] + fineLuma[r1 + sx0 + 1] + 2) >>> 2
+    }
+  }
+  return out
+}
+
+/**
+ * Downsamples a 2x-oversampled `(outWidth*2) x (outHeight*2)` RGBA buffer using the exact same
+ * per-texel Rec.709 integer rounding followed by `(l00 + l10 + l01 + l11 + 2) >>> 2` 4-tap box
+ * quantization as `SUBTITLE_DIFF_WGSL` Stage 1 + Stage 2 (`R6-P2-1`).
  */
 export function rgba2xBoxToGrayscaleLuma(
   rgba2x: Uint8ClampedArray | Uint8Array,
@@ -98,13 +130,45 @@ export function rgba2xBoxToGrayscaleLuma(
       const o10 = (sy0 * srcStride + sx1) * 4
       const o01 = (sy1 * srcStride + sx0) * 4
       const o11 = (sy1 * srcStride + sx1) * 4
-      const r = (rgba2x[o00] + rgba2x[o10] + rgba2x[o01] + rgba2x[o11]) * 0.25
-      const g = (rgba2x[o00 + 1] + rgba2x[o10 + 1] + rgba2x[o01 + 1] + rgba2x[o11 + 1]) * 0.25
-      const b = (rgba2x[o00 + 2] + rgba2x[o10 + 2] + rgba2x[o01 + 2] + rgba2x[o11 + 2]) * 0.25
-      out[gy * outWidth + gx] = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)
+      const l00 = ((2126 * rgba2x[o00] + 7152 * rgba2x[o00 + 1] + 722 * rgba2x[o00 + 2] + 5000) / 10000) | 0
+      const l10 = ((2126 * rgba2x[o10] + 7152 * rgba2x[o10 + 1] + 722 * rgba2x[o10 + 2] + 5000) / 10000) | 0
+      const l01 = ((2126 * rgba2x[o01] + 7152 * rgba2x[o01 + 1] + 722 * rgba2x[o01 + 2] + 5000) / 10000) | 0
+      const l11 = ((2126 * rgba2x[o11] + 7152 * rgba2x[o11 + 1] + 722 * rgba2x[o11 + 2] + 5000) / 10000) | 0
+      out[gy * outWidth + gx] = (l00 + l10 + l01 + l11 + 2) >>> 2
     }
   }
   return out
+}
+
+/**
+ * Gathers a `128x32` fine luma grid and `64x16` box-averaged luma grid from an unscaled `sw x sh`
+ * RGBA strip at the exact integer point coordinates used by `samplePointLuma128` in `SUBTITLE_DIFF_WGSL`.
+ */
+export function sampleRgbaStripToFineAndCoarseLuma(
+  rgbaStrip: Uint8ClampedArray | Uint8Array,
+  sw: number,
+  sh: number
+): { fineLuma: Uint8Array; subtitleLuma: Uint8Array } {
+  const safeW = Math.max(1, sw | 0)
+  const safeH = Math.max(1, sh | 0)
+  const halfW = safeW >>> 1
+  const halfH = safeH >>> 1
+  const fineLuma = new Uint8Array(SUBTITLE_FINE_SAMPLE_COUNT)
+  for (let gy = 0; gy < SUBTITLE_FINE_SAMPLE_HEIGHT; gy++) {
+    const ly = Math.min(safeH - 1, (gy * safeH + halfH) >>> 5)
+    const rowBase = ly * safeW
+    const outRow = gy * SUBTITLE_FINE_SAMPLE_WIDTH
+    for (let gx = 0; gx < SUBTITLE_FINE_SAMPLE_WIDTH; gx++) {
+      const lx = Math.min(safeW - 1, (gx * safeW + halfW) >>> 7)
+      const off = (rowBase + lx) * 4
+      fineLuma[outRow + gx] =
+        ((2126 * rgbaStrip[off] + 7152 * rgbaStrip[off + 1] + 722 * rgbaStrip[off + 2] + 5000) / 10000) | 0
+    }
+  }
+  return {
+    fineLuma,
+    subtitleLuma: downsampleFineLuma2xBox(fineLuma)
+  }
 }
 
 /**
@@ -501,23 +565,29 @@ export function isTileGlyphMutated(
   coreXor: number,
   coreA: number,
   coreB: number,
-  outlineSum: number
+  outlineA: number,
+  outlineB?: number
 ): boolean {
+  const oA = outlineB === undefined ? outlineA >>> 1 : outlineA
+  const oB = outlineB === undefined ? outlineA - oA : outlineB
   const coreSum = coreA + coreB
-  if (swap12 >= 4) return true
-  if (swap12 >= 3 && 9 * coreXor >= coreSum) return true
-  if (swap12 >= 2 && outlineSum >= 10 && 8 * coreXor > coreSum) return true
+  const outlineSum = oA + oB
+  if (swap12 >= 6 && outlineSum >= 16 && 2 * coreXor >= coreSum) return true
+  if (swap12 >= 4 && oA >= 6 && oB >= 6 && outlineSum >= 14) return true
+  if (swap12 >= 2 && oA >= 6 && oB >= 6 && outlineSum >= 14 && 9 * coreXor >= coreSum) return true
   if (
     swap12 >= 1 &&
-    coreA >= 1 &&
-    coreB >= 1 &&
+    coreA >= 2 &&
+    coreB >= 2 &&
     coreXor >= 3 &&
-    outlineSum >= 12 &&
-    10 * coreXor >= 3 * coreSum
+    oA >= 16 &&
+    oB >= 16 &&
+    10 * coreXor >= 3 * coreSum &&
+    (coreSum <= 12 || (coreXor + coreA >= coreB + 4 && coreXor + coreB >= coreA + 4))
   ) {
     return true
   }
-  if (coreXor >= 18 && outlineSum >= 10 && 5 * coreXor >= 3 * coreSum) return true
+  if (coreXor >= 18 && outlineSum >= 10 && 4 * coreXor >= 3 * coreSum) return true
   return false
 }
 
@@ -567,7 +637,8 @@ export function computeGlyphMaskDice(
   const tileCoreXor = new Uint16Array(16)
   const tileCoreA = new Uint16Array(16)
   const tileCoreB = new Uint16Array(16)
-  const tileOutlineSum = new Uint16Array(16)
+  const tileOutlineA = new Uint16Array(16)
+  const tileOutlineB = new Uint16Array(16)
   let activeA = 0
   let activeB = 0
   let matched = 0
@@ -583,8 +654,8 @@ export function computeGlyphMaskDice(
       if (a !== 0 && a === b) matched++
       if (a === 1) tileCoreA[t]++
       if (b === 1) tileCoreB[t]++
-      if (a === 2) tileOutlineSum[t]++
-      if (b === 2) tileOutlineSum[t]++
+      if (a === 2) tileOutlineA[t]++
+      if (b === 2) tileOutlineB[t]++
       if ((a === 1) !== (b === 1)) {
         tileCoreXor[t]++
       }
@@ -606,7 +677,8 @@ export function computeGlyphMaskDice(
         tileCoreXor[t],
         tileCoreA[t],
         tileCoreB[t],
-        tileOutlineSum[t]
+        tileOutlineA[t],
+        tileOutlineB[t]
       )
     ) {
       mutatedTileCount++
@@ -637,12 +709,15 @@ export function computeGlyphSwapTemporalStability(
   const yPad = Math.max(1, Math.floor((height * 4) / 32))
   const { y0, y1 } = resolveFineBandRows(height, yPad, bestBandY)
   const tileSwaps = new Uint16Array(16)
+  const tilePendSwaps = new Uint16Array(16)
+  const tileSwapAgree = new Uint16Array(16)
   const tileCoreXor = new Uint16Array(16)
-  const tileCoreA = new Uint16Array(16)
-  const tileCoreB = new Uint16Array(16)
-  const tileOutlineSum = new Uint16Array(16)
   const tileMutPend = new Uint16Array(16)
   const tileMutAgree = new Uint16Array(16)
+  const tileCoreA = new Uint16Array(16)
+  const tileCoreB = new Uint16Array(16)
+  const tileOutlineA = new Uint16Array(16)
+  const tileOutlineB = new Uint16Array(16)
   for (let y = y0; y < y1; y++) {
     const rs = y * width
     for (let x = xPad; x < width - xPad; x++) {
@@ -652,9 +727,13 @@ export function computeGlyphSwapTemporalStability(
       const p = pendMask[rs + x]
       if (c === 1) tileCoreA[t]++
       if (l === 1) tileCoreB[t]++
-      if (c === 2) tileOutlineSum[t]++
-      if (l === 2) tileOutlineSum[t]++
-      if ((c === 1 && l === 2) || (c === 2 && l === 1)) tileSwaps[t]++
+      if (c === 2) tileOutlineA[t]++
+      if (l === 2) tileOutlineB[t]++
+      const cSwap = (c === 1 && l === 2) || (c === 2 && l === 1)
+      const pSwap = (p === 1 && l === 2) || (p === 2 && l === 1)
+      if (cSwap) tileSwaps[t]++
+      if (pSwap) tilePendSwaps[t]++
+      if (cSwap && pSwap) tileSwapAgree[t]++
       const cMut = (c === 1) !== (l === 1)
       const pMut = (p === 1) !== (l === 1)
       if (cMut) tileCoreXor[t]++
@@ -662,34 +741,51 @@ export function computeGlyphSwapTemporalStability(
       if (cMut && pMut) tileMutAgree[t]++
     }
   }
-  let hasMutatedTile = false
-  let mutCur = 0
-  let mutPend = 0
-  let mutAgree = 0
+  let mutTilesLast = 0
+  let swCurMut = 0
+  let swPendMut = 0
+  let swAgreeMut = 0
+  let mutCurMutated = 0
+  let mutPendMutated = 0
+  let mutAgreeMutated = 0
+  let swCurAll = 0
+  let swPendAll = 0
+  let swAgreeAll = 0
+  let mutCurAll = 0
+  let mutPendAll = 0
+  let mutAgreeAll = 0
   for (let t = 0; t < 16; t++) {
-    const curTileMut = isTileGlyphMutated(
-      tileSwaps[t],
-      tileCoreXor[t],
-      tileCoreA[t],
-      tileCoreB[t],
-      tileOutlineSum[t]
-    )
-    if (curTileMut || (tileMutPend[t] >= 3 && tileOutlineSum[t] >= 10)) {
-      if (curTileMut) hasMutatedTile = true
-      mutCur += tileCoreXor[t]
-      mutPend += tileMutPend[t]
-      mutAgree += tileMutAgree[t]
+    swCurAll += tileSwaps[t]
+    swPendAll += tilePendSwaps[t]
+    swAgreeAll += tileSwapAgree[t]
+    mutCurAll += tileCoreXor[t]
+    mutPendAll += tileMutPend[t]
+    mutAgreeAll += tileMutAgree[t]
+    if (
+      isTileGlyphMutated(
+        tileSwaps[t],
+        tileCoreXor[t],
+        tileCoreA[t],
+        tileCoreB[t],
+        tileOutlineA[t],
+        tileOutlineB[t]
+      )
+    ) {
+      mutTilesLast++
+      swCurMut += tileSwaps[t]
+      swPendMut += tilePendSwaps[t]
+      swAgreeMut += tileSwapAgree[t]
+      mutCurMutated += tileCoreXor[t]
+      mutPendMutated += tileMutPend[t]
+      mutAgreeMutated += tileMutAgree[t]
     }
   }
-  if (!hasMutatedTile) {
-    for (let t = 0; t < 16; t++) {
-      mutCur += tileCoreXor[t]
-      mutPend += tileMutPend[t]
-      mutAgree += tileMutAgree[t]
-    }
-  }
-  const denom = mutCur + mutPend
-  return denom > 0 ? (2 * mutAgree) / denom : 0
+  const swDenom = mutTilesLast > 0 ? swCurMut + swPendMut : swCurAll + swPendAll
+  const swAgree = mutTilesLast > 0 ? swAgreeMut : swAgreeAll
+  if (swDenom > 0) return (2 * swAgree) / swDenom
+  const muDenom = mutTilesLast > 0 ? mutCurMutated + mutPendMutated : mutCurAll + mutPendAll
+  const muAgree = mutTilesLast > 0 ? mutAgreeMutated : mutAgreeAll
+  return muDenom > 0 ? (2 * muAgree) / muDenom : 0
 }
 
 // Calibrated scale factors mapping raw 4-row center-band stroke MAD (`13.8` change / `7.8` settle) to option defaults (`12.0` / `5.5`)
@@ -949,11 +1045,7 @@ export class SubtitleChangeDetector {
           curGlyphInfo.h,
           geom.bestBandY
         )
-        if (
-          swapStab < GLYPH_SWAP_STABILITY_THRESHOLD ||
-          gp.maxTileSwap12 >= GLYPH_PEND_MAX_TILE_SWAP ||
-          gp.mutatedTileCount > 0
-        ) {
+        if (swapStab < GLYPH_SWAP_STABILITY_THRESHOLD) {
           forceResetPending = true
         }
       }
@@ -1148,21 +1240,31 @@ var<workgroup> wgBgRowEdge: f32;
 var<workgroup> wgProminence: f32;
 var<workgroup> wgPenalty: f32;
 
-fn isTileMutatedWgsl(s12: u32, cx: u32, cA: u32, cB: u32, oSum: u32) -> bool {
+fn isTileMutatedWgsl(s12: u32, cx: u32, cA: u32, cB: u32, oA: u32, oB: u32) -> bool {
   let cSum = cA + cB;
-  if (s12 >= 4u) {
+  let oSum = oA + oB;
+  if (s12 >= 6u && oSum >= 16u && 2u * cx >= cSum) {
     return true;
   }
-  if (s12 >= 3u && 9u * cx >= cSum) {
+  if (s12 >= 4u && oA >= 6u && oB >= 6u && oSum >= 14u) {
     return true;
   }
-  if (s12 >= 2u && oSum >= 10u && 8u * cx > cSum) {
+  if (s12 >= 2u && oA >= 6u && oB >= 6u && oSum >= 14u && 9u * cx >= cSum) {
     return true;
   }
-  if (s12 >= 1u && cA >= 1u && cB >= 1u && cx >= 3u && oSum >= 12u && 10u * cx >= 3u * cSum) {
+  if (
+    s12 >= 1u &&
+    cA >= 2u &&
+    cB >= 2u &&
+    cx >= 3u &&
+    oA >= 16u &&
+    oB >= 16u &&
+    10u * cx >= 3u * cSum &&
+    (cSum <= 12u || (cx + cA >= cB + 4u && cx + cB >= cA + 4u))
+  ) {
     return true;
   }
-  if (cx >= 18u && oSum >= 10u && 5u * cx >= 3u * cSum) {
+  if (cx >= 18u && oSum >= 10u && 4u * cx >= 3u * cSum) {
     return true;
   }
   return false;
@@ -1172,8 +1274,10 @@ fn samplePointLuma128(tw: u32, th: u32, gx128: u32, gy128: u32, yBase: u32, band
   let sx = min(tw - 1u, (gx128 * tw + tw / 2u) / 128u);
   let sy = min(th - 1u, yBase + min(bandH - 1u, (gy128 * bandH + bandH / 2u) / 32u));
   let c = textureLoad(srcTex, vec2<i32>(i32(sx), i32(sy)), 0);
-  let luma = clamp(round((0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) * 255.0), 0.0, 255.0);
-  return u32(luma);
+  let r = u32(clamp(round(c.r * 255.0), 0.0, 255.0));
+  let g = u32(clamp(round(c.g * 255.0), 0.0, 255.0));
+  let b = u32(clamp(round(c.b * 255.0), 0.0, 255.0));
+  return (2126u * r + 7152u * g + 722u * b + 5000u) / 10000u;
 }
 
 fn readLuma128(gx128: u32, gy128: u32) -> u32 {
@@ -1465,15 +1569,21 @@ fn main(@builtin(local_invocation_index) tid: u32) {
           }
           let cAInc = select(0u, 1u, cCode == 1u);
           let cBInc = select(0u, 1u, lCode == 1u);
-          let oSumInc = select(0u, 1u, cCode == 2u) + select(0u, 1u, lCode == 2u);
-          let incLastB = cAInc | (cBInc << 8u) | (oSumInc << 16u);
+          let oAInc = select(0u, 1u, cCode == 2u);
+          let oBInc = select(0u, 1u, lCode == 2u);
+          let incLastB = cAInc | (cBInc << 8u) | (oAInc << 16u) | (oBInc << 24u);
           if (incLastB != 0u) {
             atomicAdd(&wgTileLastB[tileIdx], incLastB);
           }
           if (params.hasPending != 0u) {
             let pCode = (pp >> shift) & 3u;
+            let ps12 = (pCode == 1u && lCode == 2u) || (pCode == 2u && lCode == 1u);
             let pMut = (pCode == 1u) != (lCode == 1u);
-            let incMutPA = select(0u, 1u, pMut) | (select(0u, 1u, cMut && pMut) << 16u);
+            let incMutPA =
+              select(0u, 1u, ps12) |
+              (select(0u, 1u, cSwap && ps12) << 8u) |
+              (select(0u, 1u, pMut) << 16u) |
+              (select(0u, 1u, cMut && pMut) << 24u);
             if (incMutPA != 0u) {
               atomicAdd(&wgTileMutPA[tileIdx], incMutPA);
             }
@@ -1495,8 +1605,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
           }
           let pcAInc = select(0u, 1u, cCode == 1u);
           let pcBInc = select(0u, 1u, pCode == 1u);
-          let poSumInc = select(0u, 1u, cCode == 2u) + select(0u, 1u, pCode == 2u);
-          let incPendB = pcAInc | (pcBInc << 8u) | (poSumInc << 16u);
+          let poAInc = select(0u, 1u, cCode == 2u);
+          let poBInc = select(0u, 1u, pCode == 2u);
+          let incPendB = pcAInc | (pcBInc << 8u) | (poAInc << 16u) | (poBInc << 24u);
           if (incPendB != 0u) {
             atomicAdd(&wgTilePendB[tileIdx], incPendB);
           }
@@ -1538,9 +1649,15 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     var maxTileSwapPend: u32 = 0u;
     var mutTilesLast: u32 = 0u;
     var mutTilesPend: u32 = 0u;
+    var swCurMut: u32 = 0u;
+    var swPendMut: u32 = 0u;
+    var swAgreeMut: u32 = 0u;
     var mutCurMutated: u32 = 0u;
     var mutPendMutated: u32 = 0u;
     var mutAgreeMutated: u32 = 0u;
+    var swCurAll: u32 = 0u;
+    var swPendAll: u32 = 0u;
+    var swAgreeAll: u32 = 0u;
     var mutCurAll: u32 = 0u;
     var mutPendAll: u32 = 0u;
     var mutAgreeAll: u32 = 0u;
@@ -1552,18 +1669,25 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       let cxL = la >> 16u;
       let cAL = lb & 255u;
       let cBL = (lb >> 8u) & 255u;
-      let oSumL = lb >> 16u;
-      let mpL = mpa & 65535u;
-      let maL = mpa >> 16u;
+      let oAL = (lb >> 16u) & 255u;
+      let oBL = (lb >> 24u) & 255u;
+      let ps12L = mpa & 255u;
+      let saL = (mpa >> 8u) & 255u;
+      let mpL = (mpa >> 16u) & 255u;
+      let maL = (mpa >> 24u) & 255u;
+      swCurAll = swCurAll + s12L;
+      swPendAll = swPendAll + ps12L;
+      swAgreeAll = swAgreeAll + saL;
       mutCurAll = mutCurAll + cxL;
       mutPendAll = mutPendAll + mpL;
       mutAgreeAll = mutAgreeAll + maL;
       maxTileSwapLast = max(maxTileSwapLast, s12L);
-      let isCurTileMut = params.hasLast != 0u && isTileMutatedWgsl(s12L, cxL, cAL, cBL, oSumL);
+      let isCurTileMut = params.hasLast != 0u && isTileMutatedWgsl(s12L, cxL, cAL, cBL, oAL, oBL);
       if (isCurTileMut) {
         mutTilesLast = mutTilesLast + 1u;
-      }
-      if (isCurTileMut || (mpL >= 3u && oSumL >= 10u)) {
+        swCurMut = swCurMut + s12L;
+        swPendMut = swPendMut + ps12L;
+        swAgreeMut = swAgreeMut + saL;
         mutCurMutated = mutCurMutated + cxL;
         mutPendMutated = mutPendMutated + mpL;
         mutAgreeMutated = mutAgreeMutated + maL;
@@ -1575,15 +1699,19 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       let cxP = pa >> 16u;
       let cAP = pb & 255u;
       let cBP = (pb >> 8u) & 255u;
-      let oSumP = pb >> 16u;
+      let oAP = (pb >> 16u) & 255u;
+      let oBP = (pb >> 24u) & 255u;
       maxTileSwapPend = max(maxTileSwapPend, s12P);
-      if (params.hasPending != 0u && isTileMutatedWgsl(s12P, cxP, cAP, cBP, oSumP)) {
+      if (params.hasPending != 0u && isTileMutatedWgsl(s12P, cxP, cAP, cBP, oAP, oBP)) {
         mutTilesPend = mutTilesPend + 1u;
       }
     }
-    let mutCurF = f32(select(mutCurAll, mutCurMutated, mutTilesLast > 0u));
-    let mutPendF = f32(select(mutPendAll, mutPendMutated, mutTilesLast > 0u));
-    let mutAgreeF = f32(select(mutAgreeAll, mutAgreeMutated, mutTilesLast > 0u));
+    let swDenom = select(swCurAll + swPendAll, swCurMut + swPendMut, mutTilesLast > 0u);
+    let swAgree = select(swAgreeAll, swAgreeMut, mutTilesLast > 0u);
+    let muDenom = select(mutCurAll + mutPendAll, mutCurMutated + mutPendMutated, mutTilesLast > 0u);
+    let muAgree = select(mutAgreeAll, mutAgreeMutated, mutTilesLast > 0u);
+    let stabDenomF = f32(select(muDenom, swDenom, swDenom > 0u));
+    let stabAgreeF = f32(select(muAgree, swAgree, swDenom > 0u));
 
     let localMutated = mutTilesLast > 0u;
     let globalHighLast =
@@ -1597,8 +1725,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     wgStrongLocalLast = select(0u, 1u, globalHighLast && localMutated);
 
     let swapStable =
-      (mutCurF + mutPendF) > 0.0 &&
-      (2.0 * mutAgreeF) >= 0.72 * (mutCurF + mutPendF) &&
+      stabDenomF > 0.0 &&
+      (2.0 * stabAgreeF) >= 0.72 * stabDenomF &&
       maxTileSwapPend < 3u &&
       mutTilesPend == 0u;
     let resetPendMidChange =
@@ -2417,22 +2545,61 @@ export class VideoSubtitleSampler {
     const h2 = SUBTITLE_SAMPLE_HEIGHT * 2 // 32
 
     const drawStrip = (
-      ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D
+      ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+      canvasTarget: OffscreenCanvas | HTMLCanvasElement
     ): SampledVideoBands => {
       ctx.imageSmoothingEnabled = false
       const imgSrc = source as CanvasImageSource
-      ctx.drawImage(imgSrc, bounds.sx, bounds.sy, bounds.sw, bounds.sh, 0, 0, w2, h2)
-      const rgba = ctx.getImageData(0, 0, w2, h2).data
+      const canUseTieBreakBias =
+        bounds.sw > 1 &&
+        bounds.sh > 1 &&
+        bounds.sx + bounds.sw < dims.width &&
+        bounds.sy + bounds.sh < dims.height
+      if (canUseTieBreakBias) {
+        if (canvasTarget.width !== w2) canvasTarget.width = w2
+        if (canvasTarget.height !== h2) canvasTarget.height = h2
+        ctx.imageSmoothingEnabled = false
+        // R6-P2-1: +1/1024 sub-texel tie-break bias aligns Skia nearest-neighbor floor(u - 1/65536)
+        // with WGSL integer point coordinates `(gx * sw + floor(sw / 2)) / 128` across every even/odd resolution!
+        ctx.drawImage(
+          imgSrc,
+          bounds.sx + 1 / 1024,
+          bounds.sy + 1 / 1024,
+          bounds.sw,
+          bounds.sh,
+          0,
+          0,
+          w2,
+          h2
+        )
+        const rgba = ctx.getImageData(0, 0, w2, h2).data
+        const fineLuma = rgbaToGrayscaleLuma(rgba, w2, h2)
+        return {
+          upperLuma: null,
+          subtitleLuma: downsampleFineLuma2xBox(fineLuma, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0),
+          fineLuma
+        }
+      }
+      if (canvasTarget.width !== bounds.sw) canvasTarget.width = bounds.sw
+      if (canvasTarget.height !== bounds.sh) canvasTarget.height = bounds.sh
+      ctx.imageSmoothingEnabled = false
+      ctx.drawImage(imgSrc, bounds.sx, bounds.sy, bounds.sw, bounds.sh, 0, 0, bounds.sw, bounds.sh)
+      const rgbaStrip = ctx.getImageData(0, 0, bounds.sw, bounds.sh).data
+      const { fineLuma, subtitleLuma } = sampleRgbaStripToFineAndCoarseLuma(
+        rgbaStrip,
+        bounds.sw,
+        bounds.sh
+      )
       return {
         upperLuma: null,
-        subtitleLuma: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0),
-        fineLuma: rgbaToGrayscaleLuma(rgba, w2, h2)
+        subtitleLuma,
+        fineLuma
       }
     }
 
     if (this.canUseOffscreen()) {
       try {
-        if (!this.offscreen || !this.offCtx || this.offscreen.height !== h2) {
+        if (!this.offscreen || !this.offCtx) {
           const oc = new OffscreenCanvas(w2, h2)
           const octx = oc.getContext("2d", { willReadFrequently: true })
           if (octx) {
@@ -2440,15 +2607,15 @@ export class VideoSubtitleSampler {
             this.offCtx = octx
           }
         }
-        if (this.offCtx) {
-          return drawStrip(this.offCtx)
+        if (this.offscreen && this.offCtx) {
+          return drawStrip(this.offCtx, this.offscreen)
         }
       } catch {
         // Fall through to HTMLCanvasElement 2D path
       }
     }
 
-    if (!this.canvas || !this.ctx || this.canvas.height !== h2) {
+    if (!this.canvas || !this.ctx) {
       if (typeof document === "undefined") return null
       const c = document.createElement("canvas")
       c.width = w2
@@ -2459,7 +2626,7 @@ export class VideoSubtitleSampler {
       this.ctx = ctx
     }
 
-    return drawStrip(this.ctx)
+    return drawStrip(this.ctx, this.canvas)
   }
 
   public sample(video: HTMLVideoElement): Uint8Array | null {
@@ -2495,16 +2662,43 @@ export function sampleVideoSubtitleRegion(
 
   const w2 = SUBTITLE_SAMPLE_WIDTH * 2
   const h2 = SUBTITLE_SAMPLE_HEIGHT * 2
-  if (scratchCanvas.width !== w2 || scratchCanvas.height !== h2) {
-    scratchCanvas.width = w2
-    scratchCanvas.height = h2
-  }
   const ctx = scratchCanvas.getContext("2d", { willReadFrequently: true })
   if (!ctx) return null
 
-  ctx.drawImage(video, bounds.sx, bounds.sy, bounds.sw, bounds.sh, 0, 0, w2, h2)
-  const imgData = ctx.getImageData(0, 0, w2, h2)
-  return rgba2xBoxToGrayscaleLuma(imgData.data, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
+  const canUseTieBreakBias =
+    bounds.sw > 1 &&
+    bounds.sh > 1 &&
+    bounds.sx + bounds.sw < video.videoWidth &&
+    bounds.sy + bounds.sh < video.videoHeight
+  if (canUseTieBreakBias) {
+    if (scratchCanvas.width !== w2 || scratchCanvas.height !== h2) {
+      scratchCanvas.width = w2
+      scratchCanvas.height = h2
+    }
+    ctx.imageSmoothingEnabled = false
+    ctx.drawImage(
+      video,
+      bounds.sx + 1 / 1024,
+      bounds.sy + 1 / 1024,
+      bounds.sw,
+      bounds.sh,
+      0,
+      0,
+      w2,
+      h2
+    )
+    const imgData = ctx.getImageData(0, 0, w2, h2)
+    return rgba2xBoxToGrayscaleLuma(imgData.data, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
+  }
+
+  if (scratchCanvas.width !== bounds.sw || scratchCanvas.height !== bounds.sh) {
+    scratchCanvas.width = bounds.sw
+    scratchCanvas.height = bounds.sh
+  }
+  ctx.imageSmoothingEnabled = false
+  ctx.drawImage(video, bounds.sx, bounds.sy, bounds.sw, bounds.sh, 0, 0, bounds.sw, bounds.sh)
+  const imgData = ctx.getImageData(0, 0, bounds.sw, bounds.sh)
+  return sampleRgbaStripToFineAndCoarseLuma(imgData.data, bounds.sw, bounds.sh).subtitleLuma
 }
 
 /**

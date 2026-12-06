@@ -49,8 +49,11 @@ import {
   computeGlyphMaskDice,
   computeGlyphSwapTemporalStability,
   computeSubtitleStripBounds,
+  downsampleFineLuma2xBox,
+  isTileGlyphMutated,
   rgba2xBoxToGrayscaleLuma,
   rgbaToGrayscaleLuma,
+  sampleRgbaStripToFineAndCoarseLuma,
   startVideoFrameCadence,
   SUBTITLE_FINE_SAMPLE_HEIGHT,
   SUBTITLE_FINE_SAMPLE_WIDTH,
@@ -7563,6 +7566,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
             abaGenerationIncremented: boolean
             abaKeptOrigBlob: boolean
             abaKeptOrigCachedSourceBlob: boolean
+            abaBitmapCloses: number
             abaRestoredPrevTime: number
           }>(`(async () => {
             const { BiliShotPlayerController } = window.__R5Aba;
@@ -7615,6 +7619,12 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
 
             // --- Sub-case 2: Complete fast-export false -> true -> false ABA race across recaptureFrame ---
             await seekWait(2.15);
+            const origBmpClose = ImageBitmap.prototype.close;
+            let abaBitmapCloses = 0;
+            ImageBitmap.prototype.close = function () {
+              abaBitmapCloses++;
+              return origBmpClose.call(this);
+            };
             let abaExportBefore = true;
             let abaExportDuring = false;
             let abaExportAfterSaveBeforeResume = true;
@@ -7639,6 +7649,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
               return origWorkerPost.call(this, msg, transfer);
             };
             await stitchCtrl.recaptureFrame(frame0.id);
+            ImageBitmap.prototype.close = origBmpClose;
             Worker.prototype.postMessage = origWorkerPost;
             HTMLAnchorElement.prototype.click = origAnchorClick;
 
@@ -7658,6 +7669,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
               abaGenerationIncremented,
               abaKeptOrigBlob,
               abaKeptOrigCachedSourceBlob,
+              abaBitmapCloses,
               abaRestoredPrevTime
             };
           })()`)
@@ -7665,17 +7677,19 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
       )
 
       // Sub-case 1 (< 0.6s short manual seek): NOT swallowed as initial seek tolerance, does NOT yank playhead back to 1.90s!
+      expect(out.shortSeekDeltaSec).toBeGreaterThan(0)
       expect(out.shortSeekDeltaSec).toBeLessThan(0.6)
       expect(out.shortSeekKeptOrigBlob).toBe(true)
       expect(Math.abs(out.shortSeekPreservedUserTime - 0.5)).toBeLessThan(0.18)
 
-      // Sub-case 2 (Complete false -> true -> false ABA fast export): drops stale blob/bitmap commit AND restores 2.15s playhead!
+      // Sub-case 2 (Complete false -> true -> false ABA fast export): drops stale blob/bitmap commit, closes rejected ImageBitmap, AND restores 2.15s playhead!
       expect(out.abaExportBefore).toBe(false)
       expect(out.abaExportDuring).toBe(true)
       expect(out.abaExportAfterSaveBeforeResume).toBe(false)
       expect(out.abaGenerationIncremented).toBe(true)
       expect(out.abaKeptOrigBlob).toBe(true)
       expect(out.abaKeptOrigCachedSourceBlob).toBe(true)
+      expect(out.abaBitmapCloses).toBeGreaterThanOrEqual(1)
       expect(Math.abs(out.abaRestoredPrevTime - 2.15)).toBeLessThan(0.2)
     } finally {
       server.close()
@@ -8162,4 +8176,716 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
       server.close()
     }
   }, 60_000)
+
+  it("R6-P2-1 & R6-N: production VideoSubtitleSampler point-texel & 2x2 Rec.709 quantization match SUBTITLE_DIFF_WGSL across 160x160..1920x1080 with 0/4096 diffs and 100% 640x360/720p/1080p sequence parity", async () => {
+    // 1) Pure Node witness for 2x2 Rec.709 quantization order:
+    //    RGB [(0,0,0), (0,0,3), (2,2,9), (2,2,9)] -> pointLuma [0, 0, 3, 3] -> (0+0+3+3+2)>>2 === 2 (NOT 1!)
+    const coloredWitness = new Uint8Array([0, 0, 0, 255, 0, 0, 3, 255, 2, 2, 9, 255, 2, 2, 9, 255])
+    const fineWitness = rgbaToGrayscaleLuma(coloredWitness, 2, 2)
+    expect(Array.from(fineWitness)).toEqual([0, 0, 3, 3])
+    const shaderBox = (fineWitness[0] + fineWitness[1] + fineWitness[2] + fineWitness[3] + 2) >>> 2
+    expect(shaderBox).toBe(2)
+    expect(rgba2xBoxToGrayscaleLuma(coloredWitness, 1, 1)[0]).toBe(2)
+    expect(downsampleFineLuma2xBox(fineWitness, 1, 1)[0]).toBe(2)
+
+    // 2) Pure Node check for sampleRgbaStripToFineAndCoarseLuma + R6-N mutTiles===0 stability consistency
+    for (const [w, h] of [
+      [15, 7],
+      [160, 160],
+      [320, 320],
+      [640, 360],
+      [1280, 720],
+      [1920, 1080],
+      [1919, 1079]
+    ]) {
+      const b = computeSubtitleStripBounds(w, h)!
+      const strip = new Uint8Array(b.sw * b.sh * 4)
+      for (let y = 0; y < b.sh; y++) {
+        for (let x = 0; x < b.sw; x++) {
+          const i = (y * b.sw + x) * 4
+          const v = (x * 67 + y * 109) % 251
+          strip[i] = v
+          strip[i + 1] = v
+          strip[i + 2] = v
+          strip[i + 3] = 255
+        }
+      }
+      const { fineLuma, subtitleLuma } = sampleRgbaStripToFineAndCoarseLuma(strip, b.sw, b.sh)
+      for (let gy = 0; gy < 32; gy++) {
+        const ly = Math.min(b.sh - 1, Math.floor((gy * b.sh + Math.floor(b.sh / 2)) / 32))
+        for (let gx = 0; gx < 128; gx++) {
+          const lx = Math.min(b.sw - 1, Math.floor((gx * b.sw + Math.floor(b.sw / 2)) / 128))
+          expect(fineLuma[gy * 128 + gx]).toBe((lx * 67 + ly * 109) % 251)
+        }
+      }
+      expect(Array.from(subtitleLuma)).toEqual(Array.from(downsampleFineLuma2xBox(fineLuma)))
+    }
+
+    // R6-N: When curMask has 0 mutated tiles vs lastMask while pendMask had >=3 core changes in an outlined tile,
+    // computeGlyphSwapTemporalStability must NOT double-count tileMutPend (matches WGSL mutPendAll fallback!)
+    const W2 = SUBTITLE_FINE_SAMPLE_WIDTH
+    const H2 = SUBTITLE_FINE_SAMPLE_HEIGHT
+    const lastM = new Uint8Array(W2 * H2)
+    const curM = new Uint8Array(W2 * H2)
+    const pendM = new Uint8Array(W2 * H2)
+    for (let y = 16; y < 22; y++) {
+      for (let x = 32; x < 40; x++) {
+        lastM[y * W2 + x] = y === 18 ? 1 : 2
+        curM[y * W2 + x] = lastM[y * W2 + x]
+        pendM[y * W2 + x] = y >= 17 && y <= 20 ? 1 : 2
+      }
+    }
+    // curM === lastM -> 0 cur mutations, 0 agreement -> exact 0 (never > 1 or skewed by double-counted pend!)
+    expect(computeGlyphSwapTemporalStability(curM, lastM, pendM, W2, H2, 7)).toBe(0)
+    // Symmetry of isTileGlyphMutated(A, B) === isTileGlyphMutated(B, A)
+    expect(isTileGlyphMutated(1, 10, 16, 16, 26, 16)).toBe(true)
+    expect(isTileGlyphMutated(1, 10, 16, 16, 16, 26)).toBe(true)
+    expect(isTileGlyphMutated(1, 9, 17, 8, 22, 25)).toBe(false)
+    expect(isTileGlyphMutated(1, 9, 8, 17, 25, 22)).toBe(false)
+
+    // 3) Real Chromium production VideoSubtitleSampler + WebGpuSubtitleDetector multi-resolution parity
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          export * from "./src/core/subtitle-change-detector.ts";
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "R6SamplerMod",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "") === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end('<!doctype html><html><head><meta charset="utf-8"><script src="/bundle.js"></script></head><body></body></html>')
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        ["--enable-unsafe-webgpu"],
+        `http://127.0.0.1:${port}/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            initialized: boolean
+            probeDiffs: Array<{ w: number; h: number; diffFine: number; diffCoarse: number }>
+            seqTotal: number
+            seqParity: number
+            seqPositiveBoth: number
+            seqPositiveTotal: number
+            seqNegativeFalse: number
+          }>(`(async () => {
+            const M = window.R6SamplerMod;
+            const sampler = new M.VideoSubtitleSampler();
+            const gpu = new M.WebGpuSubtitleDetector();
+            const initialized = await gpu.init();
+
+            const probeDiffs = [];
+            for (const [w, h] of [[160, 160], [320, 320], [640, 360], [1280, 720], [1920, 1080], [1919, 1079]]) {
+              const c = document.createElement("canvas");
+              c.width = w; c.height = h;
+              const ctx = c.getContext("2d");
+              const b = M.computeSubtitleStripBounds(w, h);
+              const id = ctx.createImageData(b.sw, b.sh);
+              for (let y = 0; y < b.sh; y++) {
+                for (let x = 0; x < b.sw; x++) {
+                  const i = (y * b.sw + x) * 4;
+                  id.data[i] = (x * 67 + y * 109) % 251;
+                  id.data[i + 1] = (x * 131 + y * 53) % 253;
+                  id.data[i + 2] = (x * 29 + y * 197) % 249;
+                  id.data[i + 3] = 255;
+                }
+              }
+              ctx.putImageData(id, b.sx, b.sy);
+              const bands = sampler.sampleBands(c);
+              const expectedFine = new Uint8Array(128 * 32);
+              for (let y = 0; y < 32; y++) {
+                const ly = Math.min(b.sh - 1, Math.floor((y * b.sh + Math.floor(b.sh / 2)) / 32));
+                for (let x = 0; x < 128; x++) {
+                  const lx = Math.min(b.sw - 1, Math.floor((x * b.sw + Math.floor(b.sw / 2)) / 128));
+                  const si = (ly * b.sw + lx) * 4;
+                  expectedFine[y * 128 + x] = M.rgbToRec709LumaByte(id.data[si], id.data[si + 1], id.data[si + 2]);
+                }
+              }
+              const expectedCoarse = M.downsampleFineLuma2xBox(expectedFine);
+              let diffFine = 0, diffCoarse = 0;
+              for (let i = 0; i < 4096; i++) if (bands.fineLuma[i] !== expectedFine[i]) diffFine++;
+              for (let i = 0; i < 1024; i++) if (bands.subtitleLuma[i] !== expectedCoarse[i]) diffCoarse++;
+              probeDiffs.push({ w, h, diffFine, diffCoarse });
+            }
+
+            // Multi-resolution (640x360, 1280x720, 1920x1080) production-sampler CPU === WebGPU sequence parity
+            const fineC = document.createElement("canvas"); fineC.width = 512; fineC.height = 128;
+            const fctx = fineC.getContext("2d", { willReadFrequently: true });
+            const lowC = document.createElement("canvas"); lowC.width = 128; lowC.height = 32;
+            const lctx = lowC.getContext("2d", { willReadFrequently: true }); lctx.imageSmoothingQuality = "high";
+
+            const renderCue128 = (text, size, motion, phase) => {
+              const im = lctx.createImageData(128, 32);
+              for (let y = 0; y < 32; y++) {
+                for (let x = 0; x < 128; x++) {
+                  const k = x + phase * motion * 9;
+                  const v = motion ? Math.round(105 + Math.min(motion * 11, 33) * Math.sin(k * 0.27 + y * 0.39) + 11 * Math.cos(k * 0.15 - y * 0.65)) : 105;
+                  const n = (y * 128 + x) * 4;
+                  im.data[n] = im.data[n + 1] = im.data[n + 2] = v;
+                  im.data[n + 3] = 255;
+                }
+              }
+              lctx.putImageData(im, 0, 0);
+              fctx.drawImage(lowC, 0, 0, 512, 128);
+              if (text) {
+                fctx.font = "700 " + (size * 4) + "px system-ui, -apple-system, sans-serif";
+                fctx.textAlign = "center";
+                fctx.textBaseline = "middle";
+                fctx.strokeStyle = "#0f0f0f";
+                fctx.lineWidth = 8;
+                fctx.lineJoin = "round";
+                fctx.fillStyle = "#f8f8f8";
+                fctx.strokeText(text, 256, 64);
+                fctx.fillText(text, 256, 64);
+              }
+              lctx.drawImage(fineC, 0, 0, 128, 32);
+              return lctx.getImageData(0, 0, 128, 32);
+            };
+
+            let seqTotal = 0, seqParity = 0, seqPositiveBoth = 0, seqPositiveTotal = 0, seqNegativeFalse = 0;
+            const cueSpecs = [
+              { pair: ["LEVEL 10", "LEVEL 18"], size: 12, positive: true },
+              { pair: ["LEVEL 10", "LEVEL 18"], size: 16, positive: true },
+              { pair: ["WAIT 11", "WAIT 88"], size: 12, positive: true },
+              { pair: ["NOW 3", "NOW 8"], size: 14, positive: true },
+              { pair: ["LEVEL 10", "LEVEL 10"], size: 14, positive: false },
+              { pair: ["WAIT 11", "WAIT 11"], size: 16, positive: false }
+            ];
+            for (const [vw, vh] of [[640, 360], [1280, 720], [1920, 1080]]) {
+              const vc = document.createElement("canvas"); vc.width = vw; vc.height = vh;
+              const vctx = vc.getContext("2d");
+              vctx.fillStyle = "#696969"; vctx.fillRect(0, 0, vw, vh);
+              vctx.imageSmoothingEnabled = true;
+              const b = M.computeSubtitleStripBounds(vw, vh);
+              const r128 = document.createElement("canvas"); r128.width = 128; r128.height = 32;
+              const rctx = r128.getContext("2d");
+
+              for (const spec of cueSpecs) {
+                for (const motion of [1, 3]) {
+                  seqTotal++;
+                  if (spec.positive) seqPositiveTotal++;
+                  const im0 = renderCue128(spec.pair[0], spec.size, motion, 0);
+                  const im1 = renderCue128(spec.pair[1], spec.size, motion, 1);
+                  const cpu = new M.SubtitleChangeDetector();
+                  if (initialized) gpu.reset();
+                  const cdec = [], gdec = [];
+                  for (const [im, t] of [[im0, 1000], [im0, 1300], [im1, 1800], [im1, 2160], [im1, 2500]]) {
+                    rctx.putImageData(im, 0, 0);
+                    vctx.drawImage(r128, b.sx, b.sy, b.sw, b.sh);
+                    const sb = sampler.sampleBands(vc);
+                    cdec.push(cpu.evaluate(sb.subtitleLuma, t, 64, 16, null, sb.fineLuma));
+                    if (initialized) {
+                      const gout = await gpu.evaluateFrameWithStats(vc, t);
+                      gdec.push(gout ? gout.decision : null);
+                    }
+                  }
+                  if (!initialized || JSON.stringify(cdec) === JSON.stringify(gdec)) seqParity++;
+                  if (spec.positive && cdec.slice(0, 2).includes("capture") && cdec.slice(2).includes("capture")) {
+                    seqPositiveBoth++;
+                  }
+                  if (!spec.positive && cdec.slice(2).includes("capture")) {
+                    seqNegativeFalse++;
+                  }
+                }
+              }
+            }
+
+            sampler.dispose();
+            gpu.destroy();
+            return {
+              initialized,
+              probeDiffs,
+              seqTotal,
+              seqParity,
+              seqPositiveBoth,
+              seqPositiveTotal,
+              seqNegativeFalse
+            };
+          })()`)
+        }
+      )
+
+      if (process.platform === "darwin") {
+        expect(out.initialized).toBe(true)
+      }
+      for (const p of out.probeDiffs) {
+        expect(p.diffFine).toBe(0)
+        expect(p.diffCoarse).toBe(0)
+      }
+      expect(out.seqParity).toBe(out.seqTotal)
+      expect(out.seqPositiveBoth).toBe(out.seqPositiveTotal)
+      expect(out.seqNegativeFalse).toBe(0)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("R6-P2-2: error-toast Retry Copy & Download PNG enforce single-flight exportInFlight + exportGeneration ownership across concurrent exports", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { StitchWorkbenchController } from "./src/ui/stitch-drawer/stitch-controller.ts";
+          (window as any).__R6Retry = { StitchWorkbenchController };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "") === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end('<!doctype html><html><head><meta charset="utf-8"><script src="/bundle.js"></script></head><body><div id="host"></div></body></html>')
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        [],
+        `http://127.0.0.1:${port}/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            duringGreen: {
+              writeCount: number
+              downloadCount: number
+              generation: number
+              busy: boolean
+              toasts: string[]
+              finalColor: number[] | null
+            }
+            afterGreenFinish: {
+              writeCount: number
+              generation: number
+              busy: boolean
+              toasts: string[]
+              finalColor: number[] | null
+            }
+            afterIdleRetryCopy: {
+              writeCount: number
+              lastWriteGen: number
+              lastWriteBusy: boolean
+              generation: number
+              busy: boolean
+              toasts: string[]
+              finalColor: number[] | null
+            }
+            afterIdleFallbackDownload: {
+              downloadCount: number
+              generation: number
+              busy: boolean
+              toasts: string[]
+            }
+          }>(`(async () => {
+            const { StitchWorkbenchController } = window.__R6Retry;
+            const host = document.getElementById("host").attachShadow({ mode: "open" });
+            const toasts = [];
+            let retryCopyAction = null;
+            let fallbackDownloadAction = null;
+
+            const ctrl = new StitchWorkbenchController({
+              getVideo: () => null,
+              getOverlayRoot: () => host,
+              getSettings: () => ({}),
+              showToast: (_msg, kind, opts) => {
+                toasts.push(kind);
+                if (kind === "error" && opts && Array.isArray(opts.actions)) {
+                  retryCopyAction = opts.actions[0];
+                  fallbackDownloadAction = opts.actions[1];
+                }
+              }
+            });
+
+            const canv = document.createElement("canvas");
+            canv.width = 64; canv.height = 48;
+            const ctx = canv.getContext("2d");
+            const makeFrame = async (color, id) => {
+              ctx.fillStyle = color;
+              ctx.fillRect(0, 0, 64, 48);
+              const blob = await new Promise((r) => canv.toBlob(r, "image/png"));
+              return {
+                id,
+                width: 64,
+                height: 48,
+                timestampSec: 0,
+                subtitleText: "",
+                subtitleEnabled: false,
+                isMain: true,
+                hidden: false,
+                customCrop: null,
+                blob,
+                objectUrl: URL.createObjectURL(blob)
+              };
+            };
+            const redFrame = await makeFrame("rgb(255, 0, 0)", "red-old");
+            const greenFrame = await makeFrame("rgb(0, 128, 0)", "green-new");
+
+            const readC = document.createElement("canvas");
+            readC.width = 1; readC.height = 1;
+            const readCtx = readC.getContext("2d", { willReadFrequently: true });
+
+            const writes = [];
+            let finalColor = null;
+            let releaseGreenWrite = null;
+            let downloadCount = 0;
+            const origAnchorClick = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              if (this.hasAttribute("download")) {
+                downloadCount++;
+                return;
+              }
+              return origAnchorClick.call(this);
+            };
+
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: {
+                async write(items) {
+                  const n = writes.length + 1;
+                  const entry = { n, busy: ctrl.exportInFlight, gen: ctrl.exportGeneration, color: null };
+                  writes.push(entry);
+                  const pngBlob = await items[0].getType("image/png");
+                  const bmp = await createImageBitmap(pngBlob);
+                  readCtx.drawImage(bmp, 0, 0, 1, 1);
+                  bmp.close();
+                  entry.color = Array.from(readCtx.getImageData(0, 0, 1, 1).data);
+                  if (n === 1) {
+                    throw new DOMException("Clipboard denied first write", "NotAllowedError");
+                  }
+                  if (n === 2) {
+                    await new Promise((r) => { releaseGreenWrite = r; });
+                  }
+                  finalColor = entry.color;
+                }
+              }
+            });
+
+            // 1) First copy (red, gen=1) -> fails -> exposes retryCopyAction & fallbackDownloadAction
+            ctrl.frames = [redFrame];
+            ctrl.copyCurrentStitch();
+            for (let i = 0; i < 40 && !retryCopyAction; i++) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+
+            // 2) Second copy (green, gen=2) -> starts and pauses inside navigator.clipboard.write
+            ctrl.frames = [greenFrame];
+            ctrl.copyCurrentStitch();
+            for (let i = 0; i < 40 && !releaseGreenWrite; i++) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+
+            // 3) Click stale red Retry Copy AND stale red Download PNG WHILE green (gen=2) is in-flight!
+            retryCopyAction.onClick();
+            fallbackDownloadAction.onClick();
+            await new Promise((r) => setTimeout(r, 50));
+
+            const duringGreen = {
+              writeCount: writes.length,
+              downloadCount,
+              generation: ctrl.exportGeneration,
+              busy: ctrl.exportInFlight,
+              toasts: [...toasts],
+              finalColor: finalColor ? [...finalColor] : null
+            };
+
+            // 4) Complete green write -> green wins cleanly!
+            releaseGreenWrite();
+            for (let i = 0; i < 40 && ctrl.exportInFlight; i++) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            const afterGreenFinish = {
+              writeCount: writes.length,
+              generation: ctrl.exportGeneration,
+              busy: ctrl.exportInFlight,
+              toasts: [...toasts],
+              finalColor: finalColor ? [...finalColor] : null
+            };
+
+            // 5) Now idle -> click red Retry Copy -> acquires gen=3 & writes red PNG!
+            retryCopyAction.onClick();
+            for (let i = 0; i < 40 && ctrl.exportInFlight; i++) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            const lastW = writes[writes.length - 1];
+            const afterIdleRetryCopy = {
+              writeCount: writes.length,
+              lastWriteGen: lastW.gen,
+              lastWriteBusy: lastW.busy,
+              generation: ctrl.exportGeneration,
+              busy: ctrl.exportInFlight,
+              toasts: [...toasts],
+              finalColor: finalColor ? [...finalColor] : null
+            };
+
+            // 6) Now idle -> click red Download PNG fallback -> acquires gen=4 & downloads once!
+            fallbackDownloadAction.onClick();
+            for (let i = 0; i < 40 && ctrl.exportInFlight; i++) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            const afterIdleFallbackDownload = {
+              downloadCount,
+              generation: ctrl.exportGeneration,
+              busy: ctrl.exportInFlight,
+              toasts: [...toasts]
+            };
+
+            HTMLAnchorElement.prototype.click = origAnchorClick;
+            ctrl.destroy();
+            return {
+              duringGreen,
+              afterGreenFinish,
+              afterIdleRetryCopy,
+              afterIdleFallbackDownload
+            };
+          })()`)
+        }
+      )
+
+      // While green (gen=2) is in-flight: stale retry & fallback are rejected immediately with 0 extra writes/downloads and 0 false success toasts
+      expect(out.duringGreen.writeCount).toBe(2)
+      expect(out.duringGreen.downloadCount).toBe(0)
+      expect(out.duringGreen.generation).toBe(2)
+      expect(out.duringGreen.busy).toBe(true)
+      expect(out.duringGreen.toasts).toEqual(["error", "info", "info"])
+      expect(out.duringGreen.finalColor).toBeNull()
+
+      // When green finishes: green owns the clipboard ([0, 128, 0, 255]) with a single success toast
+      expect(out.afterGreenFinish.writeCount).toBe(2)
+      expect(out.afterGreenFinish.generation).toBe(2)
+      expect(out.afterGreenFinish.busy).toBe(false)
+      expect(out.afterGreenFinish.toasts).toEqual(["error", "info", "info", "success"])
+      expect(out.afterGreenFinish.finalColor).toEqual([0, 128, 0, 255])
+
+      // When idle: Retry Copy acquires gen=3 with exportInFlight===true and writes red ([255, 0, 0, 255])
+      expect(out.afterIdleRetryCopy.writeCount).toBe(3)
+      expect(out.afterIdleRetryCopy.lastWriteGen).toBe(3)
+      expect(out.afterIdleRetryCopy.lastWriteBusy).toBe(true)
+      expect(out.afterIdleRetryCopy.generation).toBe(3)
+      expect(out.afterIdleRetryCopy.busy).toBe(false)
+      expect(out.afterIdleRetryCopy.toasts).toEqual(["error", "info", "info", "success", "success"])
+      expect(out.afterIdleRetryCopy.finalColor).toEqual([255, 0, 0, 255])
+
+      // When idle: Download PNG fallback acquires gen=4 and downloads once
+      expect(out.afterIdleFallbackDownload.downloadCount).toBe(1)
+      expect(out.afterIdleFallbackDownload.generation).toBe(4)
+      expect(out.afterIdleFallbackDownload.busy).toBe(false)
+      expect(out.afterIdleFallbackDownload.toasts).toEqual([
+        "error",
+        "info",
+        "info",
+        "success",
+        "success",
+        "success"
+      ])
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("R6-P1-1: 640x360 continuous Chinese subtitle playback rejects hand/knife partial occlusion & uncovering duplicates across all rVFC phases in both CPU and WebGPU", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          export * from "./src/core/subtitle-change-detector.ts";
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "R6OccMod",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "") === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end('<!doctype html><html><head><meta charset="utf-8"><script src="/bundle.js"></script></head><body></body></html>')
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        ["--enable-unsafe-webgpu"],
+        `http://127.0.0.1:${port}/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            initialized: boolean
+            phasesTested: number
+            cpuExactCount: number
+            gpuExactCount: number
+            parityCount: number
+            failures: unknown[]
+          }>(`(async () => {
+            const M = window.R6OccMod;
+            await document.fonts.ready;
+            const sampler = new M.VideoSubtitleSampler();
+            const gpu = new M.WebGpuSubtitleDetector();
+            const initialized = await gpu.init();
+
+            const c = document.createElement("canvas");
+            c.width = 640; c.height = 360;
+            const ctx = c.getContext("2d");
+
+            // Paint a realistic 640x360 cooking/fruit scene at time tSec (0..8.5s):
+            // - 0.0..2.8s: Cue 0 "昨天晚上没睡好" (with skin-toned hand/knife sweeping across 1.0..2.0s covering 1 char, then uncovering 2.0..2.8s!)
+            // - 2.9..5.7s: Cue 1 "天明的时候又睡着了" (with bright white bowl/fruit highlight moving near right margin 3.9..5.2s!)
+            // - 5.8..8.2s: Cue 2 "发现老公现在越来越开窍了"
+            const paintFrame640 = (tSec) => {
+              // Moving textured kitchen counter background
+              const shift = tSec * 38;
+              for (let band = 0; band < 18; band++) {
+                const y = band * 20;
+                const v = Math.round(92 + 24 * Math.sin(band * 0.6 + tSec * 1.9));
+                ctx.fillStyle = "rgb(" + v + "," + Math.max(40, v - 12) + "," + Math.max(30, v - 22) + ")";
+                ctx.fillRect(0, y, 640, 20);
+              }
+              for (let k = 0; k < 10; k++) {
+                const bx = ((k * 74 + shift * (k % 2 === 0 ? 1 : -0.8)) % 680 + 680) % 680 - 20;
+                const by = 250 + (k % 3) * 28;
+                ctx.fillStyle = k % 2 === 0 ? "rgb(148, 96, 68)" : "rgb(78, 112, 64)";
+                ctx.fillRect(bx, by, 38, 22);
+              }
+
+              let cueIdx = -1;
+              let text = "";
+              if (tSec >= 0.2 && tSec < 2.8) {
+                cueIdx = 0;
+                text = "昨天晚上没睡好";
+              } else if (tSec >= 2.95 && tSec < 5.7) {
+                cueIdx = 1;
+                text = "天明的时候又睡着了";
+              } else if (tSec >= 5.85 && tSec <= 8.2) {
+                cueIdx = 2;
+                text = "发现老公现在越来越开窍了";
+              }
+
+              if (text) {
+                ctx.save();
+                ctx.font = "700 22px 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.strokeStyle = "#101010";
+                ctx.lineWidth = 4.5;
+                ctx.lineJoin = "round";
+                ctx.fillStyle = "#f7f7f7";
+                ctx.strokeText(text, 320, 318);
+                ctx.fillText(text, 320, 318);
+                ctx.restore();
+              }
+
+              // Partial occlusion 1: skin-toned hand/knife partially occluding "睡" during 1.05..1.95s (held > 400ms!), then uncovering 2.0..2.75s!
+              if (tSec >= 1.05 && tSec <= 1.95) {
+                const prog = Math.min(1, (tSec - 1.05) / 0.2);
+                const hx = 344 + (1 - prog) * 6;
+                ctx.fillStyle = "rgb(168, 128, 102)";
+                ctx.fillRect(hx, 307, 17, 22);
+              }
+              // Partial distraction 2: bright unoutlined fruit/bowl rim drifting on right side during 3.95..5.15s!
+              if (tSec >= 3.95 && tSec <= 5.15) {
+                const fx = 468 + Math.sin((tSec - 3.95) * 3.1) * 10;
+                ctx.fillStyle = "rgb(232, 224, 198)";
+                ctx.fillRect(fx, 309, 26, 18);
+              }
+              return cueIdx;
+            };
+
+            let phasesTested = 0, cpuExactCount = 0, gpuExactCount = 0, parityCount = 0;
+            const failures = [];
+            for (const stepMs of [200, 233]) {
+              for (const phaseMs of [0, 67, 133]) {
+                phasesTested++;
+                const cpu = new M.SubtitleChangeDetector();
+                if (initialized) gpu.reset();
+                const cpuCues = [];
+                const gpuCues = [];
+                for (let tMs = 200 + phaseMs; tMs <= 8200; tMs += stepMs) {
+                  const cueIdx = paintFrame640(tMs / 1000);
+                  const b = sampler.sampleBands(c);
+                  if (cpu.evaluate(b.subtitleLuma, tMs, 64, 16, null, b.fineLuma) === "capture") {
+                    cpuCues.push(cueIdx);
+                  }
+                  if (initialized) {
+                    const g = await gpu.evaluateFrame(c, tMs);
+                    if (g === "capture") gpuCues.push(cueIdx);
+                  }
+                }
+                const cpuOk = JSON.stringify(cpuCues) === "[0,1,2]";
+                const gpuOk = !initialized || JSON.stringify(gpuCues) === "[0,1,2]";
+                const parOk = !initialized || JSON.stringify(cpuCues) === JSON.stringify(gpuCues);
+                if (cpuOk) cpuExactCount++;
+                if (gpuOk) gpuExactCount++;
+                if (parOk) parityCount++;
+                if (!cpuOk || !gpuOk || !parOk) {
+                  failures.push({ stepMs, phaseMs, cpuCues, gpuCues });
+                }
+              }
+            }
+
+            sampler.dispose();
+            gpu.destroy();
+            return { initialized, phasesTested, cpuExactCount, gpuExactCount, parityCount, failures };
+          })()`)
+        }
+      )
+
+      if (process.platform === "darwin") {
+        expect(out.initialized).toBe(true)
+      }
+      expect(out.failures).toEqual([])
+      expect(out.cpuExactCount).toBe(out.phasesTested)
+      expect(out.gpuExactCount).toBe(out.phasesTested)
+      expect(out.parityCount).toBe(out.phasesTested)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
 })

@@ -1795,6 +1795,27 @@ export class StitchWorkbenchController {
     }
   }
 
+  private acquireExportSingleFlight(): { gen: number; abortCtrl: AbortController } | null {
+    if (this.destroyed || this.exportInFlight) return null
+    this.exportGeneration++
+    this.exportInFlight = true
+    this.preemptRecaptureForExport()
+    const abortCtrl = new AbortController()
+    this.activeExportAbortCtrl = abortCtrl
+    this.syncExportBusyState()
+    return { gen: this.exportGeneration, abortCtrl }
+  }
+
+  private releaseExportSingleFlight(lease: { gen: number; abortCtrl: AbortController }): void {
+    if (this.activeExportAbortCtrl === lease.abortCtrl) {
+      this.activeExportAbortCtrl = null
+      this.exportInFlight = false
+    } else if (!this.activeExportAbortCtrl && this.exportGeneration === lease.gen) {
+      this.exportInFlight = false
+    }
+    this.syncExportBusyState()
+  }
+
   /**
    * Copies stitched image synchronously inside user gesture.
    * Stops auto-capture FIRST so output reflects exact frames at click moment, never auto-clears!
@@ -1802,19 +1823,16 @@ export class StitchWorkbenchController {
   public copyCurrentStitch(): void {
     const locale = getUiLocale()
     if (this.frames.length === 0) return
-    if (this.exportInFlight) return
+    if (this.exportInFlight || this.destroyed) return
 
     this.exportMenuOpen = false
     if (this.autoCaptureArmed) {
       this.stopAutoCapture()
     }
 
-    this.exportGeneration++
-    this.exportInFlight = true
-    this.preemptRecaptureForExport()
-    const exportAbortCtrl = new AbortController()
-    this.activeExportAbortCtrl = exportAbortCtrl
-    this.syncExportBusyState()
+    const initialLease = this.acquireExportSingleFlight()
+    if (!initialLease) return
+
     const framesSnapshot = this.frames.map((f) => ({
       ...f,
       customCrop: f.customCrop ? { ...f.customCrop } : null
@@ -1822,7 +1840,22 @@ export class StitchWorkbenchController {
     const configSnapshot = { ...this.config }
 
     let resolvedLayout: StitchLayoutResult | null = null
-    const pngBlobPromise = (async () => {
+    let cachedPngBlob: Blob | null = null
+
+    const getAttemptBlob = async (lease: {
+      gen: number
+      abortCtrl: AbortController
+    }): Promise<Blob> => {
+      if (lease.abortCtrl.signal.aborted) {
+        throw new DOMException("Export aborted", "AbortError")
+      }
+      if (cachedPngBlob) {
+        await Promise.resolve()
+        if (lease.abortCtrl.signal.aborted) {
+          throw new DOMException("Export aborted", "AbortError")
+        }
+        return cachedPngBlob
+      }
       const { blob, layout } = await renderStitchedBlob(
         framesSnapshot,
         configSnapshot,
@@ -1830,21 +1863,50 @@ export class StitchWorkbenchController {
         92,
         {
           bitmapCache: this.bitmapCache,
-          signal: exportAbortCtrl.signal,
+          signal: lease.abortCtrl.signal,
           forExport: true
         }
       )
+      if (lease.abortCtrl.signal.aborted) {
+        throw new DOMException("Export aborted", "AbortError")
+      }
       resolvedLayout = layout
       if (layout.slices.length === 0) {
         throw new Error(t("至少保留一张画面", "Keep at least one visible frame.", locale))
       }
+      cachedPngBlob = blob
       return blob
-    })()
+    }
+
+    const notifyExportBusy = () => {
+      if (!this.destroyed) {
+        this.deps.showToast(
+          t(
+            "当前正在导出长图，请稍候再试",
+            "Another stitch export is in progress; please try again shortly.",
+            locale
+          ),
+          "info"
+        )
+      }
+    }
 
     const saveFallback = () => {
-      void pngBlobPromise
+      if (this.destroyed) return
+      const lease = this.acquireExportSingleFlight()
+      if (!lease) {
+        notifyExportBusy()
+        return
+      }
+      void getAttemptBlob(lease)
         .then((blob) => {
-          if (exportAbortCtrl.signal.aborted) return
+          if (
+            this.destroyed ||
+            lease.abortCtrl.signal.aborted ||
+            this.exportGeneration !== lease.gen
+          ) {
+            return
+          }
           const filename = buildStitchFilename(
             this.sourceTitle || getVideoMetadata().title,
             "png"
@@ -1855,20 +1917,46 @@ export class StitchWorkbenchController {
             "success"
           )
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (
+            lease.abortCtrl.signal.aborted ||
+            (err as { name?: string } | null)?.name === "AbortError"
+          ) {
+            if (!this.destroyed) {
+              this.deps.showToast(
+                t("长图已清空，已取消正在进行的导出", "Stitch cleared; cancelled in-progress export.", locale),
+                "info"
+              )
+            }
+            return
+          }
+          if (!this.destroyed && this.exportGeneration === lease.gen) {
+            const friendly = toFriendlyImageError(err, "stitch", locale)
+            this.deps.showToast(friendly.summary, "error", { detail: friendly.detail })
+          }
+        })
+        .finally(() => {
+          this.releaseExportSingleFlight(lease)
+        })
     }
 
-    const doCopy = () => {
-      if (!this.exportInFlight) {
-        this.exportGeneration++
-        this.exportInFlight = true
-        this.preemptRecaptureForExport()
-        this.activeExportAbortCtrl = exportAbortCtrl
-        this.syncExportBusyState()
+    const doCopy = (existingLease?: { gen: number; abortCtrl: AbortController }) => {
+      if (this.destroyed) return
+      const lease = existingLease ?? this.acquireExportSingleFlight()
+      if (!lease) {
+        notifyExportBusy()
+        return
       }
-      void copyPngPromiseToClipboard(pngBlobPromise)
+      const attemptBlobPromise = getAttemptBlob(lease)
+      void copyPngPromiseToClipboard(attemptBlobPromise)
         .then(() => {
-          if (exportAbortCtrl.signal.aborted) return
+          if (
+            this.destroyed ||
+            lease.abortCtrl.signal.aborted ||
+            this.exportGeneration !== lease.gen
+          ) {
+            return
+          }
           const layout = resolvedLayout ?? computeStitchLayout(framesSnapshot, configSnapshot)
           const limitNote = layout.wasScaledForLimit
             ? t("（已等比例缩小至安全高度）", " (scaled proportionally to safe height)", locale)
@@ -1880,7 +1968,7 @@ export class StitchWorkbenchController {
         })
         .catch((err) => {
           if (
-            exportAbortCtrl.signal.aborted ||
+            lease.abortCtrl.signal.aborted ||
             (err as { name?: string } | null)?.name === "AbortError"
           ) {
             if (!this.destroyed) {
@@ -1889,6 +1977,9 @@ export class StitchWorkbenchController {
                 "info"
               )
             }
+            return
+          }
+          if (this.destroyed || this.exportGeneration !== lease.gen) {
             return
           }
           const friendly = toFriendlyImageError(err, "copy", locale)
@@ -1906,34 +1997,24 @@ export class StitchWorkbenchController {
           })
         })
         .finally(() => {
-          if (this.activeExportAbortCtrl === exportAbortCtrl) {
-            this.activeExportAbortCtrl = null
-            this.exportInFlight = false
-          } else if (!this.activeExportAbortCtrl) {
-            this.exportInFlight = false
-          }
-          this.syncExportBusyState()
+          this.releaseExportSingleFlight(lease)
         })
     }
 
-    doCopy()
+    doCopy(initialLease)
   }
 
   public async saveCurrentStitch(format: "jpeg" | "png"): Promise<void> {
     const locale = getUiLocale()
-    if (this.frames.length === 0 || this.exportInFlight) return
+    if (this.frames.length === 0 || this.exportInFlight || this.destroyed) return
 
     this.exportMenuOpen = false
     if (this.autoCaptureArmed) {
       this.stopAutoCapture()
     }
 
-    this.exportGeneration++
-    this.exportInFlight = true
-    this.preemptRecaptureForExport()
-    const exportAbortCtrl = new AbortController()
-    this.activeExportAbortCtrl = exportAbortCtrl
-    this.syncExportBusyState()
+    const lease = this.acquireExportSingleFlight()
+    if (!lease) return
     const framesSnapshot = this.frames.map((f) => ({
       ...f,
       customCrop: f.customCrop ? { ...f.customCrop } : null
@@ -1948,11 +2029,15 @@ export class StitchWorkbenchController {
         92,
         {
           bitmapCache: this.bitmapCache,
-          signal: exportAbortCtrl.signal,
+          signal: lease.abortCtrl.signal,
           forExport: true
         }
       )
-      if (exportAbortCtrl.signal.aborted) {
+      if (
+        this.destroyed ||
+        lease.abortCtrl.signal.aborted ||
+        this.exportGeneration !== lease.gen
+      ) {
         return
       }
       if (layout.slices.length === 0) {
@@ -1977,7 +2062,7 @@ export class StitchWorkbenchController {
       )
     } catch (err) {
       if (
-        exportAbortCtrl.signal.aborted ||
+        lease.abortCtrl.signal.aborted ||
         (err as { name?: string } | null)?.name === "AbortError"
       ) {
         if (!this.destroyed) {
@@ -1988,16 +2073,12 @@ export class StitchWorkbenchController {
         }
         return
       }
-      const f = toFriendlyImageError(err, "stitch", locale)
-      this.deps.showToast(f.summary, "error", { detail: f.detail })
-      } finally {
-      if (this.activeExportAbortCtrl === exportAbortCtrl) {
-        this.activeExportAbortCtrl = null
-        this.exportInFlight = false
-      } else if (!this.activeExportAbortCtrl) {
-        this.exportInFlight = false
+      if (!this.destroyed && this.exportGeneration === lease.gen) {
+        const f = toFriendlyImageError(err, "stitch", locale)
+        this.deps.showToast(f.summary, "error", { detail: f.detail })
       }
-      this.syncExportBusyState()
+    } finally {
+      this.releaseExportSingleFlight(lease)
     }
   }
 
