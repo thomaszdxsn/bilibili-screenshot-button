@@ -1,4 +1,9 @@
 import {
+  readCachedLanguageMode,
+  setLanguageMode,
+  writeCachedLanguageMode
+} from "../shared/i18n"
+import {
   ALL_SETTINGS_STORAGE_READ_KEYS,
   DEFAULT_SETTINGS,
   getSettingFieldStorageKey,
@@ -127,6 +132,8 @@ function getLatestExplicitV2ThemeFromEvents(
   }
 
   const cachedMode = readCachedThemeMode()
+  const cachedLang = readCachedLanguageMode()
+  setLanguageMode(cachedLang)
   const handle: BoundedBootstrapHandle = {
     ready,
     lateRawRecord,
@@ -172,6 +179,10 @@ function getLatestExplicitV2ThemeFromEvents(
 
   try {
     const params = new URLSearchParams(window.location.search)
+    const paramLang = params.get("lang")
+    if (paramLang === "zh" || paramLang === "en" || paramLang === "system") {
+      setLanguageMode(paramLang)
+    }
     const paramTheme = params.get("theme")
     const explicit: EffectiveTheme | undefined =
       paramTheme === "dark" || paramTheme === "light" ? paramTheme : undefined
@@ -233,6 +244,8 @@ function getLatestExplicitV2ThemeFromEvents(
             const settings = resolveSettingsFromStorageRecord(latestRecord)
             handle.rawRecord = latestRecord
             writeCachedThemeMode(settings.themeMode)
+            writeCachedLanguageMode(settings.languageMode)
+            setLanguageMode(settings.languageMode)
             applyDocumentTheme(settings.themeMode, document)
             reveal()
             settle(settings, "storage", settings.themeMode, latestRecord, appliedThroughSeq)

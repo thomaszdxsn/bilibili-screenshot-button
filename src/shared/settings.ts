@@ -1,3 +1,6 @@
+import { setLanguageMode, type LanguageMode } from "./i18n"
+
+export type { LanguageMode }
 export type DefaultAction = "save" | "copy"
 export type ImageFormat = "png" | "jpeg"
 export type FilenameTemplate = "{title}_{time}" | "{bvid}_{time}" | "bilibili_{timestamp}"
@@ -19,6 +22,7 @@ export interface BiliShotSettings {
   stitchBottomOffsetPct: number
   onboardingTipSeen: boolean
   themeMode: ThemeMode
+  languageMode: LanguageMode
 }
 
 export const DEFAULT_SETTINGS: BiliShotSettings = {
@@ -32,7 +36,8 @@ export const DEFAULT_SETTINGS: BiliShotSettings = {
   stitchSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
   stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
   onboardingTipSeen: false,
-  themeMode: "system"
+  themeMode: "system",
+  languageMode: "system"
 }
 
 export const SETTINGS_STORAGE_KEY = "bilishot_settings_v1"
@@ -49,7 +54,8 @@ export const ALL_SETTING_KEYS: ReadonlyArray<keyof BiliShotSettings> = [
   "stitchSubtitleHeightPct",
   "stitchBottomOffsetPct",
   "onboardingTipSeen",
-  "themeMode"
+  "themeMode",
+  "languageMode"
 ]
 
 export function getSettingFieldStorageKey(key: keyof BiliShotSettings): string {
@@ -252,6 +258,11 @@ export function normalizeSettings(
       ? input.themeMode
       : DEFAULT_SETTINGS.themeMode
 
+  const languageMode: LanguageMode =
+    input.languageMode === "zh" || input.languageMode === "en" || input.languageMode === "system"
+      ? input.languageMode
+      : DEFAULT_SETTINGS.languageMode
+
   return {
     defaultAction,
     defaultFormat,
@@ -263,7 +274,8 @@ export function normalizeSettings(
     stitchSubtitleHeightPct,
     stitchBottomOffsetPct,
     onboardingTipSeen,
-    themeMode
+    themeMode,
+    languageMode
   }
 }
 
@@ -322,7 +334,9 @@ function applyRawRecordToCache(
   if (markHydrated) {
     hasHydratedStorageCache = true
   }
-  return computeEffectiveSettings()
+  const effective = computeEffectiveSettings()
+  setLanguageMode(effective.languageMode)
+  return effective
 }
 
 /**
@@ -599,6 +613,7 @@ function applyChangesAndNotifySubscribers(
   if (!touchedRelevantKey) return
 
   const nextEffective = computeEffectiveSettings()
+  setLanguageMode(nextEffective.languageMode)
   const changedKeys = ALL_SETTING_KEYS.filter((k) => prevEffective[k] !== nextEffective[k])
   if (changedKeys.length === 0) return
 

@@ -250,9 +250,11 @@ describe("Background independent public UGC verification & strict playurl fail-c
       expect(res.rawHadAudio).toBe(true)
       expect(res.allowedUrls).toEqual([
         "https://upos-sz-mirror.bilivideo.com/v1080.m4s",
+        "https://upos-sz-mirror.bilivideo.com/v720.m4s",
         "https://upos-sz-mirror.bilivideo.com/a192.m4s"
       ])
-      expect(res.playInfo?.dash?.video.length).toBe(1)
+      expect(res.playInfo?.dash?.video.length).toBe(2)
+      expect(res.playInfo?.dash?.video.map((v) => v.id)).toEqual([80, 64])
       expect(res.playInfo?.dash?.audio.length).toBe(1)
     }
   })

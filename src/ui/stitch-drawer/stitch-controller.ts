@@ -342,6 +342,26 @@ export class StitchWorkbenchController {
     this.config.globalBottomOffsetPct = settings.stitchBottomOffsetPct
   }
 
+  public refreshLocale(): void {
+    if (this.destroyed) return
+    if (this.capsuleEl && this.capsuleEl.isConnected) {
+      this.renderCapsule()
+      this.requestMiniPreviewRender(true)
+    }
+    if (this.compactBadgeEl && this.compactBadgeEl.isConnected) {
+      this.renderCompactBadge()
+    }
+    if (this.modalOpen && this.modalEl && this.modalEl.isConnected) {
+      const prevStage = this.modalEl.querySelector<HTMLElement>(".bs-wysiwyg-stage")
+      const prevScrollTop = prevStage?.scrollTop ?? 0
+      this.renderModal()
+      const nextStage = this.modalEl?.querySelector<HTMLElement>(".bs-wysiwyg-stage")
+      if (nextStage && prevScrollTop > 0) {
+        nextStage.scrollTop = prevScrollTop
+      }
+    }
+  }
+
   public getFrameCount(): number {
     return this.frames.length
   }
@@ -1514,10 +1534,13 @@ export class StitchWorkbenchController {
     }
   }
 
-  private getCopyButtonLabel(): string {
+  private getCopyButtonLabel(compact = false): string {
     const locale = getUiLocale()
     if (this.exportInFlight) {
-      return t("生成中...", "Creating...", locale)
+      return compact ? t("生成中", "Saving", locale) : t("生成中...", "Creating...", locale)
+    }
+    if (compact) {
+      return t("复制", "Copy", locale)
     }
     return this.frames.length === 1
       ? t("复制封面", "Copy cover", locale)
@@ -1525,7 +1548,6 @@ export class StitchWorkbenchController {
   }
 
   private syncExportBusyState(): void {
-    const label = this.getCopyButtonLabel()
     const btns = [
       ...(this.capsuleEl
         ? Array.from(this.capsuleEl.querySelectorAll<HTMLButtonElement>('[data-role="stitch-copy-btn"]'))
@@ -1536,6 +1558,8 @@ export class StitchWorkbenchController {
     ]
     for (const b of btns) {
       b.disabled = this.exportInFlight || this.frames.length === 0
+      const isCompact = Boolean(b.closest?.(".bs-capsule-shell.is-ultra-narrow"))
+      const label = this.getCopyButtonLabel(isCompact)
       const txtEl = b.querySelector<HTMLElement>('[data-role="copy-label"]')
       if (txtEl) {
         txtEl.textContent = label
@@ -2030,10 +2054,56 @@ export class StitchWorkbenchController {
   }
 
   private isUltraNarrowPlayer(): boolean {
-    return this.getPlayerContainerWidth() < 340
+    const w = this.getPlayerContainerWidth()
+    return w < (getUiLocale() === "en" ? 360 : 340)
   }
 
-  private buildSplitExportCta(locale: "zh" | "en"): HTMLDivElement {
+  private ensureCapsuleZeroOverflow(
+    shell: HTMLDivElement,
+    addBtn: HTMLButtonElement,
+    modeBtn: HTMLButtonElement,
+    splitCta: HTMLDivElement,
+    locale: "zh" | "en"
+  ): void {
+    if (
+      typeof shell.getBoundingClientRect !== "function" ||
+      typeof shell.scrollWidth !== "number" ||
+      typeof shell.clientWidth !== "number"
+    ) {
+      return
+    }
+    const isOverflowing = () => {
+      const shellW = shell.clientWidth
+      if (shellW <= 0) return false
+      if (shell.scrollWidth > shellW + 1) return true
+      const shellRect = shell.getBoundingClientRect()
+      if (shellRect.width <= 0) return false
+      const ctaRect = splitCta.getBoundingClientRect()
+      return ctaRect.right > shellRect.right + 0.5
+    }
+
+    if (!isOverflowing()) return
+    shell.classList.add("is-narrow")
+    const kbdEl = addBtn.querySelector(".bs-cap-kbd")
+    if (kbdEl) kbdEl.remove()
+    if (!isOverflowing()) return
+
+    shell.classList.add("is-ultra-narrow")
+    addBtn.replaceChildren(
+      createIconElement("plus", 12),
+      document.createTextNode(t("加入", "Add", locale))
+    )
+    modeBtn.replaceChildren(
+      document.createTextNode(t("采集", "Mode", locale)),
+      createIconElement("chevronDown", 12)
+    )
+    const copyLabel = splitCta.querySelector<HTMLElement>('[data-role="copy-label"]')
+    if (copyLabel) {
+      copyLabel.textContent = this.getCopyButtonLabel(true)
+    }
+  }
+
+  private buildSplitExportCta(locale: "zh" | "en", compact = false): HTMLDivElement {
     const splitCta = document.createElement("div")
     splitCta.className = "bs-split-cta"
 
@@ -2048,7 +2118,7 @@ export class StitchWorkbenchController {
         : t("复制当前成品，可直接粘贴；不清空截图", "Copy stitched image; keeps captured frames", locale)
     const copyLabel = document.createElement("span")
     copyLabel.dataset.role = "copy-label"
-    copyLabel.textContent = this.getCopyButtonLabel()
+    copyLabel.textContent = this.getCopyButtonLabel(compact)
     copyBtn.append(createIconElement("clipboard", 14), copyLabel)
     copyBtn.addEventListener("click", (e) => {
       e.stopPropagation()
@@ -2679,7 +2749,7 @@ export class StitchWorkbenchController {
     })
 
     // Slot 3: Unique Sakura primary split CTA [复制长图 | v]
-    const splitCta = this.buildSplitExportCta(locale)
+    const splitCta = this.buildSplitExportCta(locale, ultraNarrow)
 
     mainRow.append(addBtn, modeBtn, splitCta)
     shell.appendChild(mainRow)
@@ -2778,6 +2848,9 @@ export class StitchWorkbenchController {
     }
 
     this.capsuleEl.appendChild(shell)
+
+    // Zero-overflow runtime guard for English / large system fonts / tight player containers
+    this.ensureCapsuleZeroOverflow(shell, addBtn, modeBtn, splitCta, locale)
 
     // Popover panels (below capsule, never shifts main row)
     if (this.exportMenuOpen) {

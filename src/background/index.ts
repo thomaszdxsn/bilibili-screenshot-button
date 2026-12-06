@@ -3,6 +3,7 @@ import {
   OPTIONAL_CLIP_ORIGINS,
   OPTIONAL_CLIP_PERMISSIONS,
   subscribeSettings,
+  type LanguageMode,
   type ThemeMode
 } from "../shared/settings"
 import { attachClipFetchPortHandler } from "./clip-port-handler"
@@ -20,11 +21,14 @@ import { isAuthorizedContentSender } from "./range-guard"
 const DNR_REFERER_RULE_ID = 9101
 const grantStore = new VerifiedMediaGrantStore()
 let cachedThemeMode: ThemeMode = "system"
+let cachedLanguageMode: LanguageMode = "system"
 void loadSettings().then((s) => {
   cachedThemeMode = s.themeMode
+  cachedLanguageMode = s.languageMode
 })
 subscribeSettings((s) => {
   cachedThemeMode = s.themeMode
+  cachedLanguageMode = s.languageMode
 })
 
 // Defensively enforce trusted-contexts-only access on chrome.storage.session
@@ -190,8 +194,12 @@ async function requestPermissionSingleFlight(
     cachedThemeMode === "dark" || cachedThemeMode === "light"
       ? `&theme=${cachedThemeMode}`
       : ""
+  const langParam =
+    cachedLanguageMode === "zh" || cachedLanguageMode === "en"
+      ? `&lang=${cachedLanguageMode}`
+      : ""
   const url = chrome.runtime.getURL(
-    `permission.html?req=${encodeURIComponent(requestId)}${canRecord ? "&canRecord=1" : ""}${themeParam}`
+    `permission.html?req=${encodeURIComponent(requestId)}${canRecord ? "&canRecord=1" : ""}${themeParam}${langParam}`
   )
 
   return new Promise((resolve) => {

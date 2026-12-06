@@ -113,8 +113,12 @@ textarea:focus-visible,
 .bs-dot {
   width: 7px;
   height: 7px;
+  min-width: 7px;
+  min-height: 7px;
   border-radius: 50%;
+  flex: 0 0 7px;
   flex-shrink: 0;
+  align-self: center;
   display: inline-block;
 }
 .bs-dot.teal { background: var(--bs-teal); }
@@ -286,7 +290,17 @@ textarea:focus-visible,
   max-width: min(290px, calc(100vw - 16px));
 }
 
-.bs-onboard-tip span {
+.bs-onboard-tip .bs-dot {
+  width: 7px;
+  height: 7px;
+  min-width: 7px;
+  min-height: 7px;
+  flex: 0 0 7px;
+  align-self: center;
+}
+
+.bs-onboard-tip .bs-onboard-text,
+.bs-onboard-tip > span:not(.bs-dot) {
   min-width: 0;
   flex: 1 1 auto;
   overflow-wrap: anywhere;
@@ -420,8 +434,9 @@ textarea:focus-visible,
 }
 
 .bs-capsule-shell {
-  width: 348px;
-  max-width: 100%;
+  width: fit-content;
+  min-width: min(348px, 100%);
+  max-width: min(416px, 100%);
   background: var(--bs-surface-float);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -435,13 +450,17 @@ textarea:focus-visible,
 }
 
 .bs-capsule-shell.is-narrow {
-  width: min(296px, 100%);
+  width: fit-content;
+  min-width: min(296px, 100%);
+  max-width: min(340px, 100%);
   padding: 7px;
   gap: 6px;
 }
 
 .bs-capsule-shell.is-ultra-narrow {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 6px;
   gap: 5px;
 }
@@ -456,6 +475,9 @@ textarea:focus-visible,
   border-radius: 9px;
   font-size: 12px;
   font-weight: 500;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .bs-capsule-status-slot.teal {
@@ -488,6 +510,8 @@ textarea:focus-visible,
   align-items: center;
   gap: 6px;
   font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .bs-status-sub {
@@ -648,6 +672,8 @@ textarea:focus-visible,
   flex-wrap: nowrap;
   align-items: stretch;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bs-cap-slot-btn {
@@ -665,6 +691,10 @@ textarea:focus-visible,
   gap: 5px;
   cursor: pointer;
   white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
@@ -745,7 +775,9 @@ textarea:focus-visible,
   border-radius: 8px;
   overflow: hidden;
   box-shadow: 0 2px 10px rgba(242, 85, 122, 0.25);
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bs-split-cta-main {
@@ -761,6 +793,9 @@ textarea:focus-visible,
   gap: 5px;
   cursor: pointer;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bs-split-cta-main:hover:not(:disabled) {
@@ -837,8 +872,9 @@ textarea:focus-visible,
 
 /* First-time gentle hint below capsule */
 .bs-capsule-first-hint {
-  width: 348px;
-  max-width: 100%;
+  width: fit-content;
+  min-width: min(348px, 100%);
+  max-width: min(416px, 100%);
   background: var(--bs-surface-float);
   border: 1px solid var(--bs-amber-border);
   border-radius: 9px;
@@ -851,9 +887,14 @@ textarea:focus-visible,
   box-shadow: var(--bs-shadow-panel);
 }
 
+.bs-capsule-first-hint > span:not(.bs-dot) {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 /* Capture Mode Panel (replaces menu; never expands main row!) */
 .bs-capture-panel {
-  width: 348px;
+  width: min(368px, 100%);
   max-width: 100%;
   background: var(--bs-surface-float);
   backdrop-filter: blur(16px);
@@ -1061,8 +1102,9 @@ textarea:focus-visible,
 
 /* Cross-Video Protection Card */
 .bs-cross-video-card {
-  width: 348px;
-  max-width: 100%;
+  width: fit-content;
+  min-width: min(348px, 100%);
+  max-width: min(416px, 100%);
   background: var(--bs-surface-float);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -1081,6 +1123,7 @@ textarea:focus-visible,
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
+  flex-wrap: wrap;
 }
 
 .bs-cross-badge {
@@ -1100,6 +1143,8 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 /* Collapsed Stitch Badge (Lossless; supports independent Stop during Auto-Capture) */
@@ -2038,6 +2083,7 @@ textarea:focus-visible,
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-amber-pill,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream-group,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-film-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-seg-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
@@ -2100,6 +2146,14 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.bs-clip-stream-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .bs-clip-stream {
@@ -2113,6 +2167,47 @@ textarea:focus-visible,
   background: var(--bs-teal-soft);
   border: 1px solid var(--bs-teal-border);
   color: var(--bs-teal);
+  white-space: nowrap;
+}
+
+.bs-clip-quality-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--bs-surface-2);
+  background-image: var(--bs-select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 11px 11px;
+  color: var(--bs-text-primary);
+  border: 1px solid var(--bs-teal-border);
+  border-radius: 999px;
+  padding: 3px 22px 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+:host([data-theme="light"]) .bs-clip-quality-select {
+  background-color: var(--bs-surface-1);
+}
+
+.bs-clip-quality-select:hover:not(:disabled) {
+  border-color: var(--bs-teal);
+}
+
+.bs-clip-quality-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.bs-clip-quality-cap-note {
+  font-size: 11px;
+  color: var(--bs-text-secondary);
+  line-height: 1.4;
 }
 
 /* Filmstrip Ruler Well */

@@ -269,7 +269,8 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
         stitchSubtitleHeightPct: 18,
         stitchBottomOffsetPct: 0,
         onboardingTipSeen: true,
-        themeMode: "system"
+        themeMode: "system",
+        languageMode: "system"
       }),
       showToast: () => {}
     })
@@ -571,9 +572,10 @@ describe("Round 7 UX polish: M3 default window/slider/preview, M2 presets/undo, 
     expect(tinyPos.canFit).toBe(false)
     expect(tinyPos.maxWidth).toBe(0)
 
-    // CSS must allow text wrapping inside constrained maxWidth
+    // CSS must allow text wrapping inside constrained maxWidth without squashing the circular .bs-dot
     expect(OVERLAY_SHADOW_CSS).toContain("box-sizing: border-box")
-    expect(OVERLAY_SHADOW_CSS).toContain(".bs-onboard-tip span")
+    expect(OVERLAY_SHADOW_CSS).toContain(".bs-onboard-tip .bs-onboard-text")
+    expect(OVERLAY_SHADOW_CSS).toContain(".bs-onboard-tip .bs-dot")
     expect(OVERLAY_SHADOW_CSS).toContain("overflow-wrap: anywhere")
   })
 

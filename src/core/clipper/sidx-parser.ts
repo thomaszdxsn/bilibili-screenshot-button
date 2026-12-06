@@ -389,10 +389,92 @@ function getCodecPriority(codecs: string): number {
   return 0
 }
 
+export function formatDashQualityLabel(stream: DashStreamInfo): string {
+  if (stream.qualityLabel && stream.qualityLabel.trim()) {
+    return stream.qualityLabel.trim()
+  }
+  switch (stream.id) {
+    case 120:
+      return "4K"
+    case 116:
+      return "1080P60"
+    case 112:
+      return "1080P+"
+    case 80:
+      return "1080P"
+    case 74:
+      return "720P60"
+    case 64:
+      return "720P"
+    case 32:
+      return "480P"
+    case 16:
+      return "360P"
+    default:
+      break
+  }
+  if (typeof stream.height === "number" && stream.height > 0) {
+    return `${stream.height}P`
+  }
+  return stream.id > 0 ? `Q${stream.id}` : "SD"
+}
+
+function getStreamQualityRank(stream: DashStreamInfo): number {
+  const height = typeof stream.height === "number" && stream.height > 0 ? stream.height : 0
+  const width = typeof stream.width === "number" && stream.width > 0 ? stream.width : 0
+  // Prefer higher pixel resolution, then higher Bilibili qn ID (e.g. 1080P60 > 1080P)
+  return height * 1_000_000 + width * 100 + (stream.id || 0)
+}
+
+/**
+ * Groups valid DASH video representations by quality tier (preferring `id`, falling back to
+ * `height`), picking the best codec (`avc1 > hvc1/hev1 > av01`) and highest bandwidth within
+ * each tier, and returns tiers ordered from highest to lowest quality.
+ */
+export function groupBestDashVideoQualities(
+  videos: readonly DashStreamInfo[]
+): DashStreamInfo[] {
+  const valid = videos.filter((v) => Boolean(v.baseUrl))
+  if (valid.length === 0) return []
+
+  const groups = new Map<string, DashStreamInfo[]>()
+  for (const v of valid) {
+    const key = v.id > 0 ? `id:${v.id}` : `h:${v.height ?? 0}x${v.width ?? 0}`
+    const bucket = groups.get(key)
+    if (bucket) bucket.push(v)
+    else groups.set(key, [v])
+  }
+
+  const representatives: DashStreamInfo[] = []
+  for (const bucket of groups.values()) {
+    bucket.sort((a, b) => {
+      const codecDiff = getCodecPriority(b.codecs) - getCodecPriority(a.codecs)
+      if (codecDiff !== 0) return codecDiff
+      return (b.bandwidth ?? 0) - (a.bandwidth ?? 0)
+    })
+    const best = bucket[0]
+    representatives.push({
+      ...best,
+      qualityLabel: formatDashQualityLabel(best)
+    })
+  }
+
+  representatives.sort((a, b) => {
+    const qDiff = getStreamQualityRank(b) - getStreamQualityRank(a)
+    if (qDiff !== 0) return qDiff
+    const codecDiff = getCodecPriority(b.codecs) - getCodecPriority(a.codecs)
+    if (codecDiff !== 0) return codecDiff
+    return (b.bandwidth ?? 0) - (a.bandwidth ?? 0)
+  })
+
+  return representatives
+}
+
 export function selectBestDashStreams(
   playInfo: CapturedPlayInfo,
   currentVideoWidth: number,
-  currentVideoHeight: number
+  currentVideoHeight: number,
+  preferredStreamId?: number
 ): { video: DashStreamInfo; audio: DashStreamInfo | null; hasDeclaredAudio: boolean } | null {
   const dash = playInfo.dash
   if (!dash || dash.video.length === 0) return null
@@ -400,12 +482,20 @@ export function selectBestDashStreams(
   const validVideos = dash.video.filter((v) => Boolean(v.baseUrl))
   if (validVideos.length === 0) return null
 
+  let candidateVideos = validVideos
+  if (typeof preferredStreamId === "number" && Number.isSafeInteger(preferredStreamId) && preferredStreamId > 0) {
+    const matched = validVideos.filter((v) => v.id === preferredStreamId)
+    if (matched.length > 0) {
+      candidateVideos = matched
+    }
+  }
+
   const targetPixels =
     currentVideoWidth > 0 && currentVideoHeight > 0
       ? currentVideoWidth * currentVideoHeight
       : 0
 
-  const sortedVideos = [...validVideos].sort((a, b) => {
+  const sortedVideos = [...candidateVideos].sort((a, b) => {
     const aExact =
       currentVideoWidth > 0 &&
       currentVideoHeight > 0 &&
@@ -426,6 +516,10 @@ export function selectBestDashStreams(
       const aDiff = Math.abs((a.width ?? 0) * (a.height ?? 0) - targetPixels)
       const bDiff = Math.abs((b.width ?? 0) * (b.height ?? 0) - targetPixels)
       if (aDiff !== bDiff) return aDiff - bDiff
+    } else {
+      // When no target resolution is provided, prefer the highest available public quality tier first
+      const qDiff = getStreamQualityRank(b) - getStreamQualityRank(a)
+      if (qDiff !== 0) return qDiff
     }
 
     const codecDiff = getCodecPriority(b.codecs) - getCodecPriority(a.codecs)

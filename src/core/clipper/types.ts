@@ -1,12 +1,14 @@
 export interface DashStreamInfo {
   id: number
   baseUrl: string
+  backupUrls?: string[]
   codecs: string
   mimeType: string
   width?: number
   height?: number
   bandwidth?: number
   frameRate?: string
+  qualityLabel?: string
   initializationRange?: string
   indexRange?: string
 }
@@ -22,6 +24,8 @@ export interface CapturedPlayInfo {
     durationSec: number
     /** True if the raw Bilibili playurl payload declared any audio track BEFORE bridge filtering. */
     rawHadAudio: boolean
+    /** Optional quality IDs reported by Bilibili public playurl `accept_quality`. */
+    acceptQualities?: number[]
     video: DashStreamInfo[]
     audio: DashStreamInfo[]
   }

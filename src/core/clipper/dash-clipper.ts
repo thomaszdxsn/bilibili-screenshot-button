@@ -17,7 +17,7 @@ import type {
 
 const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per chunk (under 4 MiB server cap)
 const FALLBACK_HEADER_PROBE_END = 65535
-const FETCH_RANGE_TIMEOUT_MS = 30_000
+const FETCH_RANGE_TIMEOUT_MS = 45_000
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const binary = atob(base64)
@@ -195,6 +195,7 @@ class ClipFetchSession {
     {
       chunks: Uint8Array[]
       timer: number
+      onUsedUrl?: (url: string) => void
       resolve: (data: Uint8Array) => void
       reject: (err: Error) => void
     }
@@ -236,6 +237,9 @@ class ClipFetchSession {
       } else if (msg.type === "DONE") {
         window.clearTimeout(req.timer)
         this.pending.delete(reqId)
+        if (typeof msg.usedUrl === "string" && msg.usedUrl) {
+          req.onUsedUrl?.(msg.usedUrl)
+        }
         req.resolve(concatUint8Arrays(req.chunks))
       } else if (msg.type === "ERROR") {
         window.clearTimeout(req.timer)
@@ -267,7 +271,11 @@ class ClipFetchSession {
     start: number,
     end: number,
     signal: AbortSignal,
-    options: { allowEofShortening?: boolean } = {}
+    options: {
+      allowEofShortening?: boolean
+      fallbackUrls?: readonly string[]
+      onUsedUrl?: (usedUrl: string) => void
+    } = {}
   ): Promise<Uint8Array> {
     if (signal.aborted) {
       return Promise.reject(new DOMException("已取消片段截取", "AbortError"))
@@ -302,7 +310,7 @@ class ClipFetchSession {
         cancelAndReject(new DOMException("已取消片段截取", "AbortError"))
 
       const timer = window.setTimeout(() => {
-        cancelAndReject(new Error("分片拉取超时，请重试或切换本地录制模式"))
+        cancelAndReject(new ClipPortError("分片拉取超时，请重试或切换本地录制模式", "TIMEOUT"))
       }, FETCH_RANGE_TIMEOUT_MS)
 
       signal.addEventListener("abort", onAbort, { once: true })
@@ -310,6 +318,7 @@ class ClipFetchSession {
       this.pending.set(requestId, {
         chunks: [],
         timer,
+        onUsedUrl: options.onUsedUrl,
         resolve: (data) => {
           signal.removeEventListener("abort", onAbort)
           resolve(data)
@@ -325,6 +334,9 @@ class ClipFetchSession {
         jobId: this.jobId,
         requestId,
         url,
+        ...(options.fallbackUrls && options.fallbackUrls.length > 0
+          ? { fallbackUrls: options.fallbackUrls }
+          : {}),
         start,
         end,
         allowEofShortening: Boolean(options.allowEofShortening)
@@ -347,16 +359,48 @@ class ClipFetchSession {
   }
 }
 
+class StreamMirrorSelector {
+  private readonly urls: string[]
+  private healthyIndex = 0
+
+  constructor(stream: DashStreamInfo) {
+    const unique: string[] = []
+    for (const candidate of [stream.baseUrl, ...(stream.backupUrls ?? [])]) {
+      if (candidate && !unique.includes(candidate)) {
+        unique.push(candidate)
+      }
+    }
+    this.urls = unique
+  }
+
+  public getPrimaryAndFallbacks(): { primary: string; fallbackUrls: string[] } {
+    if (this.urls.length === 0) {
+      return { primary: "", fallbackUrls: [] }
+    }
+    const primary = this.urls[this.healthyIndex] ?? this.urls[0]
+    const fallbackUrls = this.urls.filter((u) => u !== primary)
+    return { primary, fallbackUrls }
+  }
+
+  public markHealthy(usedUrl: string): void {
+    const idx = this.urls.indexOf(usedUrl)
+    if (idx >= 0) {
+      this.healthyIndex = idx
+    }
+  }
+}
+
 async function fetchStreamRangeChunked(
   session: ClipFetchSession,
-  stream: DashStreamInfo,
+  mirrorSelector: StreamMirrorSelector,
   start: number,
   end: number,
   signal: AbortSignal,
   onBytes?: (fetchedBytes: number) => void,
   allowEofShortening = false
 ): Promise<Uint8Array> {
-  if (!stream.baseUrl) {
+  const initial = mirrorSelector.getPrimaryAndFallbacks()
+  if (!initial.primary) {
     throw new Error("未找到可用的视频流地址")
   }
 
@@ -367,8 +411,11 @@ async function fetchStreamRangeChunked(
       throw new DOMException("已取消片段截取", "AbortError")
     }
     const chunkEnd = Math.min(end, cursor + CHUNK_SIZE_BYTES - 1)
-    const buf = await session.fetchRange(stream.baseUrl, cursor, chunkEnd, signal, {
-      allowEofShortening
+    const { primary, fallbackUrls } = mirrorSelector.getPrimaryAndFallbacks()
+    const buf = await session.fetchRange(primary, cursor, chunkEnd, signal, {
+      allowEofShortening,
+      fallbackUrls,
+      onUsedUrl: (usedUrl) => mirrorSelector.markHealthy(usedUrl)
     })
     parts.push(buf)
     onBytes?.(buf.byteLength)
@@ -380,6 +427,7 @@ async function fetchStreamRangeChunked(
 async function fetchInitAndSidx(
   session: ClipFetchSession,
   stream: DashStreamInfo,
+  mirrorSelector: StreamMirrorSelector,
   signal: AbortSignal
 ): Promise<{ initBytes: Uint8Array; sidx: ParsedSidx }> {
   const initRange = parseByteRangeString(stream.initializationRange)
@@ -387,8 +435,8 @@ async function fetchInitAndSidx(
 
   if (initRange && indexRange) {
     const [initBytes, sidxBytes] = await Promise.all([
-      fetchStreamRangeChunked(session, stream, initRange.start, initRange.end, signal),
-      fetchStreamRangeChunked(session, stream, indexRange.start, indexRange.end, signal)
+      fetchStreamRangeChunked(session, mirrorSelector, initRange.start, initRange.end, signal),
+      fetchStreamRangeChunked(session, mirrorSelector, indexRange.start, indexRange.end, signal)
     ])
     const sidx = parseSidxBox(sidxBytes, indexRange.start)
     return { initBytes, sidx }
@@ -396,7 +444,7 @@ async function fetchInitAndSidx(
 
   const probe = await fetchStreamRangeChunked(
     session,
-    stream,
+    mirrorSelector,
     0,
     FALLBACK_HEADER_PROBE_END,
     signal,
@@ -444,6 +492,7 @@ export interface DashClipParams {
   playInfo: CapturedPlayInfo
   videoWidth: number
   videoHeight: number
+  preferredVideoId?: number
   startSec: number
   endSec: number
   signal?: AbortSignal
@@ -451,10 +500,19 @@ export interface DashClipParams {
 }
 
 export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipResult> {
-  const { grantId, playInfo, videoWidth, videoHeight, startSec, endSec, signal, onProgress } =
-    params
+  const {
+    grantId,
+    playInfo,
+    videoWidth,
+    videoHeight,
+    preferredVideoId,
+    startSec,
+    endSec,
+    signal,
+    onProgress
+  } = params
 
-  const streams = selectBestDashStreams(playInfo, videoWidth, videoHeight)
+  const streams = selectBestDashStreams(playInfo, videoWidth, videoHeight, preferredVideoId)
   if (!streams) {
     throw new Error("当前视频暂不支持快速保存，可改用边播边录模式")
   }
@@ -463,6 +521,8 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
     throw new Error("当前视频声明包含音轨但未匹配到有效音频流，请切换至本地录制模式")
   }
 
+  const videoMirrors = new StreamMirrorSelector(streams.video)
+  const audioMirrors = streams.audio ? new StreamMirrorSelector(streams.audio) : null
   const session = new ClipFetchSession(grantId)
 
   try {
@@ -474,10 +534,10 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
 
     const [videoHeader, audioHeader] = await raceFailFast(
       [
-        (sig) => fetchInitAndSidx(session, streams.video, sig),
+        (sig) => fetchInitAndSidx(session, streams.video, videoMirrors, sig),
         (sig) =>
-          streams.audio
-            ? fetchInitAndSidx(session, streams.audio, sig)
+          streams.audio && audioMirrors
+            ? fetchInitAndSidx(session, streams.audio, audioMirrors, sig)
             : Promise.resolve(null)
       ],
       signal
@@ -505,7 +565,10 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
       videoSelection.actualEndSec
     )
     if (!actualVideoCheck.valid) {
-      throw new Error(actualVideoCheck.reason || "实际导出时长超过 5 分钟上限")
+      throw new ClipPortError(
+        actualVideoCheck.reason || "实际导出时长超过 5 分钟上限",
+        actualVideoCheck.reasonCode ?? "SNAPPED_OVER_MAX"
+      )
     }
 
     const videoTotalBytes = videoSelection.byteEnd - videoSelection.byteStart + 1
@@ -539,17 +602,17 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
         (sig) =>
           fetchStreamRangeChunked(
             session,
-            streams.video,
+            videoMirrors,
             videoSelection.byteStart,
             videoSelection.byteEnd,
             sig,
             reportDownload
           ),
         (sig) =>
-          streams.audio && audioSelection
+          streams.audio && audioMirrors && audioSelection
             ? fetchStreamRangeChunked(
                 session,
-                streams.audio,
+                audioMirrors,
                 audioSelection.byteStart,
                 audioSelection.byteEnd,
                 sig,
@@ -581,7 +644,10 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
 
     const muxedDurationCheck = validateActualExportDuration(0, remuxed.durationSec)
     if (!muxedDurationCheck.valid) {
-      throw new Error(muxedDurationCheck.reason || "封装后的片段时长超过 5 分钟上限")
+      throw new ClipPortError(
+        muxedDurationCheck.reason || "封装后的片段时长超过 5 分钟上限",
+        muxedDurationCheck.reasonCode ?? "SNAPPED_OVER_MAX"
+      )
     }
 
     onProgress?.({
