@@ -1,5 +1,12 @@
 import { buildScreenshotFilename } from "../core/exporter"
-import { getPlatformKeys, getUiLocale, t } from "../shared/i18n"
+import {
+  getPlatformKeys,
+  getUiLocale,
+  readCachedLanguageMode,
+  setLanguageMode,
+  t,
+  writeCachedLanguageMode
+} from "../shared/i18n"
 import {
   adoptBootstrapEventsAfterHydration,
   adoptEarlyUnhydratedEvents,
@@ -12,6 +19,7 @@ import {
   type DefaultAction,
   type FilenameTemplate,
   type ImageFormat,
+  type LanguageMode,
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../shared/settings"
@@ -50,7 +58,7 @@ function setText(id: string, text: string): void {
   if (el) el.textContent = text
 }
 
-function applyLocalizedStaticCopy(): void {
+function applyLocalizedStaticCopy(preserveStatusPill = false): void {
   const locale = getUiLocale()
   const keys = getPlatformKeys()
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
@@ -60,7 +68,14 @@ function applyLocalizedStaticCopy(): void {
     "subtitleText",
     t("本地影像工具 · 图片与片段均在本机生成", "Local imaging toolkit · processed on device", locale)
   )
-  setStatusPill(t("已自动保存", "Auto-saved", locale), false, false)
+  if (!preserveStatusPill) {
+    setStatusPill(t("已自动保存", "Auto-saved", locale), false, false)
+  } else {
+    const pill = document.getElementById("saved-pill")
+    if (pill && !pill.classList.contains("error") && savedTimer === null) {
+      pill.textContent = t("已自动保存", "Auto-saved", locale)
+    }
+  }
 
   setText("guideHeading", t("快速上手", "Quick Start", locale))
   const guideList = document.getElementById("guideList")
@@ -83,6 +98,11 @@ function applyLocalizedStaticCopy(): void {
   setText("themeSystemBtn", t("跟随系统", "System", locale))
   setText("themeLightBtn", t("浅色模式", "Light", locale))
   setText("themeDarkBtn", t("深色暗房", "Dark", locale))
+
+  setText("languageLabel", t("界面语言", "Language", locale))
+  setText("langSystemBtn", t("跟随浏览器", "Auto", locale))
+  setText("langZhBtn", "简体中文")
+  setText("langEnBtn", "English")
 
   setText("settingsHeading", t("截屏与导出偏好", "Capture & Export", locale))
   setText("cameraActionLabel", t("点相机默认动作", "Camera click action", locale))
@@ -197,9 +217,21 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
       btn.setAttribute("aria-checked", String(active))
     }
   }
+
+  for (const langMode of ["system", "zh", "en"] as const) {
+    const btn = document.querySelector<HTMLButtonElement>(
+      `button[data-language-mode="${langMode}"]`
+    )
+    if (btn) {
+      const active = settings.languageMode === langMode
+      btn.classList.toggle("active", active)
+      btn.setAttribute("aria-checked", String(active))
+    }
+  }
 }
 
 async function initPopup(): Promise<void> {
+  setLanguageMode(readCachedLanguageMode())
   applyLocalizedStaticCopy()
 
   // P2-R3-3: Consume the exact same Single Bounded Bootstrap result as theme-init.js
@@ -238,6 +270,9 @@ async function initPopup(): Promise<void> {
   const themeBtns = Array.from(
     document.querySelectorAll<HTMLButtonElement>("button[data-theme-mode]")
   )
+  const langBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("button[data-language-mode]")
+  )
   const defaultFormatEl = document.getElementById("defaultFormat") as HTMLSelectElement
   const jpegQualityEl = document.getElementById("jpegQuality") as HTMLInputElement
   const jpegQualityValEl = document.getElementById("jpegQualityVal") as HTMLElement
@@ -253,6 +288,11 @@ async function initPopup(): Promise<void> {
   const subStyleEl = document.getElementById("subtitleRenderStyle") as HTMLSelectElement
 
   const applyToDom = (s: BiliShotSettings, syncThemeCache = true) => {
+    setLanguageMode(s.languageMode)
+    if (syncThemeCache) {
+      writeCachedLanguageMode(s.languageMode)
+    }
+    applyLocalizedStaticCopy(true)
     defaultFormatEl.value = s.defaultFormat
     jpegQualityEl.value = String(s.jpegQuality)
     jpegQualityValEl.textContent = `${s.jpegQuality}%`
@@ -402,9 +442,14 @@ async function initPopup(): Promise<void> {
         writeCachedThemeMode(saved.themeMode)
       }
 
+      if (patch.languageMode !== undefined) {
+        writeCachedLanguageMode(saved.languageMode)
+        setLanguageMode(saved.languageMode)
+      }
+
       settings = nextDisplay
       applyToDom(settings, patch.themeMode !== undefined)
-      setStatusPill(t("已保存", "Saved", locale), false, true)
+      setStatusPill(t("已保存", "Saved", getUiLocale()), false, true)
     } catch {
       // P2-R5-2: Roll back ONLY fields where this failed op was the latest in-flight intent,
       // ALWAYS restoring from authoritative `confirmedSettings` (never an earlier unconfirmed click)!
@@ -420,7 +465,7 @@ async function initPopup(): Promise<void> {
       syncSaveStateDataset()
       applyToDom(settings, false)
       // Persistent error state — NEVER auto-reverts to green "Auto-saved"!
-      setStatusPill(t("保存失败，请重试", "Could not save", locale), true, false)
+      setStatusPill(t("保存失败，请重试", "Could not save", getUiLocale()), true, false)
     }
   }
 
@@ -428,6 +473,13 @@ async function initPopup(): Promise<void> {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.themeMode as ThemeMode
       void persist({ themeMode: mode })
+    })
+  }
+
+  for (const btn of langBtns) {
+    btn.addEventListener("click", () => {
+      const langMode = btn.dataset.languageMode as LanguageMode
+      void persist({ languageMode: langMode })
     })
   }
 

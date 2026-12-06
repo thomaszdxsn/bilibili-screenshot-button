@@ -1,6 +1,10 @@
 import { isAllowedCdnHttpsUrl } from "../core/clipper/bridge-protocol"
 import { evaluateClipCompliance } from "../core/clipper/compliance"
-import { selectBestDashStreams } from "../core/clipper/sidx-parser"
+import {
+  formatDashQualityLabel,
+  groupBestDashVideoQualities,
+  selectBestDashStreams
+} from "../core/clipper/sidx-parser"
 import type { CapturedPlayInfo, DashStreamInfo } from "../core/clipper/types"
 
 const VIEW_API_BASE = "https://api.bilibili.com/x/web-interface/view"
@@ -40,6 +44,8 @@ interface RawDashTrack {
   id?: number
   baseUrl?: string
   base_url?: string
+  backupUrl?: string[]
+  backup_url?: string[]
   codecs?: string
   mimeType?: string
   mime_type?: string
@@ -93,6 +99,8 @@ interface RawPlayurlResponse {
     is_preview?: number
     is_drm?: boolean
     drm_tech_type?: number
+    accept_quality?: number[]
+    accept_description?: string[]
     durl?: RawDurlEntry[]
     dash?: {
       duration?: number
@@ -102,13 +110,54 @@ interface RawPlayurlResponse {
   }
 }
 
+/**
+ * Ranks allowlisted Bilibili CDN URLs by reliability:
+ * Official mirror nodes (`upos-*.bilivideo.com` / `*.hdslb.com`) strongly precede user PCDN
+ * (`*.mcdn.bilivideo.cn`) which frequently stalls, times out on non-standard ports, or 403s.
+ */
+export function rankAllowedCdnUrl(rawUrl: string): number {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    const isMcdn = host.includes(".mcdn.") || host.startsWith("mcdn.")
+    if (!isMcdn && host.startsWith("upos-") && host.endsWith(".bilivideo.com")) return 0
+    if (!isMcdn && (host === "hdslb.com" || host.endsWith(".hdslb.com"))) return 1
+    if (!isMcdn && (host === "bilivideo.com" || host.endsWith(".bilivideo.com"))) return 2
+    if (!isMcdn && (host === "bilivideo.cn" || host.endsWith(".bilivideo.cn"))) return 3
+    return 4
+  } catch {
+    return 5
+  }
+}
+
+function collectAllowedTrackUrls(raw: RawDashTrack): string[] {
+  const candidates: unknown[] = [
+    raw.baseUrl,
+    raw.base_url,
+    ...(Array.isArray(raw.backupUrl) ? raw.backupUrl : []),
+    ...(Array.isArray(raw.backup_url) ? raw.backup_url : [])
+  ]
+  const seen = new Set<string>()
+  const valid: Array<{ url: string; rank: number; order: number }> = []
+  let order = 0
+  for (const item of candidates) {
+    if (!isAllowedCdnHttpsUrl(item) || seen.has(item)) continue
+    seen.add(item)
+    valid.push({ url: item, rank: rankAllowedCdnUrl(item), order: order++ })
+  }
+  valid.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order))
+  return valid.map((v) => v.url)
+}
+
 function normalizeVerifiedTrack(raw: RawDashTrack): DashStreamInfo | null {
-  const baseUrl = raw.baseUrl || raw.base_url || ""
-  if (!isAllowedCdnHttpsUrl(baseUrl)) return null
+  const urls = collectAllowedTrackUrls(raw)
+  if (urls.length === 0) return null
+  const [baseUrl, ...backupUrls] = urls
   const seg = raw.SegmentBase || raw.segment_base
-  return {
+  const track: DashStreamInfo = {
     id: Number(raw.id ?? 0),
     baseUrl,
+    ...(backupUrls.length > 0 ? { backupUrls } : {}),
     codecs: typeof raw.codecs === "string" ? raw.codecs : "",
     mimeType: raw.mimeType || raw.mime_type || "",
     width: typeof raw.width === "number" ? raw.width : undefined,
@@ -128,6 +177,8 @@ function normalizeVerifiedTrack(raw: RawDashTrack): DashStreamInfo | null {
           ? seg.index_range
           : undefined
   }
+  track.qualityLabel = formatDashQualityLabel(track)
+  return track
 }
 
 function hasValidPublicDurl(durl: unknown): boolean {
@@ -456,6 +507,10 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
       ? dashRaw.duration
       : playurlDurationSec || authoritativeDurationSec
 
+  const acceptQualities = Array.isArray(pData.accept_quality)
+    ? pData.accept_quality.filter((q): q is number => typeof q === "number" && Number.isSafeInteger(q) && q > 0)
+    : undefined
+
   const playInfo: CapturedPlayInfo = {
     pageUrl: params.pageUrl,
     bvid: identity.bvid,
@@ -466,6 +521,7 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
     dash: {
       durationSec: dashDuration,
       rawHadAudio,
+      ...(acceptQualities && acceptQualities.length > 0 ? { acceptQualities } : {}),
       video: videoTracks,
       audio: audioTracks
     },
@@ -496,17 +552,34 @@ export async function verifyPublicMediaFromBilibiliApi(params: {
     }
   }
 
-  const allowedUrls = selected.audio
-    ? [selected.video.baseUrl, selected.audio.baseUrl]
-    : [selected.video.baseUrl]
+  // Expose all verified public quality tiers (best codec/bandwidth representative per tier,
+  // highest quality first) and authorize their allowlisted primary + backup CDN URLs.
+  const qualityVideos = groupBestDashVideoQualities(videoTracks)
+  const authorizedVideos = qualityVideos.length > 0 ? qualityVideos : [selected.video]
+  const allowedUrlSet = new Set<string>()
+  const addTrackUrls = (track: DashStreamInfo) => {
+    allowedUrlSet.add(track.baseUrl)
+    if (Array.isArray(track.backupUrls)) {
+      for (const b of track.backupUrls) {
+        if (isAllowedCdnHttpsUrl(b)) allowedUrlSet.add(b)
+      }
+    }
+  }
+  for (const v of authorizedVideos) {
+    addTrackUrls(v)
+  }
+  if (selected.audio) {
+    addTrackUrls(selected.audio)
+  }
+  const allowedUrls = Array.from(allowedUrlSet)
 
-  // Narrow `playInfo.dash` to the exact background-authorized representation(s) so client & background match 1:1
   const narrowedPlayInfo: CapturedPlayInfo = {
     ...playInfo,
     dash: {
       durationSec: dashDuration,
       rawHadAudio,
-      video: [selected.video],
+      ...(acceptQualities && acceptQualities.length > 0 ? { acceptQualities } : {}),
+      video: authorizedVideos,
       audio: selected.audio ? [selected.audio] : []
     }
   }

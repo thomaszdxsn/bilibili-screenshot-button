@@ -1,6 +1,8 @@
 import { isAllowedCdnHttpsUrl } from "../core/clipper/bridge-protocol"
 import {
+  CdnGuardError,
   fetchValidatedCdnRange,
+  isRetryableCdnGuardCode,
   MAX_JOB_TOTAL_BYTES,
   MAX_PROBE_END_BYTE,
   validateRangeRequestParams
@@ -262,9 +264,24 @@ export function attachClipFetchPortHandler(
           safePost({
             type: "ERROR",
             requestId,
+            code: "INVALID_URL",
             error: "请求的流地址未在后台公开媒体核验白名单内"
           })
           return
+        }
+
+        const candidateUrls: string[] = [url]
+        if (Array.isArray(msg.fallbackUrls)) {
+          for (const rawFallback of msg.fallbackUrls.slice(0, 4)) {
+            if (
+              typeof rawFallback === "string" &&
+              rawFallback !== url &&
+              activeJob.allowedUrls.has(rawFallback) &&
+              !candidateUrls.includes(rawFallback)
+            ) {
+              candidateUrls.push(rawFallback)
+            }
+          }
         }
 
         const rangeCheck = validateRangeRequestParams(start, end)
@@ -272,6 +289,7 @@ export function attachClipFetchPortHandler(
           safePost({
             type: "ERROR",
             requestId,
+            code: "INVALID_RANGE",
             error: rangeCheck.error || "无效的 Byte-Range 区间"
           })
           return
@@ -281,11 +299,13 @@ export function attachClipFetchPortHandler(
           safePost({
             type: "ERROR",
             requestId,
+            code: "SIZE_LIMIT_EXCEEDED",
             error: "本次切片累计拉取字节超出安全上限，请缩短区间或改用较低清晰度"
           })
           return
         }
         activeJob.totalBytes += rangeCheck.requestedLength
+        const jobRef = activeJob
 
         const userAbortCtrl = new AbortController()
         const leaseId = `${activeJob.jobId}:${requestId}`
@@ -294,10 +314,13 @@ export function attachClipFetchPortHandler(
 
         void (async () => {
           let acquiredLease = false
+          let delivered = false
           try {
             const granted = await deps.hasClipPermissions()
             if (!granted) {
-              throw new Error("缺少 CDN 按需访问权限")
+              const permErr = new Error("缺少 CDN 按需访问权限") as Error & { code?: string }
+              permErr.code = "PERMISSION_REQUIRED"
+              throw permErr
             }
             if (userAbortCtrl.signal.aborted || portDisconnected) return
 
@@ -305,16 +328,40 @@ export function attachClipFetchPortHandler(
             acquiredLease = true
             if (userAbortCtrl.signal.aborted || portDisconnected) return
 
-            const buffer = await fetchValidatedCdnRange(
-              url,
-              start as number,
-              end as number,
-              userAbortCtrl.signal,
-              {
-                allowEofShortening,
-                fetchImpl: deps.fetchImpl
+            let buffer: Uint8Array | null = null
+            let usedUrl = candidateUrls[0]
+            let lastErr: unknown = null
+
+            for (let i = 0; i < candidateUrls.length; i++) {
+              if (userAbortCtrl.signal.aborted || portDisconnected) return
+              const tryUrl = candidateUrls[i]
+              try {
+                buffer = await fetchValidatedCdnRange(
+                  tryUrl,
+                  start as number,
+                  end as number,
+                  userAbortCtrl.signal,
+                  {
+                    allowEofShortening,
+                    fetchImpl: deps.fetchImpl
+                  }
+                )
+                usedUrl = tryUrl
+                break
+              } catch (err) {
+                lastErr = err
+                if (userAbortCtrl.signal.aborted || portDisconnected) return
+                const code = err instanceof CdnGuardError ? err.code : undefined
+                if (i + 1 < candidateUrls.length && isRetryableCdnGuardCode(code)) {
+                  continue
+                }
+                throw err
               }
-            )
+            }
+
+            if (!buffer) {
+              throw lastErr instanceof Error ? lastErr : new Error("拉取分片失败")
+            }
 
             for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
               if (userAbortCtrl.signal.aborted || portDisconnected) return
@@ -330,15 +377,26 @@ export function attachClipFetchPortHandler(
             }
 
             if (!userAbortCtrl.signal.aborted && !portDisconnected) {
-              safePost({ type: "DONE", requestId })
+              delivered = true
+              safePost({ type: "DONE", requestId, usedUrl })
             }
           } catch (err) {
+            if (!delivered) {
+              jobRef.totalBytes = Math.max(0, jobRef.totalBytes - rangeCheck.requestedLength)
+            }
             if (userAbortCtrl.signal.aborted || portDisconnected) {
               return
             }
+            const errCode =
+              err instanceof CdnGuardError
+                ? err.code
+                : typeof (err as { code?: unknown } | null)?.code === "string"
+                  ? ((err as { code: string }).code)
+                  : undefined
             safePost({
               type: "ERROR",
               requestId,
+              ...(errCode ? { code: errCode } : {}),
               error: err instanceof Error ? err.message : "拉取分片失败"
             })
           } finally {

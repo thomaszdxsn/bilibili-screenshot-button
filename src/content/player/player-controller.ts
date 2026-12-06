@@ -15,6 +15,7 @@ import {
   formatComplianceReason,
   getPlatformKeys,
   getUiLocale,
+  setLanguageMode,
   t,
   toFriendlyImageError
 } from "../../shared/i18n"
@@ -29,6 +30,7 @@ import {
   type DefaultAction,
   type FilenameTemplate,
   type ImageFormat,
+  type LanguageMode,
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../../shared/settings"
@@ -292,18 +294,24 @@ export class BiliShotPlayerController {
   public async init(): Promise<void> {
     this.settings = await loadSettings()
     if (this.destroyed) return
+    setLanguageMode(this.settings.languageMode)
     this.stitchController.applyPersistedDefaults(this.settings)
 
-    this.unsubscribeSettings = subscribeSettings((next) => {
+    this.unsubscribeSettings = subscribeSettings((next, changedKeys) => {
       if (this.destroyed) return
+      const langChanged =
+        changedKeys.includes("languageMode") || next.languageMode !== this.settings.languageMode
       this.settings = next
+      setLanguageMode(next.languageMode)
       this.stitchController.applyPersistedDefaults(next)
       this.syncCameraButtonLabels()
       this.syncOverlayTheme()
       if (next.onboardingTipSeen && (this.onboardTipEl || this.onboardShowTimer !== null)) {
         this.teardownOnboardingTipUi()
       }
-      if (this.microMenuEl) {
+      if (langChanged) {
+        this.refreshAllUiLocale()
+      } else if (this.microMenuEl) {
         this.renderMicroMenuContent()
       }
     })
@@ -697,13 +705,53 @@ export class BiliShotPlayerController {
   }
 
   private syncCameraButtonLabels(): void {
-    if (!this.cameraBtnEl) return
-    const actionLabel =
-      this.settings.defaultAction === "copy"
-        ? t("截图并复制", "Screenshot & copy")
-        : t("截图并保存", "Screenshot & save")
-    this.cameraBtnEl.setAttribute("aria-label", actionLabel)
-    this.cameraBtnEl.title = actionLabel
+    const locale = getUiLocale()
+    if (this.cameraBtnEl) {
+      const actionLabel =
+        this.settings.defaultAction === "copy"
+          ? t("截图并复制", "Screenshot & copy", locale)
+          : t("截图并保存", "Screenshot & save", locale)
+      this.cameraBtnEl.setAttribute("aria-label", actionLabel)
+      this.cameraBtnEl.title = actionLabel
+    }
+    if (this.chevronBtnEl) {
+      const moreLabel = t("更多截图与视频工具", "More screenshot & clip tools", locale)
+      this.chevronBtnEl.setAttribute("aria-label", moreLabel)
+      this.chevronBtnEl.title = moreLabel
+    }
+  }
+
+  private refreshAllUiLocale(): void {
+    const locale = getUiLocale()
+    this.syncCameraButtonLabels()
+    if (this.onboardTipEl && this.onboardTipEl.isConnected) {
+      const txtEl = this.onboardTipEl.querySelector<HTMLElement>('[data-role="onboard-tip-text"]')
+      if (txtEl) {
+        txtEl.textContent = t(
+          "点相机即刻截屏；悬停或点右侧小箭头展开拼长图与存片段",
+          "Click camera to capture; hover or click arrow for Stitch & Clips",
+          locale
+        )
+      }
+      const okBtn = this.onboardTipEl.querySelector<HTMLButtonElement>('[data-role="onboard-tip-ok"]')
+      if (okBtn) {
+        okBtn.textContent = t("知道了", "Got it", locale)
+      }
+      this.positionOnboardingTip()
+    }
+    if (this.microMenuEl && this.microMenuEl.isConnected) {
+      this.renderMicroMenuContent()
+      if (this.activeAnchorBtn) {
+        this.positionMicroMenu(this.activeAnchorBtn)
+      }
+    }
+    if (this.settingsModalEl && this.settingsModalEl.isConnected) {
+      const prevBody = this.settingsModalEl.querySelector<HTMLElement>(".bs-settings-body")
+      const prevScrollTop = prevBody?.scrollTop ?? 0
+      this.openInlineSettingsModal({ preserveFocus: true, restoreScrollTop: prevScrollTop })
+    }
+    this.stitchController.refreshLocale()
+    this.clipController.refreshLocale()
   }
 
   private detachOnboardingTipObservers(): void {
@@ -880,12 +928,15 @@ export class BiliShotPlayerController {
     const dot = document.createElement("span")
     dot.className = "bs-dot amber"
     const txt = document.createElement("span")
+    txt.className = "bs-onboard-text"
+    txt.dataset.role = "onboard-tip-text"
     txt.textContent = t(
       "点相机即刻截屏；悬停或点右侧小箭头展开拼长图与存片段",
       "Click camera to capture; hover or click arrow for Stitch & Clips"
     )
     const okBtn = document.createElement("button")
     okBtn.type = "button"
+    okBtn.dataset.role = "onboard-tip-ok"
     okBtn.textContent = t("知道了", "Got it")
     okBtn.addEventListener("click", (e) => {
       e.stopPropagation()
@@ -1508,7 +1559,10 @@ export class BiliShotPlayerController {
     }
   }
 
-  private openInlineSettingsModal(): void {
+  private openInlineSettingsModal(options?: {
+    preserveFocus?: boolean
+    restoreScrollTop?: number
+  }): void {
     const root = this.ensureOverlayRoot()
     if (this.settingsModalEl) {
       this.settingsModalEl.remove()
@@ -1696,6 +1750,23 @@ export class BiliShotPlayerController {
       }
     )
 
+    // 1.5) UI Language 3-way segmented control
+    addSegmentedField<LanguageMode>(
+      t("界面语言", "Language", locale),
+      [
+        ["system", t("跟随浏览器", "Auto", locale)],
+        ["zh", "简体中文"],
+        ["en", "English"]
+      ],
+      this.settings.languageMode,
+      (v) => {
+        this.settings = { ...this.settings, languageMode: v }
+        setLanguageMode(v)
+        this.refreshAllUiLocale()
+        persist({ languageMode: v })
+      }
+    )
+
     // 2) Default Camera Action 2-way segmented control
     addSegmentedField<DefaultAction>(
       t("点相机图标时的默认动作", "Camera click action", locale),
@@ -1863,7 +1934,17 @@ export class BiliShotPlayerController {
     backdrop.appendChild(modal)
     root.appendChild(backdrop)
     this.settingsModalEl = backdrop
-    closeBtn.focus()
+    if (typeof options?.restoreScrollTop === "number" && options.restoreScrollTop > 0) {
+      body.scrollTop = options.restoreScrollTop
+    }
+    if (options?.preserveFocus) {
+      const langActiveBtn = modal.querySelector<HTMLButtonElement>(
+        `button[role="radio"][data-val="${this.settings.languageMode}"].active`
+      )
+      ;(langActiveBtn ?? closeBtn).focus({ preventScroll: true })
+    } else {
+      closeBtn.focus()
+    }
   }
 
   private triggerDefaultAction(): void {

@@ -1,14 +1,19 @@
 import { isAllowedCdnHttpsUrl, isBilibiliOrigin } from "../core/clipper/bridge-protocol"
 
 export const MAX_SINGLE_RANGE_BYTES = 4 * 1024 * 1024 // 4 MiB per single Range request
-export const MAX_JOB_TOTAL_BYTES = 180 * 1024 * 1024 // 180 MiB total budget per clip job
+export const MAX_JOB_TOTAL_BYTES = 240 * 1024 * 1024 // 240 MiB total budget per clip job
 export const MAX_PROBE_END_BYTE = 65535
+export const DEFAULT_CDN_NODE_TIMEOUT_MS = 12_000
 
 export type CdnGuardErrorCode =
   | "INVALID_URL"
   | "INVALID_RANGE"
   | "OPAQUE_REDIRECT"
   | "INVALID_STATUS"
+  | "HTTP_FORBIDDEN"
+  | "HTTP_SERVER_ERROR"
+  | "NETWORK_ERROR"
+  | "TIMEOUT"
   | "INVALID_CONTENT_RANGE"
   | "BYTE_LIMIT_EXCEEDED"
   | "LENGTH_MISMATCH"
@@ -78,10 +83,16 @@ export function validatePartialContentResponse(
   options: { allowEofShortening?: boolean } = {}
 ): ContentRangeCheck {
   if (status !== 206) {
+    const code: CdnGuardErrorCode =
+      status === 403
+        ? "HTTP_FORBIDDEN"
+        : status >= 500
+          ? "HTTP_SERVER_ERROR"
+          : "INVALID_STATUS"
     return {
       valid: false,
       expectedLength: 0,
-      code: "INVALID_STATUS",
+      code,
       error: `CDN 未按 Range 返回 206 Partial Content (实际 HTTP ${status})`
     }
   }
@@ -247,12 +258,27 @@ export async function readBoundedResponseBody(
 export interface FetchCdnRangeOptions {
   allowEofShortening?: boolean
   fetchImpl?: typeof fetch
+  nodeTimeoutMs?: number
+}
+
+export function isRetryableCdnGuardCode(code?: string): boolean {
+  return (
+    code === "TIMEOUT" ||
+    code === "NETWORK_ERROR" ||
+    code === "OPAQUE_REDIRECT" ||
+    code === "HTTP_FORBIDDEN" ||
+    code === "HTTP_SERVER_ERROR" ||
+    code === "INVALID_STATUS" ||
+    code === "LENGTH_MISMATCH"
+  )
 }
 
 /**
  * Fetches a single validated Byte-Range slice from an allowlisted CDN URL.
  * - Uses `redirect: "manual"` and explicitly rejects Chrome `opaqueredirect` / 3xx redirects
  *   so we never follow redirects to unvalidated hosts.
+ * - Enforces a bounded per-node timeout (`nodeTimeoutMs`, default 12s) so a stalled PCDN edge
+ *   fails fast and lets the caller switch to a healthy mirror URL instead of hanging 30s.
  * - Separates `userSignal` from internal `transportCtrl` so guard rejections throw `CdnGuardError`
  *   with `userSignal.aborted === false` and are never silently swallowed as user cancellations.
  */
@@ -276,27 +302,48 @@ export async function fetchValidatedCdnRange(
     Boolean(options.allowEofShortening) && start === 0 && end <= MAX_PROBE_END_BYTE
 
   const fetchImpl = options.fetchImpl ?? fetch
+  const nodeTimeoutMs =
+    typeof options.nodeTimeoutMs === "number" && options.nodeTimeoutMs > 0
+      ? options.nodeTimeoutMs
+      : DEFAULT_CDN_NODE_TIMEOUT_MS
   const transportCtrl = new AbortController()
+  let timedOut = false
   const onUserAbort = () => transportCtrl.abort()
 
   if (userSignal.aborted) {
     throw new DOMException("已取消片段截取", "AbortError")
   }
   userSignal.addEventListener("abort", onUserAbort, { once: true })
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    transportCtrl.abort()
+  }, nodeTimeoutMs)
 
   try {
-    const response = await fetchImpl(url, {
-      method: "GET",
-      headers: {
-        Range: `bytes=${start}-${end}`
-      },
-      credentials: "omit",
-      redirect: "manual",
-      signal: transportCtrl.signal
-    })
+    let response: Response
+    try {
+      response = await fetchImpl(url, {
+        method: "GET",
+        headers: {
+          Range: `bytes=${start}-${end}`
+        },
+        credentials: "omit",
+        redirect: "manual",
+        signal: transportCtrl.signal
+      })
+    } catch (err) {
+      if (userSignal.aborted) {
+        throw new DOMException("已取消片段截取", "AbortError")
+      }
+      if (timedOut) {
+        throw new CdnGuardError("TIMEOUT", "视频节点响应超时，请重试或改用边播边录")
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new CdnGuardError("NETWORK_ERROR", `拉取视频分片网络异常: ${msg}`)
+    }
 
     // In Chrome MV3, fetch(..., { redirect: "manual" }) yields type === "opaqueredirect" (status 0)
-    // on real HTTP redirects without exposing Location; fail closed and let caller degrade to WebM.
+    // on real HTTP redirects without exposing Location; fail closed and allow backup mirror failover.
     if (
       response.type === "opaqueredirect" ||
       response.status === 0 ||
@@ -324,11 +371,25 @@ export async function fetchValidatedCdnRange(
       )
     }
 
-    const body = await readBoundedResponseBody(
-      response,
-      crCheck.expectedLength,
-      transportCtrl
-    )
+    let body: Uint8Array
+    try {
+      body = await readBoundedResponseBody(
+        response,
+        crCheck.expectedLength,
+        transportCtrl
+      )
+    } catch (err) {
+      if (err instanceof CdnGuardError) throw err
+      if (userSignal.aborted) {
+        throw new DOMException("已取消片段截取", "AbortError")
+      }
+      if (timedOut) {
+        throw new CdnGuardError("TIMEOUT", "视频节点传输超时，请重试或改用边播边录")
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new CdnGuardError("NETWORK_ERROR", `读取视频分片流异常: ${msg}`)
+    }
+
     if (body.byteLength !== crCheck.expectedLength) {
       throw new CdnGuardError(
         "LENGTH_MISMATCH",
@@ -337,6 +398,7 @@ export async function fetchValidatedCdnRange(
     }
     return body
   } finally {
+    clearTimeout(timeoutTimer)
     userSignal.removeEventListener("abort", onUserAbort)
   }
 }

@@ -8,15 +8,48 @@ import type {
 } from "../core/clipper/compliance"
 
 export type UiLocale = "zh" | "en"
+export type LanguageMode = "system" | "zh" | "en"
+
+const LANG_CACHE_KEY = "bilishot_language_mode_cache_v1"
 
 let localeOverride: UiLocale | null = null
+let activeLanguageMode: LanguageMode = "system"
 
 export function setLocaleOverride(locale: UiLocale | null): void {
   localeOverride = locale
 }
 
-export function getUiLocale(): UiLocale {
-  if (localeOverride) return localeOverride
+export function setLanguageMode(mode: LanguageMode): void {
+  activeLanguageMode = mode === "zh" || mode === "en" ? mode : "system"
+}
+
+export function getLanguageMode(): LanguageMode {
+  return activeLanguageMode
+}
+
+export function readCachedLanguageMode(): LanguageMode {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(LANG_CACHE_KEY)
+      if (raw === "zh" || raw === "en" || raw === "system") return raw
+    }
+  } catch {
+    // ignore (e.g. sandboxed / restricted storage)
+  }
+  return "system"
+}
+
+export function writeCachedLanguageMode(mode: LanguageMode): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LANG_CACHE_KEY, mode)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function detectSystemUiLocale(): UiLocale {
   try {
     if (typeof chrome !== "undefined" && typeof chrome.i18n?.getUILanguage === "function") {
       const lang = chrome.i18n.getUILanguage().toLowerCase()
@@ -29,6 +62,17 @@ export function getUiLocale(): UiLocale {
     return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en"
   }
   return "zh"
+}
+
+export function resolveUiLocale(mode: LanguageMode = activeLanguageMode): UiLocale {
+  if (localeOverride) return localeOverride
+  if (mode === "zh") return "zh"
+  if (mode === "en") return "en"
+  return detectSystemUiLocale()
+}
+
+export function getUiLocale(): UiLocale {
+  return resolveUiLocale(activeLanguageMode)
 }
 
 export function isMacPlatform(): boolean {
@@ -221,6 +265,26 @@ const CLOSED_DETAIL_MAP: Record<string, { zh: string; en: string }> = {
     zh: "每次保存的片段最长支持 5 分钟，请缩短选中区间后再试。",
     en: "Saved clips can be up to 5 minutes long. Shorten your selection and try again."
   },
+  SNAPPED_OVER_MAX: {
+    zh: "保存时需要对齐视频关键帧，实际会略超 5 分钟上限，请把选中区间缩短几秒后再试。",
+    en: "Saving aligns to video keyframes, pushing this clip just over the 5-minute limit. Shorten the range by a few seconds and try again."
+  },
+  SIZE_LIMIT_EXCEEDED: {
+    zh: "所选片段体积超过单次快速保存安全上限，请缩短区间、切换较低清晰度，或改用边播边录。",
+    en: "This selection exceeds the single-clip size limit. Choose a shorter range, lower quality, or record while playing."
+  },
+  TIMEOUT: {
+    zh: "读取选中视频片段响应超时，请稍后重试，或改用边播边录。",
+    en: "Reading the selected clip timed out. Please try again or record while playing."
+  },
+  HTTP_FORBIDDEN: {
+    zh: "视频节点暂时拒绝了本次读取请求，请稍后重试，或改用边播边录。",
+    en: "The media server temporarily rejected this request. Please retry or record while playing."
+  },
+  OPAQUE_REDIRECT: {
+    zh: "当前视频地址发生了临时跳转，暂无法直接快速保存，请重试或改用边播边录。",
+    en: "The video stream redirected unexpectedly. Please try again or record while playing."
+  },
   PERMISSION_REQUIRED: {
     zh: "快速保存需要一次性授予视频播放地址访问权限；你也可以免授权改用边播边录。",
     en: "Quick Save needs a one-time access permission, or you can record while playing without extra permission."
@@ -292,11 +356,77 @@ export function toFriendlyClipError(
   reasonCode?: string
 ): FriendlyErrorInfo {
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : ""
-  const fromCode = formatVerifyReason(reasonCode, locale)
+  const embeddedCode =
+    !reasonCode &&
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : undefined
+  const effectiveCode = reasonCode ?? embeddedCode
+
+  const fromCode = formatVerifyReason(effectiveCode, locale)
   if (fromCode) {
     return {
       summary: fromCode,
-      detail: buildLocalizedDetail(raw, locale, reasonCode)
+      detail: buildLocalizedDetail(raw, locale, effectiveCode)
+    }
+  }
+
+  // Structured runtime error codes take strict precedence over raw text heuristics!
+  if (effectiveCode === "SNAPPED_OVER_MAX") {
+    return {
+      summary: formatRangeReason("SNAPPED_OVER_MAX", locale),
+      detail: buildLocalizedDetail(raw, locale, "SNAPPED_OVER_MAX")
+    }
+  }
+  if (effectiveCode === "SIZE_LIMIT_EXCEEDED") {
+    return {
+      summary: t(
+        "所选片段体积过大，请缩短区间或调低清晰度",
+        "Selected clip is too large. Shorten the range or pick a lower quality.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "SIZE_LIMIT_EXCEEDED")
+    }
+  }
+  if (effectiveCode === "PERMISSION_REQUIRED") {
+    return {
+      summary: t("还没允许快速保存", "Quick Save permission has not been granted yet.", locale),
+      detail: buildLocalizedDetail(raw, locale, "PERMISSION_REQUIRED")
+    }
+  }
+  if (effectiveCode === "HTTP_FORBIDDEN") {
+    return {
+      summary: t(
+        "视频节点暂时拒绝访问，请重试或改用边播边录",
+        "Video server temporarily denied access. Retry or record while playing.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "HTTP_FORBIDDEN")
+    }
+  }
+  if (effectiveCode === "OPAQUE_REDIRECT") {
+    return {
+      summary: t(
+        "当前视频节点发生跳转，请重试或改用边播边录",
+        "Video stream redirected. Try again or record while playing.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "OPAQUE_REDIRECT")
+    }
+  }
+  if (effectiveCode === "TIMEOUT") {
+    return {
+      summary: t("读取选中片段超时，请重试或改用边播边录", "Clip request timed out. Retry or record while playing.", locale),
+      detail: buildLocalizedDetail(raw, locale, "TIMEOUT")
+    }
+  }
+  if (effectiveCode === "HTTP_SERVER_ERROR" || effectiveCode === "NETWORK_ERROR") {
+    return {
+      summary: t("B 站暂时没有响应，请重试", "Bilibili did not respond in time. Please try again.", locale),
+      detail: buildLocalizedDetail(raw, locale, "NETWORK_ERROR")
     }
   }
 
@@ -307,12 +437,51 @@ export function toFriendlyClipError(
     }
   }
 
+  // 0) Size budget ceiling BEFORE duration ceiling (both contain "上限")
+  if (raw.includes("累计拉取字节") || raw.includes("单次 Range 请求超出")) {
+    return {
+      summary: t(
+        "所选片段体积过大，请缩短区间或调低清晰度",
+        "Selected clip is too large. Shorten the range or pick a lower quality.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "SIZE_LIMIT_EXCEEDED")
+    }
+  }
+
+  // 0.5) CDN opaque redirect BEFORE non-UGC redirect check (both contain "重定向")
+  if (raw.includes("CDN 返回了重定向") || lower.includes("opaqueredirect")) {
+    return {
+      summary: t(
+        "当前视频节点发生跳转，请重试或改用边播边录",
+        "Video stream redirected. Try again or record while playing.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "OPAQUE_REDIRECT")
+    }
+  }
+
   // 1) Network / HTTP / timeout FIRST (before any generic keywords like "公开投稿"!)
+  if (
+    lower.includes("http 403") ||
+    raw.includes("HTTP 403")
+  ) {
+    return {
+      summary: t(
+        "视频节点暂时拒绝访问，请重试或改用边播边录",
+        "Video server temporarily denied access. Retry or record while playing.",
+        locale
+      ),
+      detail: buildLocalizedDetail(raw, locale, "HTTP_FORBIDDEN")
+    }
+  }
+
   if (
     lower.includes("http ") ||
     lower.includes("timeout") ||
     lower.includes("etimedout") ||
     lower.includes("network") ||
+    lower.includes("failed to fetch") ||
     raw.includes("无法连接") ||
     raw.includes("超时") ||
     raw.includes("请求失败")
