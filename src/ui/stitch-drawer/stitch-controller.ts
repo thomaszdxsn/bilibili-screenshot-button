@@ -320,6 +320,7 @@ export class StitchWorkbenchController {
   private confirmModalOptions: {
     startNewAfterClear?: boolean
     returnFocusEl?: HTMLElement | null
+    returnFocusRole?: string | null
   } | null = null
   private persistentMiniCanvas: HTMLCanvasElement | null = null
   private miniPreviewRunning = false
@@ -745,7 +746,7 @@ export class StitchWorkbenchController {
       if (gen !== this.queueGeneration) return false
       if (
         options.expectedAutoGen !== undefined &&
-        options.expectedAutoGen !== this.autoCaptureGeneration
+        (options.expectedAutoGen !== this.autoCaptureGeneration || this.isModalOpen())
       ) {
         return false
       }
@@ -1152,14 +1153,65 @@ export class StitchWorkbenchController {
     }
   }
 
-  private closeConfirmModal(restoreFocusTo?: HTMLElement | null): void {
+  private resolveConfirmReturnFocusTarget(
+    restoreFocusTo?: HTMLElement | null,
+    returnFocusRole?: string | null
+  ): HTMLElement | null {
+    const isFocusableConnected = (el: HTMLElement | null | undefined): boolean =>
+      Boolean(
+        el &&
+          el.isConnected &&
+          !el.hidden &&
+          !(el as HTMLButtonElement).disabled &&
+          !el.closest("[hidden]")
+      )
+
+    if (restoreFocusTo && isFocusableConnected(restoreFocusTo)) {
+      return restoreFocusTo
+    }
+
+    const root = this.deps.getOverlayRoot()
+    const roleCandidates = [
+      returnFocusRole ?? restoreFocusTo?.dataset.role ?? null,
+      "compact-close-btn",
+      "stitch-close-btn",
+      "workbench-clear-btn",
+      "cross-start-new-btn",
+      "compact-expand-btn",
+      "stitch-preview-card"
+    ].filter((role): role is string => Boolean(role))
+
+    for (const role of roleCandidates) {
+      const candidate = root.querySelector<HTMLElement>(`[data-role="${role}"]`)
+      if (candidate && isFocusableConnected(candidate)) {
+        return candidate
+      }
+    }
+
+    const fallbackContainers = [this.compactBadgeEl, this.capsuleEl, this.modalEl]
+    for (const container of fallbackContainers) {
+      if (!container || !container.isConnected) continue
+      const btn = container.querySelector<HTMLElement>("button:not(:disabled)")
+      if (btn && isFocusableConnected(btn)) {
+        return btn
+      }
+    }
+    return null
+  }
+
+  private closeConfirmModal(restoreFocus = false): void {
+    const savedOptions = this.confirmModalOptions
     if (this.confirmModalEl) {
       this.confirmModalEl.remove()
       this.confirmModalEl = null
     }
     this.confirmModalOptions = null
-    if (restoreFocusTo && restoreFocusTo.isConnected) {
-      restoreFocusTo.focus({ preventScroll: true })
+    if (restoreFocus) {
+      const target = this.resolveConfirmReturnFocusTarget(
+        savedOptions?.returnFocusEl,
+        savedOptions?.returnFocusRole
+      )
+      target?.focus({ preventScroll: true })
     }
   }
 
@@ -1192,12 +1244,17 @@ export class StitchWorkbenchController {
   public openClearConfirmModal(options: {
     startNewAfterClear?: boolean
     returnFocusEl?: HTMLElement | null
+    returnFocusRole?: string | null
   } = {}): void {
     if (this.frames.length === 0) return
     const root = this.deps.getOverlayRoot()
     const locale = getUiLocale()
-    this.closeConfirmModal()
-    this.confirmModalOptions = options
+    const returnFocusRole = options.returnFocusRole ?? options.returnFocusEl?.dataset.role ?? null
+    this.closeConfirmModal(false)
+    this.confirmModalOptions = {
+      ...options,
+      returnFocusRole
+    }
 
     const count = this.frames.length
     const backdrop = document.createElement("div")
@@ -1205,7 +1262,7 @@ export class StitchWorkbenchController {
     backdrop.dataset.role = "clear-confirm-backdrop"
 
     const cancel = () => {
-      this.closeConfirmModal(options.returnFocusEl)
+      this.closeConfirmModal(true)
     }
 
     backdrop.addEventListener("click", (e) => {
@@ -1706,7 +1763,9 @@ export class StitchWorkbenchController {
         this.pollAutoCcTick()
       }, 220)
     }
-    this.refreshCapsuleOrBadge()
+    if (!this.confirmModalEl) {
+      this.refreshCapsuleOrBadge()
+    }
   }
 
   private startAutoCapture(): void {
@@ -1803,7 +1862,7 @@ export class StitchWorkbenchController {
   }
 
   private pollAutoCcTick(): void {
-    if (!this.autoCaptureArmed || this.autoCaptureInFlight || this.retroInFlight || this.modalOpen) {
+    if (!this.autoCaptureArmed || this.autoCaptureInFlight || this.retroInFlight || this.isModalOpen()) {
       return
     }
     const video = this.deps.getVideo()
@@ -3001,7 +3060,7 @@ export class StitchWorkbenchController {
         e.preventDefault()
         e.stopPropagation()
         if (this.confirmModalEl) {
-          this.closeConfirmModal()
+          this.closeConfirmModal(true)
         } else {
           this.closeWorkbench()
         }
@@ -3123,7 +3182,7 @@ export class StitchWorkbenchController {
       if (this.confirmModalEl) {
         e.preventDefault()
         e.stopPropagation()
-        this.closeConfirmModal()
+        this.closeConfirmModal(true)
         return
       }
       const active =

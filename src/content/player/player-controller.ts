@@ -216,6 +216,7 @@ export class BiliShotPlayerController {
   private onboardPollTimer: number | null = null
   private onboardResizeObserver: ResizeObserver | null = null
   private settingsModalEl: HTMLDivElement | null = null
+  private settingsModalReturnEl: HTMLElement | null = null
 
   private splitWrapEl: HTMLDivElement | null = null
   private cameraBtnEl: HTMLButtonElement | null = null
@@ -748,7 +749,11 @@ export class BiliShotPlayerController {
     if (this.settingsModalEl && this.settingsModalEl.isConnected) {
       const prevBody = this.settingsModalEl.querySelector<HTMLElement>(".bs-settings-body")
       const prevScrollTop = prevBody?.scrollTop ?? 0
-      this.openInlineSettingsModal({ preserveFocus: true, restoreScrollTop: prevScrollTop })
+      this.openInlineSettingsModal({
+        preserveFocus: true,
+        restoreScrollTop: prevScrollTop,
+        returnFocusEl: this.settingsModalReturnEl
+      })
     }
     this.stitchController.refreshLocale()
     this.clipController.refreshLocale()
@@ -1538,7 +1543,7 @@ export class BiliShotPlayerController {
 
     // 3. Preferences
     addItem("sliders", t("偏好设置...", "Preferences...", locale), "", () =>
-      this.openInlineSettingsModal(),
+      this.openInlineSettingsModal({ returnFocusEl: this.chevronBtnEl }),
       { roleTag: "preferences" }
     )
   }
@@ -1562,6 +1567,7 @@ export class BiliShotPlayerController {
   private openInlineSettingsModal(options?: {
     preserveFocus?: boolean
     restoreScrollTop?: number
+    returnFocusEl?: HTMLElement | null
   }): void {
     const root = this.ensureOverlayRoot()
     if (this.settingsModalEl) {
@@ -1569,7 +1575,23 @@ export class BiliShotPlayerController {
     }
     const locale = getUiLocale()
     const keys = getPlatformKeys()
-    const returnEl = (document.activeElement as HTMLElement | null) ?? this.chevronBtnEl
+    const activeEl = document.activeElement as HTMLElement | null
+    const isUsableActive = Boolean(
+      activeEl &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement &&
+        activeEl !== this.overlayHost &&
+        activeEl.isConnected
+    )
+    const resolvedReturnEl =
+      options?.returnFocusEl !== undefined
+        ? options.returnFocusEl ?? this.chevronBtnEl
+        : options?.preserveFocus && this.settingsModalReturnEl
+          ? this.settingsModalReturnEl
+          : isUsableActive
+            ? activeEl
+            : this.chevronBtnEl
+    this.settingsModalReturnEl = resolvedReturnEl
 
     const backdrop = document.createElement("div")
     backdrop.className = "bs-modal-backdrop"
@@ -1577,8 +1599,13 @@ export class BiliShotPlayerController {
     const closeModal = () => {
       backdrop.remove()
       this.settingsModalEl = null
-      if (returnEl && returnEl.isConnected) {
-        returnEl.focus({ preventScroll: true })
+      const target =
+        this.settingsModalReturnEl && this.settingsModalReturnEl.isConnected
+          ? this.settingsModalReturnEl
+          : this.chevronBtnEl
+      this.settingsModalReturnEl = null
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true })
       }
     }
 
@@ -1629,7 +1656,7 @@ export class BiliShotPlayerController {
         })
         .catch(() => {
           this.showToast(
-            t("设置未能保存，请重试", "Could not save setting. Please try again.", locale),
+            t("设置未能保存，请重试", "Could not save setting. Please try again.", getUiLocale()),
             "error"
           )
           onSettled?.()
@@ -1640,7 +1667,8 @@ export class BiliShotPlayerController {
       labelText: string,
       options: ReadonlyArray<readonly [T, string]>,
       currentValue: T,
-      onChange: (val: T) => void
+      onChange: (val: T) => void,
+      settingGroup?: string
     ) => {
       const wrap = document.createElement("div")
       wrap.className = "bs-field"
@@ -1651,6 +1679,9 @@ export class BiliShotPlayerController {
       well.className = "bs-seg-well full"
       well.setAttribute("role", "radiogroup")
       well.setAttribute("aria-label", labelText)
+      if (settingGroup) {
+        well.dataset.settingGroup = settingGroup
+      }
       const btns: HTMLButtonElement[] = []
       const syncActive = (val: T) => {
         for (const b of btns) {
@@ -1747,7 +1778,8 @@ export class BiliShotPlayerController {
         this.settings = { ...this.settings, themeMode: v }
         this.syncOverlayTheme()
         persist({ themeMode: v })
-      }
+      },
+      "themeMode"
     )
 
     // 1.5) UI Language 3-way segmented control
@@ -1764,7 +1796,8 @@ export class BiliShotPlayerController {
         setLanguageMode(v)
         this.refreshAllUiLocale()
         persist({ languageMode: v })
-      }
+      },
+      "languageMode"
     )
 
     // 2) Default Camera Action 2-way segmented control
@@ -1775,7 +1808,8 @@ export class BiliShotPlayerController {
         ["copy", t("复制到剪贴板", "Copy to clipboard", locale)]
       ],
       this.settings.defaultAction,
-      (v) => persist({ defaultAction: v })
+      (v) => persist({ defaultAction: v }),
+      "defaultAction"
     )
 
     const qField = document.createElement("label")
@@ -1939,7 +1973,7 @@ export class BiliShotPlayerController {
     }
     if (options?.preserveFocus) {
       const langActiveBtn = modal.querySelector<HTMLButtonElement>(
-        `button[role="radio"][data-val="${this.settings.languageMode}"].active`
+        `[data-setting-group="languageMode"] button[role="radio"][data-val="${this.settings.languageMode}"].active`
       )
       ;(langActiveBtn ?? closeBtn).focus({ preventScroll: true })
     } else {
@@ -2210,6 +2244,8 @@ export class BiliShotPlayerController {
     this.closeMicroMenu(false)
     this.teardownOnboardingTipUi()
     this.settingsModalEl?.remove()
+    this.settingsModalEl = null
+    this.settingsModalReturnEl = null
     this.stitchController.destroy()
     this.clipController.destroy()
     this.overlayHost?.remove()

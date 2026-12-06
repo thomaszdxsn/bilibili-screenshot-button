@@ -197,6 +197,18 @@ interface ClipBarRefs {
   detailsPre: HTMLPreElement
 }
 
+type ClipDraftErrorKind = "invalid-time"
+
+type ClipVerificationErrorSource =
+  | { kind: "video-not-ready" }
+  | { kind: "friendly"; err: unknown; reasonCode?: string }
+
+type ClipNoticeSource =
+  | { kind: "perm-denied-can-record" }
+  | { kind: "perm-denied-no-record" }
+  | { kind: "perm-revoked" }
+  | { kind: "friendly"; err: unknown }
+
 export class ClipBarController {
   private open = false
   private anchorNowSec = 0
@@ -204,8 +216,8 @@ export class ClipBarController {
   private endSec = 15
   private activePreset: "last15" | "last30" | "fromNow" | null = "last15"
   private complianceBlockedBanner: HTMLDivElement | null = null
-  private startDraftError: string | null = null
-  private endDraftError: string | null = null
+  private startDraftError: ClipDraftErrorKind | null = null
+  private endDraftError: ClipDraftErrorKind | null = null
   private startInputDirty = false
   private endInputDirty = false
   private busy = false
@@ -215,6 +227,7 @@ export class ClipBarController {
     snapshot: MediaIdentitySnapshot
     grant: VerifiedPublicMediaGrantResponse
   } | null = null
+  private verificationErrorSource: ClipVerificationErrorSource | null = null
   private verificationError: string | null = null
   private verificationDetail: string | null = null
   private hasQuickSavePerm: boolean | null = null
@@ -225,6 +238,7 @@ export class ClipBarController {
   private barEl: HTMLDivElement | null = null
   private refs: ClipBarRefs | null = null
   private progress: (ClipProgress & { indeterminate?: boolean }) | null = null
+  private noticeSource: ClipNoticeSource | null = null
   private noticeMessage: string | null = null
   private noticeDetail: string | null = null
   private preferredEngine: "dash" | "recorder" = "dash"
@@ -297,10 +311,91 @@ export class ClipBarController {
     const match = qualities.find((q) => q.id === streamId)
     if (!match) return false
     this.selectedVideoStreamId = match.id
-    this.noticeMessage = null
-    this.noticeDetail = null
+    this.setNoticeSource(null)
     this.syncDom()
     return true
+  }
+
+  private formatDraftError(kind: ClipDraftErrorKind | null, locale: "zh" | "en"): string {
+    if (kind === "invalid-time") {
+      return t("请填写视频以内的时间，如 01:25", "Enter valid time, e.g. 01:25", locale)
+    }
+    return ""
+  }
+
+  private setVerificationErrorSource(
+    source: ClipVerificationErrorSource | null,
+    locale: "zh" | "en" = getUiLocale()
+  ): void {
+    this.verificationErrorSource = source
+    if (!source) {
+      this.verificationError = null
+      this.verificationDetail = null
+      return
+    }
+    if (source.kind === "video-not-ready") {
+      this.verificationError = t(
+        "还没找到可保存的视频画面，请等视频开始播放",
+        "Video player not ready yet.",
+        locale
+      )
+      this.verificationDetail = null
+      return
+    }
+    const friendly = toFriendlyClipError(source.err, locale, source.reasonCode)
+    this.verificationError = friendly.summary
+    this.verificationDetail = friendly.detail ?? null
+  }
+
+  private setNoticeSource(
+    source: ClipNoticeSource | null,
+    locale: "zh" | "en" = getUiLocale()
+  ): void {
+    this.noticeSource = source
+    if (!source) {
+      this.noticeMessage = null
+      this.noticeDetail = null
+      return
+    }
+    if (source.kind === "perm-denied-can-record") {
+      this.noticeMessage = t(
+        "没有授权，无法快速保存。你仍可截图或拼长图；也可点主按钮边播边录。",
+        "Permission not granted for Quick Save. Screenshots & Stitch still work, or click Save to record while playing.",
+        locale
+      )
+      this.noticeDetail = null
+      return
+    }
+    if (source.kind === "perm-denied-no-record") {
+      this.noticeMessage = t(
+        "还没允许快速保存。你仍可随时截图或拼长图。",
+        "Quick Save permission not granted. You can still take screenshots or stitch subtitles.",
+        locale
+      )
+      this.noticeDetail = null
+      return
+    }
+    if (source.kind === "perm-revoked") {
+      this.noticeMessage = t(
+        "还没允许快速保存，请重试或改用边播边录。",
+        "Quick Save permission was revoked. Retry or record while playing.",
+        locale
+      )
+      this.noticeDetail = null
+      return
+    }
+    const friendly = toFriendlyClipError(source.err, locale)
+    this.noticeMessage = friendly.summary
+    this.noticeDetail = friendly.detail ?? null
+  }
+
+  private retranslateCachedMessages(locale: "zh" | "en"): void {
+    if (this.verificationErrorSource) {
+      this.setVerificationErrorSource(this.verificationErrorSource, locale)
+    }
+    if (this.noticeSource) {
+      this.setNoticeSource(this.noticeSource, locale)
+    }
   }
 
   public refreshLocale(): void {
@@ -336,6 +431,7 @@ export class ClipBarController {
     r.cancelBtn.textContent = t("取消", "Cancel", locale)
     r.retryVerifyBtn.textContent = t("重试", "Retry", locale)
     r.detailsSummaryEl.textContent = t("查看详情", "View details", locale)
+    this.retranslateCachedMessages(locale)
     this.syncDockToggleLabel()
     this.syncDom()
   }
@@ -387,11 +483,9 @@ export class ClipBarController {
     this.startInputDirty = false
     this.endInputDirty = false
 
-    this.noticeMessage = null
-    this.noticeDetail = null
+    this.setNoticeSource(null)
     this.progress = null
-    this.verificationError = null
-    this.verificationDetail = null
+    this.setVerificationErrorSource(null)
     this.dockPreference = "auto"
     this.microExpanded = false
     this.open = true
@@ -891,11 +985,7 @@ export class ClipBarController {
     const snapshot = this.deps.getMediaSnapshot()
     const video = snapshot.videoEl
     if (!video) {
-      this.verificationError = t(
-        "还没找到可保存的视频画面，请等视频开始播放",
-        "Video player not ready yet.",
-        locale
-      )
+      this.setVerificationErrorSource({ kind: "video-not-ready" }, getUiLocale())
       this.syncDom()
       return null
     }
@@ -907,8 +997,7 @@ export class ClipBarController {
 
     const myVerifyGen = ++this.verifyGeneration
     this.verifyingMedia = true
-    this.verificationError = null
-    this.verificationDetail = null
+    this.setVerificationErrorSource(null)
     this.syncDom()
 
     const verifier = this.deps.verifyPublicMedia ?? requestVerifiedPublicMedia
@@ -921,20 +1010,21 @@ export class ClipBarController {
         if (res.reason) {
           console.debug("[BiliShot] Public media verification failed:", res.reasonCode, res.reason)
         }
-        const friendly = toFriendlyClipError(res.reason, locale, res.reasonCode)
+        const curLocale = getUiLocale()
         this.verifiedMedia = null
-        this.verificationError = friendly.summary
-        this.verificationDetail = friendly.detail ?? null
-        if (res.isComplianceBlock) {
-          this.deps.showToast(friendly.summary, "info")
+        this.setVerificationErrorSource(
+          { kind: "friendly", err: res.reason, reasonCode: res.reasonCode },
+          curLocale
+        )
+        if (res.isComplianceBlock && this.verificationError) {
+          this.deps.showToast(this.verificationError, "info")
           this.close({ restorePreview: false })
         }
         return null
       }
 
       this.verifiedMedia = { snapshot, grant: res }
-      this.verificationError = null
-      this.verificationDetail = null
+      this.setVerificationErrorSource(null)
       this.preferredEngine = res.hasDash && res.playInfo ? "dash" : "recorder"
       if (res.hasDash && res.playInfo) {
         // Prefer matching current player resolution when playing HD (>= 720p);
@@ -955,10 +1045,8 @@ export class ClipBarController {
       return res
     } catch (err) {
       if (myVerifyGen !== this.verifyGeneration) return null
-      const friendly = toFriendlyClipError(err, locale)
       this.verifiedMedia = null
-      this.verificationError = friendly.summary
-      this.verificationDetail = friendly.detail ?? null
+      this.setVerificationErrorSource({ kind: "friendly", err }, getUiLocale())
       return null
     } finally {
       if (myVerifyGen === this.verifyGeneration) {
@@ -1064,10 +1152,8 @@ export class ClipBarController {
     this.cancelActiveJob()
     const wasOpen = this.open
     this.open = false
-    this.noticeMessage = null
-    this.noticeDetail = null
-    this.verificationError = null
-    this.verificationDetail = null
+    this.setNoticeSource(null)
+    this.setVerificationErrorSource(null)
     this.progress = null
     if (this.barEl) {
       this.barEl.remove()
@@ -1399,8 +1485,7 @@ export class ClipBarController {
     const waiterId = `w_${myGen}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     this.activeJobController = controller
     this.busy = true
-    this.noticeMessage = null
-    this.noticeDetail = null
+    this.setNoticeSource(null)
 
     const useRecorder =
       forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
@@ -1464,17 +1549,9 @@ export class ClipBarController {
           }
           if (this.canRecordLocally()) {
             this.preferredEngine = "recorder"
-            this.noticeMessage = t(
-              "没有授权，无法快速保存。你仍可截图或拼长图；也可点主按钮边播边录。",
-              "Permission not granted for Quick Save. Screenshots & Stitch still work, or click Save to record while playing.",
-              locale
-            )
+            this.setNoticeSource({ kind: "perm-denied-can-record" }, getUiLocale())
           } else {
-            this.noticeMessage = t(
-              "还没允许快速保存。你仍可随时截图或拼长图。",
-              "Quick Save permission not granted. You can still take screenshots or stitch subtitles.",
-              locale
-            )
+            this.setNoticeSource({ kind: "perm-denied-no-record" }, getUiLocale())
           }
           return
         }
@@ -1501,7 +1578,7 @@ export class ClipBarController {
                 if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
                 this.progress = {
                   ...p,
-                  message: this.humanizeDashProgress(p, locale)
+                  message: this.humanizeDashProgress(p, getUiLocale())
                 }
                 this.syncDom()
               }
@@ -1545,11 +1622,7 @@ export class ClipBarController {
               if (!retryPerm.granted) {
                 this.hasQuickSavePerm = false
                 if (this.canRecordLocally()) this.preferredEngine = "recorder"
-                this.noticeMessage = t(
-                  "还没允许快速保存，请重试或改用边播边录。",
-                  "Quick Save permission was revoked. Retry or record while playing.",
-                  locale
-                )
+                this.setNoticeSource({ kind: "perm-revoked" }, getUiLocale())
                 return
               }
               activeGrant = refreshed
@@ -1569,6 +1642,7 @@ export class ClipBarController {
           result.ext
         )
         doDownload(result.blob, filename)
+        const doneLocale = getUiLocale()
         const snappedNote =
           Math.abs(result.actualStartSec - this.startSec) >= 0.8
             ? t(
@@ -1578,14 +1652,14 @@ export class ClipBarController {
                 ` (saved ${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
                   result.actualEndSec
                 )})`,
-                locale
+                doneLocale
               )
             : ""
         this.deps.showToast(
           t(
             `视频已交给浏览器保存：${filename}${snappedNote}`,
             `Sent clip to browser downloads: ${filename}${snappedNote}`,
-            locale
+            doneLocale
           ),
           "success"
         )
@@ -1605,7 +1679,7 @@ export class ClipBarController {
             if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
             this.progress = {
               ...p,
-              message: formatRecordProgress(p.elapsedSec, p.totalSec, p.percent, locale)
+              message: formatRecordProgress(p.elapsedSec, p.totalSec, p.percent, getUiLocale())
             }
             this.syncDom()
           }
@@ -1625,30 +1699,28 @@ export class ClipBarController {
           t(
             `视频已交给浏览器保存：${filename}`,
             `Sent clip to browser downloads: ${filename}`,
-            locale
+            getUiLocale()
           ),
           "success"
         )
       }
     } catch (err) {
       if (!this.isJobOwner(myGen, controller, initialSnapshot)) return
+      const errLocale = getUiLocale()
       if (err instanceof DOMException && err.name === "AbortError") {
-        this.deps.showToast(t("已取消保存片段", "Clip cancelled", locale), "info")
+        this.deps.showToast(t("已取消保存片段", "Clip cancelled", errLocale), "info")
       } else {
-        const friendly = toFriendlyClipError(err, locale)
         const errCode =
           err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
             ? (err as { code: string }).code
             : undefined
         const keepQuickSaveForUserAdjust =
           errCode === "SNAPPED_OVER_MAX" || errCode === "SIZE_LIMIT_EXCEEDED"
-        this.noticeDetail = friendly.detail ?? null
+        this.setNoticeSource({ kind: "friendly", err }, errLocale)
         if (!useRecorder && !keepQuickSaveForUserAdjust && this.canRecordLocally()) {
           this.preferredEngine = "recorder"
-          this.noticeMessage = friendly.summary
-        } else {
-          this.noticeMessage = friendly.summary
-          this.deps.showToast(friendly.summary, "error", { detail: friendly.detail })
+        } else if (this.noticeMessage) {
+          this.deps.showToast(this.noticeMessage, "error", { detail: this.noticeDetail ?? undefined })
         }
       }
     } finally {
@@ -1750,7 +1822,7 @@ export class ClipBarController {
     toggleEngineBtn.addEventListener("click", (e) => {
       e.stopPropagation()
       this.preferredEngine = this.preferredEngine === "recorder" ? "dash" : "recorder"
-      this.noticeMessage = null
+      this.setNoticeSource(null)
       this.syncDom()
     })
 
@@ -1926,9 +1998,8 @@ export class ClipBarController {
         const parsed = parseDisplayTime(input.value)
         const dur = this.getEffectiveDuration()
         if (parsed === null || (dur > 0 && parsed > dur + 0.05)) {
-          const errMsg = t("请填写视频以内的时间，如 01:25", "Enter valid time, e.g. 01:25", locale)
-          if (which === "start") this.startDraftError = errMsg
-          else this.endDraftError = errMsg
+          if (which === "start") this.startDraftError = "invalid-time"
+          else this.endDraftError = "invalid-time"
           this.syncDom(false)
           return
         }
@@ -2029,7 +2100,7 @@ export class ClipBarController {
     cancelBtn.addEventListener("click", (e) => {
       e.stopPropagation()
       this.cancelActiveJob()
-      this.deps.showToast(t("已取消保存片段", "Clip cancelled", locale), "info")
+      this.deps.showToast(t("已取消保存片段", "Clip cancelled", getUiLocale()), "info")
       this.syncDom()
     })
 
@@ -2102,7 +2173,7 @@ export class ClipBarController {
       if (!e.isTrusted) return
       e.stopPropagation()
       this.preferredEngine = "dash"
-      this.noticeMessage = null
+      this.setNoticeSource(null)
       void this.startExport(false)
     })
     noticeWrap.append(noticeText, noticeActionBtn)
@@ -2270,6 +2341,7 @@ export class ClipBarController {
     if (!this.open || !this.refs) return
     const r = this.refs
     const locale = getUiLocale()
+    this.retranslateCachedMessages(locale)
     const grant = this.getVerifiedGrant()
     const dur = this.getEffectiveDuration()
     const validation = validateClipRange(this.startSec, this.endSec, dur > 0 ? dur : undefined)
@@ -2358,9 +2430,9 @@ export class ClipBarController {
       this.endInputDirty = false
     }
     r.startErrEl.hidden = !this.startDraftError
-    r.startErrEl.textContent = this.startDraftError || ""
+    r.startErrEl.textContent = this.formatDraftError(this.startDraftError, locale)
     r.endErrEl.hidden = !this.endDraftError
-    r.endErrEl.textContent = this.endDraftError || ""
+    r.endErrEl.textContent = this.formatDraftError(this.endDraftError, locale)
 
     const controlsDisabled = this.busy
     for (const el of [
