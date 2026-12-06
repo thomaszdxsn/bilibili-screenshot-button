@@ -6048,10 +6048,12 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
             // === R3-P2-5 in Real Chromium Canvas2D + WebGPU ===
             const c = document.getElementById("c1080");
             const ctx = c.getContext("2d");
+            // Use font-independent Latin/digit stroke strings so headless Linux CI runners without CJK
+            // fonts installed never collapse distinct sentences into identical .notdef tofu boxes!
             const lines = [
-              "做了一晚上噩梦",
-              "梦见我爸",
-              "天明的时候又睡着了"
+              "NIGHTMARE ALL NIGHT",
+              "DREAMT",
+              "WOKE UP AT SUNRISE AGAIN TODAY"
             ];
             const paintFruitCue = (cueIdx, bgPhase) => {
               ctx.fillStyle = "#3a2c22";
