@@ -105,10 +105,12 @@ export interface DnrLeaseManager {
 }
 
 /**
- * Lease-based `declarativeNetRequest` session rule coordinator (`R2-P2-1`, `R3-P2-1` & `R4-N`):
+ * Lease-based `declarativeNetRequest` session rule coordinator (`R2-P2-1`, `R3-P2-1`, `R4-N` & `R5-N`):
  * - Uses explicit 3-state tracking (`"unknown" | "installed" | "absent"`) on Service Worker cold boot
- *   instead of assuming `absent`, so if a prior SW left rule `9101` behind and the initial boot removal
- *   fails, the state stays `"unknown"` (never `"absent"`) and later `release` / `boot` / `revoke` calls retry!
+ *   instead of assuming `absent`: if `getSessionRules()` confirms rule `9101` is present and boot removal
+ *   fails, the state becomes `"installed"`; if rule presence could not be probed (`getSessionRules` absent
+ *   or failed) and boot removal fails, the state stays `"unknown"`. In neither failure case does it become
+ *   `"absent"`, so later `release` / `boot` / `revoke` calls always retry!
  * - Decouples the fast `1500ms` caller fallback deadline from Chrome's native `updateSessionRules`
  *   execution queue and serializes `release -> acquire` handoffs across `pendingNativeOps`.
  */

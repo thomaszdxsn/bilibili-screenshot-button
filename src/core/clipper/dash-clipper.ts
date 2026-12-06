@@ -233,7 +233,7 @@ export interface RangeFetchSessionLike {
   ): Promise<Uint8Array>
 }
 
-class ClipFetchSession implements RangeFetchSessionLike {
+export class ClipFetchSession implements RangeFetchSessionLike {
   private readonly port: chrome.runtime.Port
   private readonly jobId: string
   private readonly pending = new Map<
@@ -290,8 +290,9 @@ class ClipFetchSession implements RangeFetchSessionLike {
       if (!req) return
       if (msg.type === "ABORT_DELEGATED") {
         if (
-          typeof msg.delegateToken === "string" &&
-          req.delegateToken &&
+          typeof msg.delegateToken !== "string" ||
+          msg.delegateToken.length === 0 ||
+          !req.delegateToken ||
           msg.delegateToken !== req.delegateToken
         ) {
           return
@@ -303,7 +304,16 @@ class ClipFetchSession implements RangeFetchSessionLike {
         return
       }
       if (msg.type === "DELEGATE_FETCH") {
-        const delegateToken = typeof msg.delegateToken === "string" ? msg.delegateToken : ""
+        const delegateToken =
+          typeof msg.delegateToken === "string" ? msg.delegateToken.trim() : ""
+        if (delegateToken.length === 0) {
+          globalThis.clearTimeout(req.timer)
+          this.pending.delete(reqId)
+          req.reject(
+            new ClipPortError("后台委托拉取缺少有效授权令牌", "INVALID_DELEGATE_TOKEN")
+          )
+          return
+        }
         req.delegateToken = delegateToken
         const candidates = Array.isArray(msg.candidateUrls)
           ? msg.candidateUrls.filter((u: unknown): u is string => typeof u === "string" && u.length > 0)

@@ -277,9 +277,11 @@ export class StitchWorkbenchController {
   private editRevision = 0
   private reservedSlots = 0
   private exportInFlight = false
+  private exportGeneration = 0
   private activeExportAbortCtrl: AbortController | null = null
   private activeRecaptureTx: {
-    invalidatedByUserOrSource: boolean
+    invalidationReason: "none" | "export" | "manual-seek" | "source-change" | "superseded"
+    startedAtExportGen: number
     abortCtrl: AbortController
   } | null = null
 
@@ -496,11 +498,23 @@ export class StitchWorkbenchController {
     )
   }
 
-  private cancelActiveRecaptureTx(): void {
+  private cancelActiveRecaptureTx(
+    reason: "source-change" | "superseded" = "source-change"
+  ): void {
     const rtx = this.activeRecaptureTx
     if (rtx) {
-      rtx.invalidatedByUserOrSource = true
+      if (rtx.invalidationReason === "none" || rtx.invalidationReason === "export") {
+        rtx.invalidationReason = reason
+      }
       this.activeRecaptureTx = null
+      rtx.abortCtrl.abort()
+    }
+  }
+
+  private preemptRecaptureForExport(): void {
+    const rtx = this.activeRecaptureTx
+    if (rtx && rtx.invalidationReason === "none") {
+      rtx.invalidationReason = "export"
       rtx.abortCtrl.abort()
     }
   }
@@ -1701,6 +1715,7 @@ export class StitchWorkbenchController {
     if (this.activeExportAbortCtrl) {
       this.activeExportAbortCtrl.abort()
       this.activeExportAbortCtrl = null
+      this.exportInFlight = false
     }
     this.closeConfirmModal()
     this.cancelActiveRetroTx()
@@ -1794,7 +1809,9 @@ export class StitchWorkbenchController {
       this.stopAutoCapture()
     }
 
+    this.exportGeneration++
     this.exportInFlight = true
+    this.preemptRecaptureForExport()
     const exportAbortCtrl = new AbortController()
     this.activeExportAbortCtrl = exportAbortCtrl
     this.syncExportBusyState()
@@ -1842,6 +1859,13 @@ export class StitchWorkbenchController {
     }
 
     const doCopy = () => {
+      if (!this.exportInFlight) {
+        this.exportGeneration++
+        this.exportInFlight = true
+        this.preemptRecaptureForExport()
+        this.activeExportAbortCtrl = exportAbortCtrl
+        this.syncExportBusyState()
+      }
       void copyPngPromiseToClipboard(pngBlobPromise)
         .then(() => {
           if (exportAbortCtrl.signal.aborted) return
@@ -1884,8 +1908,10 @@ export class StitchWorkbenchController {
         .finally(() => {
           if (this.activeExportAbortCtrl === exportAbortCtrl) {
             this.activeExportAbortCtrl = null
+            this.exportInFlight = false
+          } else if (!this.activeExportAbortCtrl) {
+            this.exportInFlight = false
           }
-          this.exportInFlight = false
           this.syncExportBusyState()
         })
     }
@@ -1902,7 +1928,9 @@ export class StitchWorkbenchController {
       this.stopAutoCapture()
     }
 
+    this.exportGeneration++
     this.exportInFlight = true
+    this.preemptRecaptureForExport()
     const exportAbortCtrl = new AbortController()
     this.activeExportAbortCtrl = exportAbortCtrl
     this.syncExportBusyState()
@@ -1962,11 +1990,13 @@ export class StitchWorkbenchController {
       }
       const f = toFriendlyImageError(err, "stitch", locale)
       this.deps.showToast(f.summary, "error", { detail: f.detail })
-    } finally {
+      } finally {
       if (this.activeExportAbortCtrl === exportAbortCtrl) {
         this.activeExportAbortCtrl = null
+        this.exportInFlight = false
+      } else if (!this.activeExportAbortCtrl) {
+        this.exportInFlight = false
       }
-      this.exportInFlight = false
       this.syncExportBusyState()
     }
   }
@@ -2159,6 +2189,7 @@ export class StitchWorkbenchController {
     if (this.activeExportAbortCtrl) {
       this.activeExportAbortCtrl.abort()
       this.activeExportAbortCtrl = null
+      this.exportInFlight = false
     }
     this.detachOverlayResizeListener()
     this.cancelActiveRetroTx()
@@ -5436,9 +5467,10 @@ export class StitchWorkbenchController {
     const video = this.deps.getVideo()
     if (!frame || !video) return
 
-    this.cancelActiveRecaptureTx()
-    const tx = {
-      invalidatedByUserOrSource: false,
+    this.cancelActiveRecaptureTx("superseded")
+    const tx: NonNullable<StitchWorkbenchController["activeRecaptureTx"]> = {
+      invalidationReason: "none",
+      startedAtExportGen: this.exportGeneration,
       abortCtrl: new AbortController()
     }
     this.activeRecaptureTx = tx
@@ -5462,16 +5494,10 @@ export class StitchWorkbenchController {
     let snap: CapturedFrameBlobSnapshot | null = null
     let bitmapCommitted = false
 
-    const invalidateByUserOrSource = () => {
-      if (!tx.invalidatedByUserOrSource) {
-        tx.invalidatedByUserOrSource = true
-        tx.abortCtrl.abort()
-      }
-    }
-
     const isTxStillCommitValid = (): boolean => {
       if (
-        tx.invalidatedByUserOrSource ||
+        tx.invalidationReason !== "none" ||
+        tx.startedAtExportGen !== this.exportGeneration ||
         this.activeRecaptureTx !== tx ||
         this.destroyed ||
         this.exportInFlight ||
@@ -5494,10 +5520,16 @@ export class StitchWorkbenchController {
         awaitingOwnSeeking = false
         return
       }
-      invalidateByUserOrSource()
+      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+        tx.invalidationReason = "manual-seek"
+        tx.abortCtrl.abort()
+      }
     }
     const onSourceInvalidated = () => {
-      invalidateByUserOrSource()
+      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+        tx.invalidationReason = "source-change"
+        tx.abortCtrl.abort()
+      }
     }
     video.addEventListener("seeking", onSeeking)
     video.addEventListener("emptied", onSourceInvalidated)
@@ -5565,7 +5597,7 @@ export class StitchWorkbenchController {
       )
     } catch (err) {
       if (newUrl) URL.revokeObjectURL(newUrl)
-      if (!tx.invalidatedByUserOrSource && !this.destroyed) {
+      if (tx.invalidationReason === "none" && !this.destroyed) {
         const f = toFriendlyImageError(err, "capture", locale)
         this.deps.showToast(f.summary, "error", { detail: f.detail })
       }
@@ -5579,14 +5611,17 @@ export class StitchWorkbenchController {
       if (!bitmapCommitted && snap) {
         snap.disposeBitmap()
       }
-      // R3-P2-4 & R4-P2-3: Always restore `clampedPrevTime` in unified `finally` when aborted by
-      // `exportInFlight`, while NEVER overriding a user manual seek or source/route change!
+      // R3-P2-4, R4-P2-3 & R5-P2-2: Restore `clampedPrevTime` in unified `finally` on normal completion
+      // OR when preempted by export (`invalidationReason === "export"`), while NEVER overriding a user
+      // manual seek, source/route change, or superseding recapture!
+      const shouldRestorePrevTime =
+        tx.invalidationReason === "none" || tx.invalidationReason === "export"
       const curVideo = this.deps.getVideo()
       const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
       const sameSrc = preSrc ? curSrc === preSrc : !curSrc
       if (
         ownSeekIssued &&
-        !tx.invalidatedByUserOrSource &&
+        shouldRestorePrevTime &&
         !this.destroyed &&
         !this.retroInFlight &&
         curVideo === video &&

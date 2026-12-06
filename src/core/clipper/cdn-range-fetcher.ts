@@ -340,6 +340,7 @@ export async function fetchValidatedCdnRange(
       (response.status >= 300 && response.status < 400)
     ) {
       transportCtrl.abort()
+      void response.body?.cancel().catch(() => {})
       throw new CdnGuardError(
         "OPAQUE_REDIRECT",
         "CDN 返回了重定向响应（为保障安全扩展不自动跟随），请切换本地录制模式"
@@ -355,6 +356,7 @@ export async function fetchValidatedCdnRange(
     )
     if (!crCheck.valid) {
       transportCtrl.abort()
+      void response.body?.cancel().catch(() => {})
       throw new CdnGuardError(
         crCheck.code ?? "INVALID_CONTENT_RANGE",
         crCheck.error || "CDN Range 响应校验失败"

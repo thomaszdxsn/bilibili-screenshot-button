@@ -24,6 +24,7 @@ import {
 } from "../src/background/range-guard"
 import { isRetryableCdnGuardCode } from "../src/core/clipper/cdn-range-fetcher"
 import {
+  ClipFetchSession,
   clipDashStreamToMp4,
   ClipPortError,
   FALLBACK_HEADER_PROBE_END,
@@ -46,6 +47,7 @@ import {
   analyzeSubtitleStripGeometry,
   buildSubtitleGlyphMask,
   computeGlyphMaskDice,
+  computeGlyphSwapTemporalStability,
   computeSubtitleStripBounds,
   rgba2xBoxToGrayscaleLuma,
   rgbaToGrayscaleLuma,
@@ -7016,6 +7018,665 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
         expect(mc.expandedAttrAfterClick).toBe("true")
         expect(mc.expandedHeight).toBeGreaterThan(mc.collapsedHeight)
       }
+      } finally {
+      server.close()
+      try {
+        rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 })
+      } catch {
+        // ignore
+      }
+    }
+  }, 60_000)
+})
+
+describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone Regression Cases", () => {
+  it("R5-N-1: end-to-end INVALID_CONTENT_RANGE mirror failover aborts missing/corrupt Content-Range before body read and produces decodable MP4 via backupUrl across SW & delegated paths", async () => {
+    // 0) Cold-boot getSessionRules() confirming rule 9101 is present + transient removeRuleIds failure -> state becomes "installed" (not "absent")
+    let coldInstalledRemoves = 0
+    let failInstalledBootOnce = true
+    const mgrColdInstalled = createDnrLeaseManager({
+      ruleId: 9101,
+      runtimeId: "ext_r5_cold_installed",
+      timeoutMs: 250,
+      getDnrApi: () => ({
+        RuleActionType: { MODIFY_HEADERS: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType },
+        HeaderOperation: { SET: "set" as chrome.declarativeNetRequest.HeaderOperation },
+        ResourceType: {
+          XMLHTTPREQUEST: "xmlhttprequest" as chrome.declarativeNetRequest.ResourceType,
+          OTHER: "other" as chrome.declarativeNetRequest.ResourceType
+        },
+        getSessionRules: async () => [{ id: 9101 } as chrome.declarativeNetRequest.Rule],
+        updateSessionRules: async (opts) => {
+          if (opts.removeRuleIds?.length) {
+            coldInstalledRemoves++
+            if (failInstalledBootOnce) {
+              failInstalledBootOnce = false
+              throw new Error("Transient boot remove failure after getSessionRules confirmed 9101")
+            }
+          }
+        }
+      })
+    })
+    await mgrColdInstalled.clearIdleRuleOnBoot()
+    expect(coldInstalledRemoves).toBe(1)
+    expect(mgrColdInstalled.getState().dnrRuleState).toBe("installed")
+    expect(mgrColdInstalled.getState().dnrInstalled).toBe(true)
+    await mgrColdInstalled.releaseDnrLease("reconcile_after_boot_fail")
+    expect(coldInstalledRemoves).toBe(2)
+    expect(mgrColdInstalled.getState().dnrRuleState).toBe("absent")
+
+    // 1) Generate real 3s H.264 + AAC DASH fMP4 streams with global_sidx
+    const tmpDir = mkdtempSync(join(tmpdir(), "bs-r5-failover-"))
+    const origChrome = (globalThis as Record<string, unknown>).chrome
+    try {
+      const vPath = join(tmpDir, "v.m4s")
+      const aPath = join(tmpDir, "a.m4s")
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc2=duration=3:size=320x180:rate=15",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-g",
+          "15",
+          "-keyint_min",
+          "15",
+          "-sc_threshold",
+          "0",
+          "-movflags",
+          "frag_keyframe+empty_moov+default_base_moof+global_sidx",
+          "-f",
+          "mp4",
+          vPath
+        ],
+        { stdio: "ignore" }
+      )
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:duration=3",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "96k",
+          "-movflags",
+          "frag_keyframe+empty_moov+default_base_moof+global_sidx",
+          "-frag_duration",
+          "1000000",
+          "-f",
+          "mp4",
+          aPath
+        ],
+        { stdio: "ignore" }
+      )
+      const vBytes = new Uint8Array(readFileSync(vPath))
+      const aBytes = new Uint8Array(readFileSync(aPath))
+      const vBoxes = parseBoxes(vBytes)
+      const aBoxes = parseBoxes(aBytes)
+      const vMoov = vBoxes.find((b) => b.type === "moov")!
+      const vSidx = vBoxes.find((b) => b.type === "sidx")!
+      const aMoov = aBoxes.find((b) => b.type === "moov")!
+      const aSidx = aBoxes.find((b) => b.type === "sidx")!
+
+      const vPrimary = "https://upos-sz-estgcos.bilivideo.com/upgcxcode/r5-v.m4s"
+      const vBackup = "https://upos-sz-mirror08c.bilivideo.com/upgcxcode/r5-v.m4s"
+      const aPrimary = "https://upos-sz-estgcos.bilivideo.com/upgcxcode/r5-a.m4s"
+      const aBackup = "https://upos-sz-mirror08c.bilivideo.com/upgcxcode/r5-a.m4s"
+
+      const runEndToEndFailover = async (mode: "sw-direct" | "delegated") => {
+        let primaryHits = 0
+        let backupHits = 0
+        let corruptBodyReads = 0
+        let corruptBodyCancels = 0
+
+        const makeMockFetch = (): typeof fetch =>
+          (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input)
+            const headers = new Headers(init?.headers)
+            const rangeHdr = headers.get("range") || ""
+            const m = /^bytes=(\d+)-(\d+)$/i.exec(rangeHdr.trim())
+            const start = m ? Number(m[1]) : 0
+            const end = m ? Number(m[2]) : 0
+
+            if (url === vPrimary || url === aPrimary) {
+              primaryHits++
+              const respHeaders: Record<string, string> =
+                primaryHits % 2 === 1
+                  ? { "Content-Length": String(end - start + 1) } // Missing Content-Range (e.g. unexposed CORS header)
+                  : {
+                      "Content-Range": "bytes 999999-999999/1", // Corrupt mismatched Content-Range
+                      "Content-Length": "1"
+                    }
+              const poisonedStream = new ReadableStream<Uint8Array>(
+                {
+                  pull(controller) {
+                    corruptBodyReads++
+                    controller.enqueue(new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
+                    controller.close()
+                  },
+                  cancel() {
+                    corruptBodyCancels++
+                  }
+                },
+                { highWaterMark: 0 }
+              )
+              return new Response(poisonedStream, { status: 206, headers: respHeaders })
+            }
+
+            if (url === vBackup || url === aBackup) {
+              backupHits++
+              const src = url === vBackup ? vBytes : aBytes
+              const clampedEnd = Math.min(end, src.byteLength - 1)
+              const slice = src.slice(start, clampedEnd + 1)
+              return new Response(slice, {
+                status: 206,
+                headers: {
+                  "Content-Range": `bytes ${start}-${clampedEnd}/${src.byteLength}`,
+                  "Content-Length": String(slice.byteLength)
+                }
+              })
+            }
+
+            return new Response("Not Found", { status: 404 })
+          }) as typeof fetch
+
+        const mockFetch = makeMockFetch()
+        const origGlobalFetch = globalThis.fetch
+        if (mode === "delegated") {
+          globalThis.fetch = mockFetch
+        }
+
+        try {
+          ;(globalThis as Record<string, unknown>).chrome = {
+            runtime: {
+              connect: () => {
+                const clientMsgListeners = new Set<(m: unknown) => void>()
+                const clientDiscListeners = new Set<() => void>()
+                const bgMsgListeners = new Set<(m: unknown) => void>()
+                const bgDiscListeners = new Set<() => void>()
+
+                const bgPort: MinimalPort = {
+                  postMessage: (m) => {
+                    queueMicrotask(() => {
+                      for (const fn of clientMsgListeners) fn(m)
+                    })
+                  },
+                  disconnect: () => {
+                    for (const fn of clientDiscListeners) fn()
+                  },
+                  onMessage: { addListener: (fn) => bgMsgListeners.add(fn) },
+                  onDisconnect: { addListener: (fn) => bgDiscListeners.add(fn) }
+                }
+
+                attachClipFetchPortHandler(bgPort, {
+                  hasClipPermissions: async () => true,
+                  resolveGrant: async () =>
+                    ({
+                      grantId: "gr_r5_e2e",
+                      bvid: "BV1r5e2e",
+                      cid: 1,
+                      partNumber: 1,
+                      issuedAt: Date.now(),
+                      expiresAt: Date.now() + 60_000,
+                      allowedUrls: new Set([vPrimary, vBackup, aPrimary, aBackup])
+                    }) as never,
+                  acquireDnrLease: async () => {
+                    if (mode === "delegated") {
+                      const err = new Error("DNR unavailable") as Error & { code?: string }
+                      err.code = PORT_ERROR_DNR_UNAVAILABLE
+                      throw err
+                    }
+                  },
+                  releaseDnrLease: async () => {},
+                  registerActiveAbort: () => {},
+                  unregisterActiveAbort: () => {},
+                  fetchImpl: mockFetch
+                })
+
+                return {
+                  name: "bilishot-clip-fetch",
+                  postMessage: (m: unknown) => {
+                    queueMicrotask(() => {
+                      for (const fn of bgMsgListeners) fn(m)
+                    })
+                  },
+                  disconnect: () => {
+                    for (const fn of bgDiscListeners) fn()
+                  },
+                  onMessage: { addListener: (fn: (m: unknown) => void) => clientMsgListeners.add(fn) },
+                  onDisconnect: { addListener: (fn: () => void) => clientDiscListeners.add(fn) }
+                } as unknown as chrome.runtime.Port
+              }
+            }
+          }
+
+          const res = await clipDashStreamToMp4({
+            grantId: "gr_r5_e2e",
+            playInfo: {
+              pageUrl: "https://www.bilibili.com/video/BV1r5e2e",
+              bvid: "BV1r5e2e",
+              cid: 1,
+              routeGeneration: 1,
+              durationSec: 3,
+              isDrm: false,
+              capturedAt: Date.now(),
+              dash: {
+                durationSec: 3,
+                rawHadAudio: true,
+                video: [
+                  {
+                    id: 80,
+                    baseUrl: vPrimary,
+                    backupUrls: [vBackup],
+                    codecs: "avc1.64001e",
+                    mimeType: "video/mp4",
+                    width: 320,
+                    height: 180,
+                    initializationRange: `0-${vMoov.end - 1}`,
+                    indexRange: `${vSidx.offset}-${vSidx.end - 1}`
+                  }
+                ],
+                audio: [
+                  {
+                    id: 30280,
+                    baseUrl: aPrimary,
+                    backupUrls: [aBackup],
+                    codecs: "mp4a.40.2",
+                    mimeType: "audio/mp4",
+                    initializationRange: `0-${aMoov.end - 1}`,
+                    indexRange: `${aSidx.offset}-${aSidx.end - 1}`
+                  }
+                ]
+              }
+            },
+            videoWidth: 320,
+            videoHeight: 180,
+            startSec: 0.3,
+            endSec: 2.2
+          })
+
+          const outMp4 = join(tmpDir, `out-${mode}.mp4`)
+          writeFileSync(outMp4, Buffer.from(await res.blob.arrayBuffer()))
+          const decodeCheck = spawnSync(
+            "ffmpeg",
+            ["-v", "error", "-xerror", "-i", outMp4, "-f", "null", "-"],
+            { encoding: "utf8" }
+          )
+          const probeOut = execFileSync(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-show_entries",
+              "stream=codec_type",
+              "-of",
+              "csv=p=0",
+              outMp4
+            ],
+            { encoding: "utf8" }
+          )
+
+          expect(corruptBodyReads).toBe(0)
+          expect(corruptBodyCancels).toBe(primaryHits)
+          expect(primaryHits).toBeGreaterThanOrEqual(2)
+          expect(backupHits).toBeGreaterThanOrEqual(4)
+          expect(decodeCheck.status).toBe(0)
+          expect(decodeCheck.stderr.trim()).toBe("")
+          expect(probeOut).toContain("video")
+          expect(probeOut).toContain("audio")
+        } finally {
+          globalThis.fetch = origGlobalFetch
+        }
+      }
+
+      await runEndToEndFailover("sw-direct")
+      await runEndToEndFailover("delegated")
+    } finally {
+      ;(globalThis as Record<string, unknown>).chrome = origChrome
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 })
+    }
+  })
+
+  it("R5-N-2: ClipFetchSession rejects DELEGATE_FETCH with missing/empty delegateToken (0 network fetches) and requires matching delegateToken on ABORT_DELEGATED", async () => {
+    const origChrome = (globalThis as Record<string, unknown>).chrome
+    const postedByClient: Array<Record<string, unknown>> = []
+    const clientMsgListeners = new Set<(m: unknown) => void>()
+
+    ;(globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        connect: () =>
+          ({
+            name: "bilishot-clip-fetch",
+            postMessage: (m: unknown) => {
+              postedByClient.push(m as Record<string, unknown>)
+            },
+            disconnect: () => {},
+            onMessage: { addListener: (fn: (m: unknown) => void) => clientMsgListeners.add(fn) },
+            onDisconnect: { addListener: () => {} }
+          }) as unknown as chrome.runtime.Port
+      }
+    }
+
+    const emitFromBackground = (msg: Record<string, unknown>) => {
+      for (const fn of clientMsgListeners) fn(msg)
+    }
+
+    try {
+      let fetchCalls = 0
+      const activeSignalBox: { current: AbortSignal | null } = { current: null }
+      const mockFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls++
+        activeSignalBox.current = init?.signal ?? null
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("Aborted", "AbortError"))
+            },
+            { once: true }
+          )
+        })
+      }) as typeof fetch
+
+      const session = new ClipFetchSession("gr_r5_tok", mockFetch)
+      const mediaUrl = "https://upos-sz-mirror08c.bilivideo.com/upgcxcode/r5.m4s"
+
+      // 1) Missing delegateToken on DELEGATE_FETCH -> rejects with INVALID_DELEGATE_TOKEN, 0 fetches, 0 DELEGATE_SETTLED
+      const pMissing = session.fetchRange(mediaUrl, 0, 63, new AbortController().signal)
+      const req1 = postedByClient.find(
+        (m) => m.type === "FETCH_RANGE" && m.start === 0 && m.end === 63
+      )!
+      emitFromBackground({
+        type: "DELEGATE_FETCH",
+        requestId: req1.requestId,
+        candidateUrls: [mediaUrl],
+        start: 0,
+        end: 63
+      })
+      await expect(pMissing).rejects.toMatchObject({ code: "INVALID_DELEGATE_TOKEN" })
+      expect(fetchCalls).toBe(0)
+      expect(postedByClient.some((m) => m.type === "DELEGATE_SETTLED")).toBe(false)
+
+      // 2) Blank/whitespace delegateToken on DELEGATE_FETCH -> rejects with INVALID_DELEGATE_TOKEN, 0 fetches
+      const pEmpty = session.fetchRange(mediaUrl, 64, 127, new AbortController().signal)
+      const req2 = postedByClient.find(
+        (m) => m.type === "FETCH_RANGE" && m.start === 64 && m.end === 127
+      )!
+      emitFromBackground({
+        type: "DELEGATE_FETCH",
+        requestId: req2.requestId,
+        delegateToken: "   ",
+        candidateUrls: [mediaUrl],
+        start: 64,
+        end: 127
+      })
+      await expect(pEmpty).rejects.toMatchObject({ code: "INVALID_DELEGATE_TOKEN" })
+      expect(fetchCalls).toBe(0)
+      expect(postedByClient.some((m) => m.type === "DELEGATE_SETTLED")).toBe(false)
+
+      // 3) Valid delegateToken starts 1 fetch; ABORT_DELEGATED with missing/empty/mismatched token is ignored; matching token aborts!
+      const pValid = session.fetchRange(mediaUrl, 128, 255, new AbortController().signal)
+      const req3 = postedByClient.find(
+        (m) => m.type === "FETCH_RANGE" && m.start === 128 && m.end === 255
+      )!
+      emitFromBackground({
+        type: "DELEGATE_FETCH",
+        requestId: req3.requestId,
+        delegateToken: "dtok_valid_42",
+        candidateUrls: [mediaUrl],
+        start: 128,
+        end: 255
+      })
+      await Promise.resolve()
+      expect(fetchCalls).toBe(1)
+      expect(activeSignalBox.current?.aborted).toBe(false)
+
+      // Missing, empty, and forged tokens on ABORT_DELEGATED MUST be ignored
+      emitFromBackground({ type: "ABORT_DELEGATED", requestId: req3.requestId })
+      emitFromBackground({ type: "ABORT_DELEGATED", requestId: req3.requestId, delegateToken: "" })
+      emitFromBackground({
+        type: "ABORT_DELEGATED",
+        requestId: req3.requestId,
+        delegateToken: "dtok_forged_99"
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      expect(activeSignalBox.current?.aborted).toBe(false)
+
+      // Exact matching delegateToken aborts immediately with PERMISSION_REQUIRED
+      emitFromBackground({
+        type: "ABORT_DELEGATED",
+        requestId: req3.requestId,
+        delegateToken: "dtok_valid_42"
+      })
+      await expect(pValid).rejects.toMatchObject({ code: "PERMISSION_REQUIRED" })
+      expect(activeSignalBox.current?.aborted).toBe(true)
+      session.close()
+    } finally {
+      ;(globalThis as Record<string, unknown>).chrome = origChrome
+    }
+  })
+
+  it("R5-P2-2 & R5-N-3: recaptureFrame aborts <0.6s short manual seek without pulling back playhead and blocks complete fast-export false->true->false ABA race while restoring playhead", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "bs-r5-aba-"))
+    const webmPath = join(tmpDir, "r5-seek.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x180:rate=20:duration=3",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "2",
+        "-b:v",
+        "250k",
+        webmPath
+      ],
+      { stdio: "ignore" }
+    )
+    const webmBuf = readFileSync(webmPath)
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+          (window as any).__R5Aba = { BiliShotPlayerController };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      target: "chrome113",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      const u = req.url || "/"
+      if (u.startsWith("/bundle.js")) {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      if (u.startsWith("/r5-seek.webm")) {
+        res.writeHead(200, {
+          "Content-Type": "video/webm",
+          "Content-Length": String(webmBuf.byteLength),
+          "Accept-Ranges": "bytes"
+        })
+        res.end(webmBuf)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#111">
+        <h1 class="video-title">R5 ABA Verification</h1>
+        <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:640px;height:395px;background:#000">
+          <div class="bpx-player-video-area" style="position:relative;width:100%;height:100%">
+            <div class="bpx-player-video-wrap" style="width:100%;height:360px">
+              <video id="v" src="/r5-seek.webm" muted preload="auto" playsinline style="width:100%;height:100%"></video>
+            </div>
+            <div class="bpx-player-control-bottom" style="position:absolute;bottom:0;left:0;right:0;height:35px;display:flex;justify-content:flex-end">
+              <div class="bpx-player-control-bottom-right" style="display:flex;height:35px;align-items:center">
+                <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <script src="/bundle.js"></script>
+      </body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        [],
+        `http://127.0.0.1:${port}/video/BV1r5aba`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            shortSeekDeltaSec: number
+            shortSeekKeptOrigBlob: boolean
+            shortSeekPreservedUserTime: number
+            abaExportBefore: boolean
+            abaExportDuring: boolean
+            abaExportAfterSaveBeforeResume: boolean
+            abaGenerationIncremented: boolean
+            abaKeptOrigBlob: boolean
+            abaKeptOrigCachedSourceBlob: boolean
+            abaRestoredPrevTime: number
+          }>(`(async () => {
+            const { BiliShotPlayerController } = window.__R5Aba;
+            const v = document.getElementById("v");
+            if (v.readyState < 2) {
+              await new Promise((r) => v.addEventListener("loadeddata", r, { once: true }));
+            }
+            const seekWait = async (sec) => {
+              v.currentTime = sec;
+              await new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+            };
+
+            const origAnchorClick = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {};
+
+            const ctrl = new BiliShotPlayerController();
+            await ctrl.init();
+            const stitchCtrl = ctrl.stitchController;
+
+            await seekWait(0.25);
+            await stitchCtrl.addCurrentFrame({ silent: true });
+            const frame0 = stitchCtrl.frames[0];
+            const origBlob = frame0.blob;
+
+            // --- Sub-case 1: < 0.6s short user manual seek (0.25s -> 0.50s, delta = 0.25s < 0.6s) ---
+            await seekWait(1.90);
+            const origWorkerPost = Worker.prototype.postMessage;
+            let shortSeekDeltaSec = -1;
+            let hookedShortSeek = false;
+            Worker.prototype.postMessage = function (msg, transfer) {
+              if (!hookedShortSeek && msg && typeof msg === "object" && msg.type === "ENCODE") {
+                hookedShortSeek = true;
+                const beforeManual = v.currentTime;
+                v.currentTime = 0.50;
+                shortSeekDeltaSec = Math.abs(0.50 - beforeManual);
+                setTimeout(() => {
+                  origWorkerPost.call(this, msg, transfer);
+                }, 35);
+                return;
+              }
+              return origWorkerPost.call(this, msg, transfer);
+            };
+            await stitchCtrl.recaptureFrame(frame0.id);
+            Worker.prototype.postMessage = origWorkerPost;
+            if (v.seeking) {
+              await new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+            }
+            const shortSeekKeptOrigBlob = frame0.blob === origBlob;
+            const shortSeekPreservedUserTime = v.currentTime;
+
+            // --- Sub-case 2: Complete fast-export false -> true -> false ABA race across recaptureFrame ---
+            await seekWait(2.15);
+            let abaExportBefore = true;
+            let abaExportDuring = false;
+            let abaExportAfterSaveBeforeResume = true;
+            let abaGenerationIncremented = false;
+            let hookedAba = false;
+            Worker.prototype.postMessage = function (msg, transfer) {
+              if (!hookedAba && msg && typeof msg === "object" && msg.type === "ENCODE") {
+                hookedAba = true;
+                const workerSelf = this;
+                abaExportBefore = stitchCtrl.exportInFlight;
+                const gen0 = stitchCtrl.exportGeneration;
+                const savePromise = stitchCtrl.saveCurrentStitch("png");
+                abaExportDuring = stitchCtrl.exportInFlight;
+                abaGenerationIncremented = stitchCtrl.exportGeneration === gen0 + 1;
+                void savePromise.then(() => {
+                  // Export has COMPLETELY finished (exportInFlight is back to false!) BEFORE recapture's Worker encode resolves!
+                  abaExportAfterSaveBeforeResume = stitchCtrl.exportInFlight;
+                  origWorkerPost.call(workerSelf, msg, transfer);
+                });
+                return;
+              }
+              return origWorkerPost.call(this, msg, transfer);
+            };
+            await stitchCtrl.recaptureFrame(frame0.id);
+            Worker.prototype.postMessage = origWorkerPost;
+            HTMLAnchorElement.prototype.click = origAnchorClick;
+
+            const abaKeptOrigBlob = frame0.blob === origBlob;
+            const cachedEntry = stitchCtrl.bitmapCache.entries ? stitchCtrl.bitmapCache.entries.get(frame0.id) : null;
+            const abaKeptOrigCachedSourceBlob = cachedEntry ? cachedEntry.blob === origBlob : false;
+            const abaRestoredPrevTime = v.currentTime;
+
+            ctrl.destroy();
+            return {
+              shortSeekDeltaSec,
+              shortSeekKeptOrigBlob,
+              shortSeekPreservedUserTime,
+              abaExportBefore,
+              abaExportDuring,
+              abaExportAfterSaveBeforeResume,
+              abaGenerationIncremented,
+              abaKeptOrigBlob,
+              abaKeptOrigCachedSourceBlob,
+              abaRestoredPrevTime
+            };
+          })()`)
+        }
+      )
+
+      // Sub-case 1 (< 0.6s short manual seek): NOT swallowed as initial seek tolerance, does NOT yank playhead back to 1.90s!
+      expect(out.shortSeekDeltaSec).toBeLessThan(0.6)
+      expect(out.shortSeekKeptOrigBlob).toBe(true)
+      expect(Math.abs(out.shortSeekPreservedUserTime - 0.5)).toBeLessThan(0.18)
+
+      // Sub-case 2 (Complete false -> true -> false ABA fast export): drops stale blob/bitmap commit AND restores 2.15s playhead!
+      expect(out.abaExportBefore).toBe(false)
+      expect(out.abaExportDuring).toBe(true)
+      expect(out.abaExportAfterSaveBeforeResume).toBe(false)
+      expect(out.abaGenerationIncremented).toBe(true)
+      expect(out.abaKeptOrigBlob).toBe(true)
+      expect(out.abaKeptOrigCachedSourceBlob).toBe(true)
+      expect(Math.abs(out.abaRestoredPrevTime - 2.15)).toBeLessThan(0.2)
     } finally {
       server.close()
       try {
@@ -7023,6 +7684,482 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
       } catch {
         // ignore
       }
+    }
+  }, 45_000)
+
+  it("R5-P2-1: explicit CPU + WebGPU dual-backend parity on 12px LEVEL 10->18 / WAIT 11->88 across all 4 motions, equal-length CJK 1-char changes, disappearance stability, and moving-background negative controls", async () => {
+    // 1) Unit symmetry proof for computeGlyphSwapTemporalStability (core-XOR without cCode != 0 asymmetry)
+    const W2 = SUBTITLE_FINE_SAMPLE_WIDTH
+    const H2 = SUBTITLE_FINE_SAMPLE_HEIGHT
+    const emptyMask = new Uint8Array(W2 * H2)
+    const glyphMaskA = new Uint8Array(W2 * H2)
+    for (let y = 12; y <= 19; y++) {
+      for (let x = 40; x <= 88; x++) {
+        glyphMaskA[y * W2 + x] = x % 3 === 0 ? 1 : 2
+      }
+    }
+    // Appearance (last=empty, pend=A, cur=A) -> exact 1.0
+    expect(
+      computeGlyphSwapTemporalStability(glyphMaskA, emptyMask, glyphMaskA, W2, H2, 7)
+    ).toBe(1)
+    // Disappearance (last=A, pend=empty, cur=empty) -> exact 1.0 even though curMask has cCode === 0 everywhere!
+    expect(
+      computeGlyphSwapTemporalStability(emptyMask, glyphMaskA, emptyMask, W2, H2, 7)
+    ).toBe(1)
+
+    // 2) Real Chromium CPU + WebGPU dual-backend parity suite
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import {
+            AdaptiveSubtitleChangeDetector,
+            WEBGPU_STATS_BYTE_LENGTH,
+            WebGpuSubtitleDetector
+          } from "./src/core/subtitle-change-detector.ts";
+          (window as any).__R5Det = {
+            AdaptiveSubtitleChangeDetector,
+            WEBGPU_STATS_BYTE_LENGTH,
+            WebGpuSubtitleDetector
+          };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      target: "chrome113",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "/").startsWith("/bundle.js")) {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#111">
+        <canvas id="c1080" width="1920" height="1080"></canvas>
+        <script src="/bundle.js"></script>
+      </body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        ["--enable-unsafe-webgpu"],
+        `http://127.0.0.1:${port}/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            statsByteLen: number
+            hasGpu: boolean
+            hasSystemCjkFont: boolean
+            corpus12pxPassCpu: number
+            corpus12pxPassGpu: number
+            smallDigitPassCpu: number
+            smallDigitPassGpu: number
+            cjkChangePassCpu: number
+            cjkChangePassGpu: number
+            negativeFalseTriggersCpu: number
+            negativeFalseTriggersGpu: number
+            disappearSeqCpu: number[]
+            disappearSeqGpu: number[]
+            parityMismatches: number
+          }>(`(async () => {
+            const {
+              AdaptiveSubtitleChangeDetector,
+              WEBGPU_STATS_BYTE_LENGTH,
+              WebGpuSubtitleDetector
+            } = window.__R5Det;
+            const c = document.getElementById("c1080");
+            const ctx = c.getContext("2d");
+
+            // Probe whether the OS has real CJK fonts (true on macOS PingFang SC; false on bare fontless Linux CI)
+            const probe = document.createElement("canvas");
+            probe.width = 80;
+            probe.height = 80;
+            const pctx = probe.getContext("2d");
+            const renderProbeChar = (ch) => {
+              pctx.fillStyle = "#000";
+              pctx.fillRect(0, 0, 80, 80);
+              pctx.font = 'bold 54px "PingFang SC", "Noto Sans CJK SC", sans-serif';
+              pctx.fillStyle = "#fff";
+              pctx.fillText(ch, 10, 58);
+              return pctx.getImageData(0, 0, 80, 80).data;
+            };
+            const dSan = renderProbeChar("三");
+            const dWu = renderProbeChar("五");
+            let diffPixels = 0;
+            for (let i = 0; i < dSan.length; i += 4) {
+              if (Math.abs(dSan[i] - dWu[i]) > 32) diffPixels++;
+            }
+            const hasSystemCjkFont = diffPixels >= 20;
+
+            const drawVectorCjkFallback = (text, centerX, centerY, fontPx, strokePx) => {
+              // Deterministic 6-slot CJK stroke renderer for bare Linux CI runners lacking CJK system fonts:
+              // renders identical 5 of 6 characters and thin-stroke "三" vs "五" / "明" vs "后" / "1" vs "7" in the target slot!
+              const chars = Array.from(text);
+              const slotW = Math.round(fontPx * 1.02);
+              const startX = centerX - ((chars.length - 1) * slotW) / 2;
+              const half = fontPx * 0.36;
+              const strokeSegs = (segs) => {
+                for (const pass of ["stroke", "fill"]) {
+                  ctx.beginPath();
+                  for (const [x1, y1, x2, y2] of segs) {
+                    ctx.moveTo(x1, y1);
+                    ctx.lineTo(x2, y2);
+                  }
+                  ctx.lineCap = "round";
+                  ctx.lineWidth = pass === "stroke" ? strokePx + Math.max(5, fontPx * 0.11) : Math.max(4, fontPx * 0.115);
+                  ctx.strokeStyle = pass === "stroke" ? "#0e0e12" : "#fcfcfd";
+                  ctx.stroke();
+                }
+              };
+              chars.forEach((ch, idx) => {
+                const cx = startX + idx * slotW;
+                const cy = centerY;
+                let segs;
+                if (ch === "三") {
+                  segs = [
+                    [cx - half * 0.8, cy - half * 0.65, cx + half * 0.8, cy - half * 0.65],
+                    [cx - half * 0.65, cy, cx + half * 0.65, cy],
+                    [cx - half * 0.9, cy + half * 0.68, cx + half * 0.9, cy + half * 0.68]
+                  ];
+                } else if (ch === "五") {
+                  segs = [
+                    [cx - half * 0.8, cy - half * 0.65, cx + half * 0.8, cy - half * 0.65],
+                    [cx - half * 0.68, cy, cx + half * 0.68, cy],
+                    [cx - half * 0.9, cy + half * 0.68, cx + half * 0.9, cy + half * 0.68],
+                    [cx - half * 0.2, cy - half * 0.65, cx - half * 0.32, cy + half * 0.68],
+                    [cx + half * 0.55, cy, cx + half * 0.45, cy + half * 0.68]
+                  ];
+                } else if (ch === "1") {
+                  segs = [
+                    [cx, cy - half * 0.75, cx, cy + half * 0.75],
+                    [cx - half * 0.35, cy + half * 0.75, cx + half * 0.35, cy + half * 0.75]
+                  ];
+                } else if (ch === "7") {
+                  segs = [
+                    [cx - half * 0.65, cy - half * 0.72, cx + half * 0.65, cy - half * 0.72],
+                    [cx + half * 0.65, cy - half * 0.72, cx - half * 0.15, cy + half * 0.75]
+                  ];
+                } else if (ch === "明") {
+                  segs = [
+                    [cx - half * 0.78, cy - half * 0.55, cx - half * 0.15, cy - half * 0.55],
+                    [cx - half * 0.78, cy + half * 0.45, cx - half * 0.15, cy + half * 0.45],
+                    [cx - half * 0.78, cy - half * 0.55, cx - half * 0.78, cy + half * 0.45],
+                    [cx - half * 0.15, cy - half * 0.55, cx - half * 0.15, cy + half * 0.45],
+                    [cx + half * 0.15, cy - half * 0.65, cx + half * 0.78, cy - half * 0.65],
+                    [cx + half * 0.15, cy - half * 0.65, cx + half * 0.05, cy + half * 0.72],
+                    [cx + half * 0.78, cy - half * 0.65, cx + half * 0.78, cy + half * 0.72]
+                  ];
+                } else if (ch === "后") {
+                  segs = [
+                    [cx - half * 0.65, cy - half * 0.68, cx + half * 0.75, cy - half * 0.68],
+                    [cx - half * 0.65, cy - half * 0.68, cx - half * 0.82, cy + half * 0.72],
+                    [cx - half * 0.55, cy - half * 0.12, cx + half * 0.78, cy - half * 0.12],
+                    [cx - half * 0.35, cy + half * 0.22, cx + half * 0.65, cy + half * 0.22],
+                    [cx - half * 0.35, cy + half * 0.68, cx + half * 0.65, cy + half * 0.68],
+                    [cx - half * 0.35, cy + half * 0.22, cx - half * 0.35, cy + half * 0.68],
+                    [cx + half * 0.65, cy + half * 0.22, cx + half * 0.65, cy + half * 0.68]
+                  ];
+                } else {
+                  const code = ch.charCodeAt(0);
+                  segs = [
+                    [cx - half * 0.75, cy - half * 0.55, cx + half * 0.75, cy - half * 0.55],
+                    [cx - half * 0.6, cy + half * 0.55, cx + half * 0.6, cy + half * 0.55],
+                    [cx + ((code % 3) - 1) * half * 0.28, cy - half * 0.7, cx + ((code % 3) - 1) * half * 0.28, cy + half * 0.7],
+                    [cx - half * 0.65, cy + ((code % 2) * 0.3 - 0.15) * half, cx + half * 0.65, cy + ((code % 2) * 0.3 - 0.15) * half]
+                  ];
+                }
+                strokeSegs(segs);
+              });
+            };
+
+            const paintFrame1080 = (text, motionStep, stepMul, baseFontPx360, isCjk, forceVector = false) => {
+              ctx.fillStyle = "#352920";
+              ctx.fillRect(0, 0, 1920, 1080);
+              const effStep = motionStep * stepMul;
+              for (let i = 0; i < 5; i++) {
+                const gx = 340 + ((i * 250 + effStep * 22) % 1240);
+                const gy = 890 + ((i * 29 + effStep * 6) % 105);
+                const g = ctx.createRadialGradient(gx, gy, 15, gx, gy, 170);
+                g.addColorStop(0, i % 2 === 0 ? "rgba(240, 158, 76, 0.90)" : "rgba(218, 180, 128, 0.86)");
+                g.addColorStop(1, "rgba(53, 41, 32, 0)");
+                ctx.fillStyle = g;
+                ctx.fillRect(gx - 175, gy - 175, 350, 350);
+              }
+              if (!text) return;
+              // Horizontal cell pitch on 1920x1080 is 1536 / 128 = 12 video px per fine column:
+              // baseFontPx360 = 12 -> 96px @ 1080p (~8 fine cols); baseFontPx360 = 18 -> 122px @ 1080p!
+              const fontPx = isCjk ? Math.round(baseFontPx360 * (216 / 32)) : Math.round(baseFontPx360 * 8);
+              const strokePx = Math.max(8, Math.round(fontPx * 0.19));
+              if (isCjk && (!hasSystemCjkFont || forceVector)) {
+                drawVectorCjkFallback(text, 960, 950, fontPx, strokePx);
+                return;
+              }
+              ctx.font = isCjk
+                ? 'bold ' + fontPx + 'px "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif'
+                : 'bold ' + fontPx + 'px monospace';
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.lineJoin = "round";
+              ctx.lineWidth = strokePx;
+              ctx.strokeStyle = "#0e0e12";
+              ctx.fillStyle = "#fcfcfd";
+              ctx.strokeText(text, 960, 950);
+              ctx.fillText(text, 960, 950);
+            };
+
+            const adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+            const sharedGpuDet = adapter
+              ? new WebGpuSubtitleDetector({ settleDurationMs: 260, minCaptureIntervalMs: 450 })
+              : null;
+            const hasGpu = sharedGpuDet ? await sharedGpuDet.init() : false;
+
+            const runDualTimeline = async (cues, stepMul, baseFontPx360, isCjk, timeline, forceVector = false) => {
+              const cpuDet = new AdaptiveSubtitleChangeDetector({
+                settleDurationMs: 260,
+                minCaptureIntervalMs: 450,
+                gpu: { requestAdapter: async () => null }
+              });
+              if (hasGpu && sharedGpuDet) sharedGpuDet.reset();
+              const cpuCaps = [];
+              const gpuCaps = [];
+              for (const [cueIdx, mStep, t] of timeline) {
+                paintFrame1080(cues[cueIdx], mStep, stepMul, baseFontPx360, isCjk, forceVector);
+                if ((await cpuDet.evaluateVideo(c, t)) === "capture") cpuCaps.push(cueIdx);
+                if (hasGpu && sharedGpuDet) {
+                  if ((await sharedGpuDet.evaluateFrame(c, t)) === "capture") gpuCaps.push(cueIdx);
+                }
+              }
+              cpuDet.destroy();
+              return { cpuCaps, gpuCaps };
+            };
+
+            const stdTimeline = [
+              [0, 0, 1000],
+              [0, 1, 1160],
+              [0, 2, 1320],
+              [0, 3, 1480],
+              [1, 4, 2000],
+              [1, 5, 2160],
+              [1, 6, 2320],
+              [1, 7, 2480]
+            ];
+            const motionMultipliers = [0, 1, 2, 4]; // none, slow, medium, fast
+
+            let corpus12pxPassCpu = 0;
+            let corpus12pxPassGpu = 0;
+            let smallDigitPassCpu = 0;
+            let smallDigitPassGpu = 0;
+            let parityMismatches = 0;
+
+            // A0) Exact R5 160x160 (512x128 -> 128x32) 12px LEVEL 10 -> LEVEL 18 & WAIT 11 -> WAIT 88 across motions 0..3 (8 sequences)
+            const c160 = document.createElement("canvas");
+            c160.width = 160;
+            c160.height = 160;
+            const ctx160 = c160.getContext("2d");
+            const fineC = document.createElement("canvas");
+            fineC.width = 512;
+            fineC.height = 128;
+            const fctx = fineC.getContext("2d", { willReadFrequently: true });
+            const lowC = document.createElement("canvas");
+            lowC.width = 128;
+            lowC.height = 32;
+            const lctx = lowC.getContext("2d", { willReadFrequently: true });
+            lctx.imageSmoothingQuality = "high";
+            const make12pxStrip = (text, motion, phase) => {
+              const img = lctx.createImageData(128, 32);
+              for (let y = 0; y < 32; y++) {
+                for (let x = 0; x < 128; x++) {
+                  const k = x + phase * motion * 9;
+                  const v = motion
+                    ? Math.round(105 + Math.min(motion * 11, 33) * Math.sin(k * 0.27 + y * 0.39) + 11 * Math.cos(k * 0.15 - y * 0.65))
+                    : 105;
+                  const n = (y * 128 + x) * 4;
+                  img.data[n] = img.data[n + 1] = img.data[n + 2] = v;
+                  img.data[n + 3] = 255;
+                }
+              }
+              lctx.putImageData(img, 0, 0);
+              fctx.drawImage(lowC, 0, 0, 512, 128);
+              fctx.font = '600 48px "PingFang SC", "DejaVu Sans Mono", monospace'; // 12px * 4 supersampled -> exact 12px in 128x32!
+              fctx.textAlign = "center";
+              fctx.textBaseline = "middle";
+              fctx.strokeStyle = "#0f0f0f";
+              fctx.lineWidth = 8;
+              fctx.lineJoin = "round";
+              fctx.fillStyle = "#f8f8f8";
+              fctx.strokeText(text, 256, 64);
+              fctx.fillText(text, 256, 64);
+              lctx.drawImage(fineC, 0, 0, 128, 32);
+              return lctx.getImageData(0, 0, 128, 32);
+            };
+            const corpusTs = [
+              [0, 1000],
+              [0, 1300],
+              [1, 1800],
+              [1, 2160],
+              [1, 2500]
+            ];
+            for (const pair of [
+              ["LEVEL 10", "LEVEL 18"],
+              ["WAIT 11", "WAIT 88"]
+            ]) {
+              for (const motion of [0, 1, 2, 3]) {
+                const strips = [make12pxStrip(pair[0], motion, 0), make12pxStrip(pair[1], motion, 1)];
+                const cpuDet = new AdaptiveSubtitleChangeDetector({
+                  settleDurationMs: 260,
+                  minCaptureIntervalMs: 450,
+                  gpu: { requestAdapter: async () => null }
+                });
+                if (hasGpu && sharedGpuDet) sharedGpuDet.reset();
+                const cpuCaps = [];
+                const gpuCaps = [];
+                for (const [idx, t] of corpusTs) {
+                  ctx160.fillStyle = "#696969";
+                  ctx160.fillRect(0, 0, 160, 160);
+                  ctx160.putImageData(strips[idx], 16, 125);
+                  if ((await cpuDet.evaluateVideo(c160, t)) === "capture") cpuCaps.push(idx);
+                  if (hasGpu && sharedGpuDet) {
+                    if ((await sharedGpuDet.evaluateFrame(c160, t)) === "capture") gpuCaps.push(idx);
+                  }
+                }
+                cpuDet.destroy();
+                if (cpuCaps.length === 2 && cpuCaps[0] === 0 && cpuCaps[1] === 1) corpus12pxPassCpu++;
+                if (hasGpu) {
+                  if (gpuCaps.length === 2 && gpuCaps[0] === 0 && gpuCaps[1] === 1) corpus12pxPassGpu++;
+                  if (JSON.stringify(cpuCaps) !== JSON.stringify(gpuCaps)) parityMismatches++;
+                }
+              }
+            }
+
+            // A) 12px small-font LEVEL 10 -> LEVEL 18 & WAIT 11 -> WAIT 88 across all 4 motion levels (8 sequences)
+            for (const pair of [
+              ["LEVEL 10", "LEVEL 18"],
+              ["WAIT 11", "WAIT 88"]
+            ]) {
+              for (const mul of motionMultipliers) {
+                const { cpuCaps, gpuCaps } = await runDualTimeline(pair, mul, 12, false, stdTimeline);
+                if (cpuCaps.length === 2 && cpuCaps[0] === 0 && cpuCaps[1] === 1) smallDigitPassCpu++;
+                if (hasGpu) {
+                  if (gpuCaps.length === 2 && gpuCaps[0] === 0 && gpuCaps[1] === 1) smallDigitPassGpu++;
+                  if (JSON.stringify(cpuCaps) !== JSON.stringify(gpuCaps)) parityMismatches++;
+                }
+              }
+            }
+
+            // B) Equal-length thin-stroke CJK 1-char changes across all 4 motion levels (16 sequences)
+            let cjkChangePassCpu = 0;
+            let cjkChangePassGpu = 0;
+            for (const pair of [
+              ["再等三分钟", "再等五分钟"],
+              ["目前第三章", "目前第五章"],
+              ["第1步先热锅", "第7步先热锅"],
+              ["她说明天去", "她说后天去"]
+            ]) {
+              for (const mul of motionMultipliers) {
+                const { cpuCaps, gpuCaps } = await runDualTimeline(pair, mul, 18, true, stdTimeline);
+                if (cpuCaps.length === 2 && cpuCaps[0] === 0 && cpuCaps[1] === 1) cjkChangePassCpu++;
+                if (hasGpu) {
+                  if (gpuCaps.length === 2 && gpuCaps[0] === 0 && gpuCaps[1] === 1) cjkChangePassGpu++;
+                  if (JSON.stringify(cpuCaps) !== JSON.stringify(gpuCaps)) parityMismatches++;
+                }
+              }
+            }
+
+            // C) Same-sentence moving-background negative controls (8 sequences -> 0 second triggers!)
+            let negativeFalseTriggersCpu = 0;
+            let negativeFalseTriggersGpu = 0;
+            for (const [samePair, fontPx, isCjk] of [
+              [["LEVEL 10", "LEVEL 10"], 12, false],
+              [["再等三分钟", "再等三分钟"], 18, true]
+            ]) {
+              for (const mul of motionMultipliers) {
+                const { cpuCaps, gpuCaps } = await runDualTimeline(samePair, mul, fontPx, isCjk, stdTimeline);
+                if (cpuCaps.includes(1)) negativeFalseTriggersCpu++;
+                if (hasGpu) {
+                  if (gpuCaps.includes(1)) negativeFalseTriggersGpu++;
+                  if (JSON.stringify(cpuCaps) !== JSON.stringify(gpuCaps)) parityMismatches++;
+                }
+              }
+            }
+
+            // D) Subtitle appearance -> disappearance to moving background -> next cue (CPU/WGSL symmetry!)
+            const disTimeline = [
+              [0, 0, 1000],
+              [0, 1, 1320],
+              [1, 2, 1650],
+              [1, 3, 1980],
+              [2, 4, 2350],
+              [2, 5, 2680]
+            ];
+            const disRes = await runDualTimeline(
+              ["再等三分钟", "", "再等五分钟"],
+              4,
+              18,
+              true,
+              disTimeline
+            );
+            if (hasGpu && JSON.stringify(disRes.cpuCaps) !== JSON.stringify(disRes.gpuCaps)) {
+              parityMismatches++;
+            }
+
+            // Also verify vector CJK fallback explicitly even when system CJK font is present (guarantees Linux CI parity!)
+            const vecSanWu = await runDualTimeline(["再等三分钟", "再等五分钟"], 4, 18, true, stdTimeline, true);
+            if (JSON.stringify(vecSanWu.cpuCaps) !== "[0,1]") parityMismatches++;
+            if (hasGpu && JSON.stringify(vecSanWu.gpuCaps) !== "[0,1]") parityMismatches++;
+
+            if (sharedGpuDet) sharedGpuDet.destroy();
+            return {
+              statsByteLen: WEBGPU_STATS_BYTE_LENGTH,
+              hasGpu,
+              hasSystemCjkFont,
+              corpus12pxPassCpu,
+              corpus12pxPassGpu,
+              smallDigitPassCpu,
+              smallDigitPassGpu,
+              cjkChangePassCpu,
+              cjkChangePassGpu,
+              negativeFalseTriggersCpu,
+              negativeFalseTriggersGpu,
+              disappearSeqCpu: disRes.cpuCaps,
+              disappearSeqGpu: disRes.gpuCaps,
+              parityMismatches
+            };
+          })()`)
+        }
+      )
+
+      expect(out.statsByteLen).toBe(32)
+      if (process.platform === "darwin") {
+        expect(out.hasGpu).toBe(true)
+        expect(out.hasSystemCjkFont).toBe(true)
+      }
+      expect(out.corpus12pxPassCpu).toBe(8)
+      expect(out.smallDigitPassCpu).toBe(8)
+      expect(out.cjkChangePassCpu).toBe(16)
+      expect(out.negativeFalseTriggersCpu).toBe(0)
+      expect(out.disappearSeqCpu).toEqual([0, 2])
+      if (out.hasGpu) {
+        expect(out.corpus12pxPassGpu).toBe(8)
+        expect(out.smallDigitPassGpu).toBe(8)
+        expect(out.cjkChangePassGpu).toBe(16)
+        expect(out.negativeFalseTriggersGpu).toBe(0)
+        expect(out.disappearSeqGpu).toEqual([0, 2])
+        expect(out.parityMismatches).toBe(0)
+      }
+    } finally {
+      server.close()
     }
   }, 60_000)
 })
