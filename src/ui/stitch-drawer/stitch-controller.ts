@@ -312,6 +312,7 @@ export class StitchWorkbenchController {
   private ccPollTimer: number | null = null
   private ccMutationObserver: MutationObserver | null = null
   private ccMutationObservedNode: Node | null = null
+  private ccMutationObservedCtrlNode: Node | null = null
   private ccMutationScheduled = false
   private ccVideoDriver: VideoFrameDriverHandle | null = null
   private ccBoundVideoEl: HTMLVideoElement | null = null
@@ -323,7 +324,9 @@ export class StitchWorkbenchController {
   private autoCaptureTimer: number | null = null
   private autoFrameDriver: VideoFrameDriverHandle | null = null
   private autoCaptureInFlight = false
+  private activeAutoCaptureToken = 0
   private autoVisualEvalInFlight = false
+  private activeVisualEvalToken = 0
   private autoVisualEvalGen = 0
   private autoCcPriorityActive = false
   private lastCommittedVisualCapture: {
@@ -356,6 +359,34 @@ export class StitchWorkbenchController {
   private overlayResizeBound = false
   private readonly onOverlayViewportResizeBound = () => {
     if (this.destroyed) return
+    if (
+      this.capsuleVisible &&
+      !this.compactMode &&
+      !this.userCollapsed &&
+      this.capsuleEl &&
+      this.capsuleEl.isConnected
+    ) {
+      const active = this.deps.getOverlayRoot().activeElement
+      if (!this.capturePanelOpen && !this.exportMenuOpen && !active) {
+        this.renderCapsule()
+        return
+      }
+      this.syncOverlayPositioning()
+      const shell = this.capsuleEl.querySelector<HTMLDivElement>(
+        '[data-role="stitch-capsule-shell"]'
+      )
+      const addBtn = this.capsuleEl.querySelector<HTMLButtonElement>(
+        '[data-role="stitch-add-btn"]'
+      )
+      const modeBtn = this.capsuleEl.querySelector<HTMLButtonElement>(
+        '[data-role="stitch-capture-mode-btn"]'
+      )
+      const splitCta = this.capsuleEl.querySelector<HTMLDivElement>(".bs-split-cta")
+      if (shell && addBtn && modeBtn && splitCta) {
+        this.ensureCapsuleZeroOverflow(shell, addBtn, modeBtn, splitCta, getUiLocale())
+      }
+      return
+    }
     this.syncOverlayPositioning()
   }
 
@@ -620,7 +651,7 @@ export class StitchWorkbenchController {
     this.ensureCcMutationScope(video)
 
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
-    const txt = extractVisibleSubtitle(subtitleRoot).trim()
+    const txt = this.extractEffectiveCcText(subtitleRoot, video)
     this.currentVisibleCcText = txt
     if (!txt) {
       // Blank gap resets lastVisibleCcLine so a repeated sentence appearing later can re-enter recent CC history
@@ -661,15 +692,39 @@ export class StitchWorkbenchController {
     return subtitleRoot instanceof Element ? subtitleRoot : null
   }
 
+  private resolveSubtitleCtrlObserveNode(video: HTMLVideoElement): Node | null {
+    const playerContainer =
+      video.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+      resolvePlayerSubtitleRoot(video)
+    const scope: ParentNode =
+      playerContainer instanceof Element
+        ? playerContainer
+        : typeof document !== "undefined"
+          ? document
+          : (playerContainer as ParentNode)
+    if (!scope || typeof scope.querySelector !== "function") return null
+    return (
+      scope.querySelector(
+        ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
+      ) ?? null
+    )
+  }
+
   private ensureCcMutationScope(video: HTMLVideoElement): void {
     if (typeof MutationObserver !== "function") return
     const targetNode = this.resolveNarrowSubtitleObserveNode(video)
-    if (!targetNode) return
-    if (this.ccMutationObserver && this.ccMutationObservedNode === targetNode) {
+    const ctrlNode = this.resolveSubtitleCtrlObserveNode(video)
+    if (!targetNode && !ctrlNode) return
+    if (
+      this.ccMutationObserver &&
+      this.ccMutationObservedNode === targetNode &&
+      this.ccMutationObservedCtrlNode === ctrlNode
+    ) {
       return
     }
     this.ccMutationObserver?.disconnect()
     this.ccMutationObservedNode = targetNode
+    this.ccMutationObservedCtrlNode = ctrlNode
     this.ccMutationObserver = new MutationObserver(() => {
       if (this.destroyed || this.ccMutationScheduled) return
       this.ccMutationScheduled = true
@@ -682,13 +737,19 @@ export class StitchWorkbenchController {
         }
       })
     })
-    this.ccMutationObserver.observe(targetNode, {
+    const observeOpts: MutationObserverInit = {
       childList: true,
       characterData: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style", "class", "hidden"]
-    })
+      attributeFilter: ["style", "class", "hidden", "aria-checked", "aria-pressed", "data-lan"]
+    }
+    if (targetNode) {
+      this.ccMutationObserver.observe(targetNode, observeOpts)
+    }
+    if (ctrlNode && ctrlNode !== targetNode) {
+      this.ccMutationObserver.observe(ctrlNode, observeOpts)
+    }
   }
 
   private startCcObserver(): void {
@@ -740,6 +801,7 @@ export class StitchWorkbenchController {
       this.ccMutationObserver = null
     }
     this.ccMutationObservedNode = null
+    this.ccMutationObservedCtrlNode = null
     this.ccMutationScheduled = false
   }
 
@@ -920,7 +982,13 @@ export class StitchWorkbenchController {
       }
       if (this.frames.length >= MAX_STITCH_FRAMES) return false
 
-      if (snap.detectedSubtitle.trim()) {
+      const captureSubRoot = resolvePlayerSubtitleRoot(video)
+      const effectiveDetectedSubtitle =
+        this.getExplicitPlayerCcControlState(captureSubRoot, video) === "off"
+          ? ""
+          : snap.detectedSubtitle
+
+      if (effectiveDetectedSubtitle.trim()) {
         this.hasObservedCcThisVideo = true
       }
 
@@ -943,8 +1011,8 @@ export class StitchWorkbenchController {
         width: snap.width,
         height: snap.height,
         timestampSec: snap.currentTimeSec,
-        subtitleText: snap.detectedSubtitle,
-        subtitleEnabled: snap.detectedSubtitle.length > 0,
+        subtitleText: effectiveDetectedSubtitle,
+        subtitleEnabled: effectiveDetectedSubtitle.length > 0,
         isMain: this.frames.length === 0,
         hidden: false,
         customCrop: null
@@ -984,7 +1052,7 @@ export class StitchWorkbenchController {
       const retainedBmp = await snap.takeBitmap()
       bitmapCommitted = true
       if (retainedBmp) {
-        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height)
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
       }
 
       this.disposeUndoClearedSnapshot()
@@ -1035,7 +1103,7 @@ export class StitchWorkbenchController {
             "success"
           )
         } else {
-          const subHint = snap.detectedSubtitle
+          const subHint = effectiveDetectedSubtitle
             ? t(" · 已带上播放器字幕", " · player subtitle included", locale)
             : ""
           this.deps.showToast(
@@ -1699,7 +1767,10 @@ export class StitchWorkbenchController {
     const exportAbortCtrl = new AbortController()
     this.activeExportAbortCtrl = exportAbortCtrl
     this.syncExportBusyState()
-    const framesSnapshot = [...this.frames]
+    const framesSnapshot = this.frames.map((f) => ({
+      ...f,
+      customCrop: f.customCrop ? { ...f.customCrop } : null
+    }))
     const configSnapshot = { ...this.config }
 
     let resolvedLayout: StitchLayoutResult | null = null
@@ -1804,7 +1875,10 @@ export class StitchWorkbenchController {
     const exportAbortCtrl = new AbortController()
     this.activeExportAbortCtrl = exportAbortCtrl
     this.syncExportBusyState()
-    const framesSnapshot = [...this.frames]
+    const framesSnapshot = this.frames.map((f) => ({
+      ...f,
+      customCrop: f.customCrop ? { ...f.customCrop } : null
+    }))
     const configSnapshot = { ...this.config }
 
     try {
@@ -1899,6 +1973,15 @@ export class StitchWorkbenchController {
         b.textContent = label
       }
     }
+    if (this.modalEl) {
+      const recaptureBtns = this.modalEl.querySelectorAll<HTMLButtonElement>(
+        '[data-role="slice-recapture-btn"]'
+      )
+      const locked = this.isCrossVideoLocked()
+      for (const rb of Array.from(recaptureBtns)) {
+        rb.disabled = locked || this.exportInFlight
+      }
+    }
   }
 
   public onVideoRouteChanged(newVideoKey: string): void {
@@ -1951,9 +2034,11 @@ export class StitchWorkbenchController {
       return
     }
 
-    // Bump generations so any in-flight evaluation/capture from the old <video> element is dropped cleanly
+    // Bump generations & flight tokens (`R2-P2-3`) so any in-flight evaluation/capture from the old <video> element is dropped cleanly
     this.autoCaptureGeneration++
     this.autoVisualEvalGen++
+    this.activeAutoCaptureToken++
+    this.activeVisualEvalToken++
     this.autoCaptureInFlight = false
     this.autoVisualEvalInFlight = false
     this.lastCommittedVisualCapture = null
@@ -1980,9 +2065,9 @@ export class StitchWorkbenchController {
       if (newVideo) {
         this.bindAutoCaptureVideoListeners(newVideo)
         const subtitleRoot = resolvePlayerSubtitleRoot(newVideo)
-        const visibleNow = extractVisibleSubtitle(subtitleRoot).trim()
+        const visibleNow = this.extractEffectiveCcText(subtitleRoot, newVideo)
         this.currentVisibleCcText = visibleNow
-        this.autoCcPriorityActive = this.isPlayerCcTrackActive(subtitleRoot)
+        this.autoCcPriorityActive = this.isPlayerCcTrackActive(subtitleRoot, newVideo)
         const latestFrame = this.frames[this.frames.length - 1]
         if (this.autoCcPriorityActive) {
           this.lastAutoCcText =
@@ -2102,44 +2187,116 @@ export class StitchWorkbenchController {
   }
 
   /**
-   * Reliably determines whether Bilibili's player subtitle (CC) track is currently active (`P1-2`):
-   * 1. Inspects Bilibili's `.bpx-player-ctrl-subtitle` close-switch / active language track item first
-   *    (so silent gaps between two CC sentences keep CC mode active even when `bpx-player` unmounts
-   *    `.bpx-player-subtitle-panel-text`, while clicking "关闭" immediately turns CC off!).
-   * 2. Falls back to visible subtitle text nodes or mounted visible `.bpx-player-subtitle-wrap`
-   *    when player control bar markup is absent (e.g. standalone/synthetic test pages).
+   * Reads explicit Bilibili player `.bpx-player-ctrl-subtitle` switch / active-language state (`R2-P2-8`):
+   * - Gives explicit player control state FIRST priority over subtitle DOM text presence!
+   * - Returns `"off"` immediately when the close-switch is active (even if stale text nodes linger during fade-out).
+   * - Returns `"on"` immediately when a language track or subtitle button is active (even before the first CC line mounts).
+   * - Returns `"unknown"` when player control bar markup is absent (synthetic/standalone environments).
    */
-  private isPlayerCcTrackActive(subtitleRoot: Document | Element): boolean {
+  private getExplicitPlayerCcControlState(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): "on" | "off" | "unknown" {
+    const playerContainer =
+      video?.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+      (subtitleRoot instanceof Element
+        ? subtitleRoot.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+          subtitleRoot
+        : typeof document !== "undefined"
+          ? document
+          : subtitleRoot)
     const queryScope: ParentNode =
-      subtitleRoot instanceof Element ? subtitleRoot : document
+      playerContainer instanceof Element
+        ? playerContainer
+        : subtitleRoot instanceof Element
+          ? subtitleRoot
+          : document
 
-    const closeSwitch = queryScope.querySelector(
-      ".bpx-player-ctrl-subtitle-close-switch"
+    const closeSwitch = queryScope.querySelector(".bpx-player-ctrl-subtitle-close-switch")
+    if (
+      closeSwitch &&
+      (closeSwitch.classList.contains("bpx-state-active") ||
+        closeSwitch.getAttribute("aria-checked") === "true")
+    ) {
+      return "off"
+    }
+
+    const activeLangItems = queryScope.querySelectorAll(
+      ".bpx-player-ctrl-subtitle-language-item.bpx-state-active"
     )
-    if (closeSwitch) {
+    for (const item of Array.from(activeLangItems)) {
+      const lan = (item.getAttribute("data-lan") || "").trim().toLowerCase()
+      if (lan && lan !== "close" && lan !== "off") {
+        return "on"
+      }
+      if (lan === "close" || lan === "off") {
+        return "off"
+      }
+    }
+
+    if (
+      queryScope.querySelector(".bpx-player-ctrl-subtitle-language-unlogin-content") &&
+      activeLangItems.length === 0
+    ) {
+      return "off"
+    }
+
+    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-on")) {
+      return "on"
+    }
+    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-off")) {
+      return "off"
+    }
+
+    const ctrlBtn = queryScope.querySelector(
+      ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
+    )
+    if (ctrlBtn) {
       if (
-        closeSwitch.classList.contains("bpx-state-active") ||
-        closeSwitch.getAttribute("aria-checked") === "true"
+        ctrlBtn.classList.contains("bpx-state-active") ||
+        ctrlBtn.getAttribute("aria-pressed") === "true" ||
+        ctrlBtn.getAttribute("data-state-subtitle") === "on"
       ) {
-        return false
+        return "on"
       }
-      const activeLangItems = queryScope.querySelectorAll(
-        ".bpx-player-ctrl-subtitle-language-item.bpx-state-active"
-      )
-      for (const item of Array.from(activeLangItems)) {
-        const lan = (item.getAttribute("data-lan") || "").trim().toLowerCase()
-        if (lan && lan !== "close" && lan !== "off") {
-          return true
-        }
+      if (
+        ctrlBtn.getAttribute("aria-pressed") === "false" ||
+        ctrlBtn.getAttribute("data-state-subtitle") === "off"
+      ) {
+        return "off"
+      }
+      const allLangItems = queryScope.querySelectorAll(".bpx-player-ctrl-subtitle-language-item")
+      if (closeSwitch && allLangItems.length > 0 && activeLangItems.length === 0) {
+        return "off"
       }
     }
 
-    const activeCtrlBtn = queryScope.querySelector(
-      ".bpx-player-ctrl-subtitle.bpx-state-active, .bilibili-player-video-btn-subtitle.bpx-state-active, .bilibili-player-iconfont-subtitle-on"
-    )
-    if (activeCtrlBtn) {
-      return true
+    return "unknown"
+  }
+
+  private extractEffectiveCcText(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): string {
+    if (this.getExplicitPlayerCcControlState(subtitleRoot, video) === "off") {
+      return ""
     }
+    return extractVisibleSubtitle(subtitleRoot).trim()
+  }
+
+  /**
+   * Reliably determines whether Bilibili's player subtitle (CC) track is currently active (`P1-2` & `R2-P2-8`):
+   * 1. Explicit `.bpx-player-ctrl-subtitle` switch / active-language state ALWAYS wins (`"on"` -> true, `"off"` -> false).
+   * 2. Falls back to visible subtitle text nodes or mounted visible `.bpx-player-subtitle-wrap`
+   *    ONLY when control state is `"unknown"` (e.g. standalone/synthetic test pages without Bilibili control bar).
+   */
+  private isPlayerCcTrackActive(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): boolean {
+    const explicit = this.getExplicitPlayerCcControlState(subtitleRoot, video)
+    if (explicit === "off") return false
+    if (explicit === "on") return true
 
     if (extractVisibleSubtitle(subtitleRoot).trim().length > 0) {
       return true
@@ -2234,7 +2391,7 @@ export class StitchWorkbenchController {
         (nowMs) => {
           this.pollAutoCcTick(nowMs)
         },
-        { minIntervalMs: 200 }
+        { minIntervalMs: 140 }
       )
     }
     const hasRvfc =
@@ -2295,9 +2452,9 @@ export class StitchWorkbenchController {
     this.bindAutoCaptureVideoListeners(video)
 
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
-    const visibleNow = extractVisibleSubtitle(subtitleRoot).trim()
+    const visibleNow = this.extractEffectiveCcText(subtitleRoot, video)
     this.currentVisibleCcText = visibleNow
-    const ccAvailable = this.isPlayerCcTrackActive(subtitleRoot)
+    const ccAvailable = this.isPlayerCcTrackActive(subtitleRoot, video)
     this.autoCcPriorityActive = ccAvailable
 
     const latestFrame = this.frames[this.frames.length - 1]
@@ -2339,6 +2496,8 @@ export class StitchWorkbenchController {
   public stopAutoCapture(): void {
     this.autoCaptureGeneration++
     this.autoVisualEvalGen++
+    this.activeAutoCaptureToken++
+    this.activeVisualEvalToken++
     if (this.autoCaptureTimer !== null) {
       window.clearInterval(this.autoCaptureTimer)
       this.autoCaptureTimer = null
@@ -2383,7 +2542,7 @@ export class StitchWorkbenchController {
     }
 
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
-    const txt = extractVisibleSubtitle(subtitleRoot).trim()
+    const txt = this.extractEffectiveCcText(subtitleRoot, video)
     const prevWasBlank = this.currentVisibleCcText === ""
     const prevCcPriority = this.autoCcPriorityActive
     this.currentVisibleCcText = txt
@@ -2392,6 +2551,8 @@ export class StitchWorkbenchController {
       this.hasObservedCcThisVideo = true
       this.autoCcPriorityActive = true
       this.autoVisualEvalGen++
+      this.activeVisualEvalToken++
+      this.autoVisualEvalInFlight = false
       this.hardSubtitleDetector?.reset()
 
       // Smooth Visual -> CC handoff (P2-4): strictly verify an actually committed visual frame
@@ -2434,25 +2595,43 @@ export class StitchWorkbenchController {
         this.updateAutoStatusSlotInPlace()
       }
       const autoGen = this.autoCaptureGeneration
+      const captureToken = ++this.activeAutoCaptureToken
       this.autoCaptureInFlight = true
       void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
-        this.autoCaptureInFlight = false
-        if (this.autoCaptureArmed && !this.destroyed) {
-          this.pollAutoCcTick()
+        if (this.activeAutoCaptureToken === captureToken) {
+          this.autoCaptureInFlight = false
+          if (this.autoCaptureArmed && !this.destroyed) {
+            this.pollAutoCcTick()
+          }
         }
       })
       return
     }
 
-    // `txt` is empty: check if player CC is still active (between lines) or turned off / absent
+    // `txt` is empty: check explicit player CC switch first (`R2-P2-8`), covering BOTH:
+    // - CC turned ON with delayed first text mount -> immediately enter CC priority & skip visual diff
+    // - CC turned OFF with delayed last text unmount -> `txt` was already coerced to "" above -> hand back to visual diff!
     this.lastAutoCcText = ""
-    if (this.autoCcPriorityActive) {
-      if (this.isPlayerCcTrackActive(subtitleRoot)) {
-        if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
-          this.updateAutoStatusSlotInPlace()
+    const ccTrackActiveNow = this.isPlayerCcTrackActive(subtitleRoot, video)
+    if (ccTrackActiveNow) {
+      if (!this.autoCcPriorityActive) {
+        this.autoCcPriorityActive = true
+        this.autoVisualEvalGen++
+        this.activeVisualEvalToken++
+        this.autoVisualEvalInFlight = false
+        this.hardSubtitleDetector?.reset()
+        this.ensureAutoFrameDriver(video)
+        this.updateAutoStatusSlotInPlace()
+        if (this.capturePanelOpen) {
+          this.syncCapturePanelInPlace()
         }
-        return
+      } else if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+        this.updateAutoStatusSlotInPlace()
       }
+      return
+    }
+
+    if (this.autoCcPriorityActive) {
       // Player CC was turned off mid-playback -> smoothly hand back to visual subtitle monitoring!
       this.autoCcPriorityActive = false
       if (!this.hardSubtitleDetector) {
@@ -2480,6 +2659,7 @@ export class StitchWorkbenchController {
     }
     const autoGen = this.autoCaptureGeneration
     const visualGen = this.autoVisualEvalGen
+    const evalToken = ++this.activeVisualEvalToken
     const evalVideo = video
     this.autoVisualEvalInFlight = true
 
@@ -2492,6 +2672,7 @@ export class StitchWorkbenchController {
           !this.autoCaptureArmed ||
           autoGen !== this.autoCaptureGeneration ||
           visualGen !== this.autoVisualEvalGen ||
+          this.activeVisualEvalToken !== evalToken ||
           this.autoCcPriorityActive ||
           this.autoCaptureInFlight ||
           this.retroInFlight ||
@@ -2507,26 +2688,34 @@ export class StitchWorkbenchController {
           this.stopAutoCapture()
           return
         }
-        // Re-verify no player CC appeared while async GPU readback was in flight
-        const latestCc = extractVisibleSubtitle(resolvePlayerSubtitleRoot(curVideo)).trim()
-        if (latestCc) {
+        // Re-verify player CC wasn't turned ON (or mounted) while async GPU readback was in flight
+        const curSubRoot = resolvePlayerSubtitleRoot(curVideo)
+        if (
+          this.isPlayerCcTrackActive(curSubRoot, curVideo) ||
+          this.extractEffectiveCcText(curSubRoot, curVideo).length > 0
+        ) {
           this.pollAutoCcTick(nowMs)
           return
         }
+        const captureToken = ++this.activeAutoCaptureToken
         this.autoCaptureInFlight = true
         void this.addCurrentFrame({
           silent: true,
           expectedAutoGen: autoGen,
           visualAutoCapture: true
         }).finally(() => {
-          this.autoCaptureInFlight = false
-          if (this.autoCaptureArmed && !this.destroyed) {
-            this.pollAutoCcTick()
+          if (this.activeAutoCaptureToken === captureToken) {
+            this.autoCaptureInFlight = false
+            if (this.autoCaptureArmed && !this.destroyed) {
+              this.pollAutoCcTick()
+            }
           }
         })
       })
       .finally(() => {
-        this.autoVisualEvalInFlight = false
+        if (this.activeVisualEvalToken === evalToken) {
+          this.autoVisualEvalInFlight = false
+        }
       })
   }
 
@@ -2912,7 +3101,7 @@ export class StitchWorkbenchController {
 
   private isUltraNarrowPlayer(): boolean {
     const w = this.getPlayerContainerWidth()
-    return w < (getUiLocale() === "en" ? 360 : 340)
+    return w < (getUiLocale() === "en" ? 410 : 360)
   }
 
   private ensureCapsuleZeroOverflow(
@@ -2929,10 +3118,32 @@ export class StitchWorkbenchController {
     ) {
       return
     }
+    const copyBtn = splitCta.querySelector<HTMLButtonElement>('[data-role="stitch-copy-btn"]')
+    const collapseBtn = shell.querySelector<HTMLButtonElement>(
+      '[data-role="stitch-collapse-btn"]'
+    )
+    const titleSpan = shell.querySelector<HTMLElement>(".bs-capsule-title")
+    const hasInternalClip = (el: HTMLElement | null | undefined): boolean =>
+      Boolean(
+        el &&
+           typeof el.scrollWidth === "number" &&
+           typeof el.clientWidth === "number" &&
+           el.clientWidth > 0 &&
+           el.scrollWidth > el.clientWidth + 1
+      )
     const isOverflowing = () => {
       const shellW = shell.clientWidth
       if (shellW <= 0) return false
       if (shell.scrollWidth > shellW + 1) return true
+      if (
+        hasInternalClip(addBtn) ||
+        hasInternalClip(modeBtn) ||
+        hasInternalClip(copyBtn) ||
+        hasInternalClip(collapseBtn) ||
+        hasInternalClip(titleSpan)
+      ) {
+        return true
+      }
       const shellRect = shell.getBoundingClientRect()
       if (shellRect.width <= 0) return false
       const ctaRect = splitCta.getBoundingClientRect()
@@ -2957,6 +3168,16 @@ export class StitchWorkbenchController {
     const copyLabel = splitCta.querySelector<HTMLElement>('[data-role="copy-label"]')
     if (copyLabel) {
       copyLabel.textContent = this.getCopyButtonLabel(true)
+    }
+    if (titleSpan) {
+      titleSpan.textContent = t(
+        `长图 · ${this.frames.length} 张`,
+        `Stitch · ${this.frames.length}`,
+        locale
+      )
+    }
+    if (isOverflowing()) {
+      shell.classList.add("is-stacked-actions")
     }
   }
 
@@ -3524,11 +3745,13 @@ export class StitchWorkbenchController {
     metaCol.className = "bs-capsule-meta"
     const titleSpan = document.createElement("span")
     titleSpan.className = "bs-capsule-title"
-    titleSpan.textContent = t(
-      `台词长图 · ${this.frames.length} 张`,
-      `Subtitle Stitch · ${this.frames.length}`,
-      locale
-    )
+    titleSpan.textContent = ultraNarrow
+      ? t(`长图 · ${this.frames.length} 张`, `Stitch · ${this.frames.length}`, locale)
+      : t(
+          `台词长图 · ${this.frames.length} 张`,
+          `Subtitle Stitch · ${this.frames.length}`,
+          locale
+        )
     const editCue = document.createElement("span")
     editCue.className = "bs-capsule-edit-cue"
     editCue.append(
@@ -4575,8 +4798,8 @@ export class StitchWorkbenchController {
         )
       }
       const editSubBtn = makeBtn(
-        t("修改字幕", "Edit CC", locale),
-        t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player CC overlay only", locale),
+        t("修改字幕", "Edit subtitle", locale),
+        t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player subtitle overlay only", locale),
         () => this.openInlineSubtitleEditor(sliceEl, frame),
         "accent-text"
       )
@@ -4584,21 +4807,21 @@ export class StitchWorkbenchController {
       btnGroup.appendChild(editSubBtn)
 
       const isLocked = this.isCrossVideoLocked()
-      btnGroup.appendChild(
-        makeBtn(
-          t(`重截 ${formatDisplayTime(frame.timestampSec)}`, `Recapture`, locale),
-          isLocked
-            ? t("回到原视频可重新截图", "Return to original video to recapture", locale)
-            : t(
-                `回到 ${formatDisplayTime(frame.timestampSec)} 重新截这张`,
-                `Jump to ${formatDisplayTime(frame.timestampSec)} and recapture`,
-                locale
-              ),
-          () => void this.recaptureFrame(frame.id),
-          "",
-          isLocked
-        )
+      const recaptureBtn = makeBtn(
+        t(`重截 ${formatDisplayTime(frame.timestampSec)}`, `Recapture`, locale),
+        isLocked
+          ? t("回到原视频可重新截图", "Return to original video to recapture", locale)
+          : t(
+              `回到 ${formatDisplayTime(frame.timestampSec)} 重新截这张`,
+              `Jump to ${formatDisplayTime(frame.timestampSec)} and recapture`,
+              locale
+            ),
+        () => void this.recaptureFrame(frame.id),
+        "",
+        isLocked || this.exportInFlight
       )
+      recaptureBtn.dataset.role = "slice-recapture-btn"
+      btnGroup.appendChild(recaptureBtn)
 
       if (!frame.isMain && frame.customCrop) {
         btnGroup.appendChild(
@@ -4975,12 +5198,12 @@ export class StitchWorkbenchController {
     head.className = "bs-inline-sub-head"
     const badge = document.createElement("span")
     badge.className = "bs-cc-edit-badge"
-    badge.textContent = t("CC 改字", "Edit CC", locale)
+    badge.textContent = t("修改字幕", "Edit subtitle", locale)
     const note = document.createElement("span")
     note.className = "bs-sub-note"
     note.textContent = t(
-      "仅外挂 CC 可改字 · 硬字幕请用红线裁切",
-      "Edits player CC overlay only · crop burned-in text with red lines",
+      "仅播放器字幕可改字 · 硬字幕请用红线裁切",
+      "Edits player subtitle overlay only · crop burned-in text with red lines",
       locale
     )
     head.append(badge, note)
@@ -5152,6 +5375,13 @@ export class StitchWorkbenchController {
 
   private async recaptureFrame(frameId: string): Promise<void> {
     const locale = getUiLocale()
+    if (this.exportInFlight) {
+      this.deps.showToast(
+        t("正在导出长图，请稍候再重截", "Export in progress; please wait before recapturing.", locale),
+        "info"
+      )
+      return
+    }
     if (this.isCrossVideoLocked()) {
       this.deps.showToast(
         t("回到原视频可重新截图", "Return to the original video to recapture this frame.", locale),
@@ -5172,7 +5402,11 @@ export class StitchWorkbenchController {
 
     try {
       await seekVideoAndWait(video, frame.timestampSec)
-      if (gen !== this.queueGeneration || getVideoMetadata().videoKey !== expectedVideoKey) {
+      if (
+        this.exportInFlight ||
+        gen !== this.queueGeneration ||
+        getVideoMetadata().videoKey !== expectedVideoKey
+      ) {
         return
       }
       snap = captureVideoFrameSnapshot(video, "png", 92, {
@@ -5182,6 +5416,7 @@ export class StitchWorkbenchController {
       const blob = await snap.blobPromise
 
       if (
+        this.exportInFlight ||
         gen !== this.queueGeneration ||
         getVideoMetadata().videoKey !== expectedVideoKey ||
         !this.frames.includes(frame)
@@ -5198,15 +5433,20 @@ export class StitchWorkbenchController {
       frame.width = snap.width
       frame.height = snap.height
       frame.timestampSec = snap.currentTimeSec
-      if (!frame.subtitleText && snap.detectedSubtitle) {
-        frame.subtitleText = snap.detectedSubtitle
+      const recapSubRoot = resolvePlayerSubtitleRoot(video)
+      const effectiveRecapSub =
+        this.getExplicitPlayerCcControlState(recapSubRoot, video) === "off"
+          ? ""
+          : snap.detectedSubtitle
+      if (!frame.subtitleText && effectiveRecapSub) {
+        frame.subtitleText = effectiveRecapSub
         frame.subtitleEnabled = true
       }
 
       const retainedBmp = await snap.takeBitmap()
       bitmapCommitted = true
       if (retainedBmp) {
-        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height)
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
       }
 
       this.editRevision++

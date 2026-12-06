@@ -792,9 +792,39 @@ textarea:focus-visible,
   display: none !important;
 }
 
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-result-card {
+  gap: 6px;
+  padding: 6px 7px 6px 6px;
+}
+
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-thumb-wrap {
-  width: 56px;
-  height: 38px;
+  width: 48px;
+  height: 34px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-title {
+  font-size: 12px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-edit-cue {
+  font-size: 11px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-cap-slot-btn {
+  padding: 0 6px;
+  font-size: 11px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-split-cta-main {
+  padding: 0 7px;
+  font-size: 11px;
+  gap: 3px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-split-cta-caret {
+  width: 22px;
 }
 
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-top-actions {
@@ -808,6 +838,18 @@ textarea:focus-visible,
 
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-collapse-btn .bs-icon-slot {
   display: none !important;
+}
+
+.bs-capsule-shell.is-stacked-actions .bs-capsule-main-row {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.bs-capsule-shell.is-stacked-actions .bs-capsule-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.25;
 }
 
 /* Unique Sakura Split Primary CTA: [Copy | v] */
@@ -2109,6 +2151,36 @@ textarea:focus-visible,
   padding: 3px 4px;
 }
 
+.bs-clip-bar.bs-clip-ultra-narrow {
+  padding: 5px 8px;
+  gap: 4px;
+  max-width: calc(100vw - 16px);
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head-right,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-controls-row,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-points,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-foot {
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-stream {
+  font-size: 10.5px;
+  padding: 2px 6px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-select {
+  font-size: 11px;
+  padding: 2px 18px 2px 7px;
+}
+
 /* P2-R5-3 & P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles):
    - Collapsed (default): single horizontal ribbon (~42px tall) exposing A-B summary, Preview, Save,
      Dock toggle, Expand, and Close on the first screen with ZERO scrolling & ZERO subtitle overlap!
@@ -2207,15 +2279,19 @@ textarea:focus-visible,
 
 .bs-clip-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .bs-clip-title {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
   font-weight: 700;
   color: var(--bs-text-primary);
@@ -2499,8 +2575,10 @@ textarea:focus-visible,
 
 .bs-clip-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .bs-clip-foot {

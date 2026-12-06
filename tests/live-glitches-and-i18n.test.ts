@@ -483,15 +483,20 @@ describe("Item 3: CDN mirror ranking, failover, multi-quality extraction & accur
     })
 
     await new Promise((r) => setTimeout(r, 20))
-    expect(registered).toEqual(["j_lease:r_cancel", "j_lease:r_disc"])
+    expect(registered).toHaveLength(2)
+    expect(registered[0]).toMatch(/^lease_\d+_/)
+    expect(registered[1]).toMatch(/^lease_\d+_/)
+    expect(registered[0]).not.toBe(registered[1])
+    expect(registered[0]).not.toContain("j_lease")
+    expect(registered[0]).not.toContain("r_cancel")
 
     mock.sendFromClient({ type: "CANCEL", requestId: "r_cancel" })
-    expect(unregistered).toContain("j_lease:r_cancel")
+    expect(unregistered).toContain(registered[0])
     expect(unregistered).not.toContain("r_cancel")
 
     mock.port.disconnect()
     await new Promise((r) => setTimeout(r, 20))
-    expect(unregistered).toContain("j_lease:r_disc")
+    expect(unregistered).toContain(registered[1])
     expect(unregistered).not.toContain("r_disc")
   })
 })

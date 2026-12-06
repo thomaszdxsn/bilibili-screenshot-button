@@ -336,10 +336,16 @@ async function decodeFrameBlob(frame: StitchFrame): Promise<DecodedImageHandle> 
 
 interface CachedBitmapEntry {
   frameId: string
+  blob?: Blob
   bitmap: ImageBitmap
   byteSize: number
   pinCount: number
   evicted: boolean
+}
+
+interface InflightBitmapDecode {
+  blob: Blob
+  promise: Promise<CachedBitmapEntry | null>
 }
 
 /**
@@ -352,7 +358,7 @@ interface CachedBitmapEntry {
 export class StitchBitmapCache {
   private readonly maxBytes: number
   private readonly entries = new Map<string, CachedBitmapEntry>()
-  private readonly inflight = new Map<string, Promise<CachedBitmapEntry | null>>()
+  private readonly inflight = new Map<string, InflightBitmapDecode>()
   private readonly frameInvalidationSeq = new Map<string, number>()
   private totalBytes = 0
   private cacheEpoch = 0
@@ -362,6 +368,7 @@ export class StitchBitmapCache {
   // Single-entry pre-burned subtitle canvas cache so 120Hz crop seam drags never re-rasterize text
   private burnedKey = ""
   private burnedFrameId = ""
+  private burnedBlob: Blob | null = null
   private burnedCanvas: OffscreenCanvas | HTMLCanvasElement | null = null
 
   constructor(maxBytes = DEFAULT_BITMAP_CACHE_MAX_BYTES) {
@@ -418,6 +425,7 @@ export class StitchBitmapCache {
     }
     this.burnedKey = ""
     this.burnedFrameId = ""
+    this.burnedBlob = null
   }
 
   private enforceBudget(): void {
@@ -436,7 +444,8 @@ export class StitchBitmapCache {
     frameId: string,
     bitmap: ImageBitmap,
     width: number,
-    height: number
+    height: number,
+    blob?: Blob
   ): void {
     if (!frameId || !bitmap) return
     if (this.destroyed) {
@@ -452,6 +461,7 @@ export class StitchBitmapCache {
     this.evict(frameId)
     const entry: CachedBitmapEntry = {
       frameId,
+      blob,
       bitmap,
       byteSize,
       pinCount: 0,
@@ -522,34 +532,50 @@ export class StitchBitmapCache {
 
     const hit = this.entries.get(frame.id)
     if (hit && !hit.evicted) {
-      // Touch LRU order
-      this.entries.delete(frame.id)
-      this.entries.set(frame.id, hit)
-      hit.pinCount++
-      let released = false
-      return {
-        source: hit.bitmap,
-        dispose: () => {
-          if (released) return
-          released = true
-          hit.pinCount = Math.max(0, hit.pinCount - 1)
-          if (hit.evicted && hit.pinCount === 0) {
-            this.safeCloseBitmap(hit.bitmap)
-          } else {
-            this.enforceBudget()
+      const blobMatches = !hit.blob || hit.blob === frame.blob
+      if (blobMatches) {
+        // Touch LRU order
+        this.entries.delete(frame.id)
+        this.entries.set(frame.id, hit)
+        hit.pinCount++
+        let released = false
+        return {
+          source: hit.bitmap,
+          dispose: () => {
+            if (released) return
+            released = true
+            hit.pinCount = Math.max(0, hit.pinCount - 1)
+            if (hit.evicted && hit.pinCount === 0) {
+              this.safeCloseBitmap(hit.bitmap)
+            } else {
+              this.enforceBudget()
+            }
           }
         }
       }
+      // R2-P2-5: Cached bitmap belongs to a different `Blob` (e.g. live `recaptureFrame` replaced
+      // `frame.id` while an export is rendering an immutable snapshot of the prior `Blob`).
+      if (forExport) {
+        return decodeFrameBlob(frame)
+      }
+      this.evict(frame.id)
     }
 
     const startEpoch = this.cacheEpoch
     const startFrameSeq = this.frameInvalidationSeq.get(frame.id) ?? 0
-    let pending = this.inflight.get(frame.id)
-    if (!pending) {
-      const targetBlob = frame.blob
+    const targetBlob = frame.blob
+    let pendingEntry = this.inflight.get(frame.id)
+    if (pendingEntry && pendingEntry.blob !== targetBlob) {
+      if (forExport) {
+        return decodeFrameBlob(frame)
+      }
+      this.bumpFrameInvalidation(frame.id)
+      pendingEntry = undefined
+    }
+    if (!pendingEntry) {
       const createdPromise = createImageBitmap(targetBlob)
         .then((bmp) => {
-          if (this.inflight.get(frame.id) === createdPromise) {
+          if (this.inflight.get(frame.id)?.promise === createdPromise) {
             this.inflight.delete(frame.id)
           }
           // Strictly discard and immediately close if clear()/destroy()/evict()/replace occurred mid-decode!
@@ -563,12 +589,16 @@ export class StitchBitmapCache {
             return null
           }
           const current = this.entries.get(frame.id)
-          if (current && !current.evicted) {
+          if (current && !current.evicted && (!current.blob || current.blob === targetBlob)) {
             this.safeCloseBitmap(bmp)
             return current
           }
+          if (current && !current.evicted) {
+            this.evict(frame.id)
+          }
           const created: CachedBitmapEntry = {
             frameId: frame.id,
+            blob: targetBlob,
             bitmap: bmp,
             byteSize,
             pinCount: 0,
@@ -580,16 +610,16 @@ export class StitchBitmapCache {
           return created
         })
         .catch((err) => {
-          if (this.inflight.get(frame.id) === createdPromise) {
+          if (this.inflight.get(frame.id)?.promise === createdPromise) {
             this.inflight.delete(frame.id)
           }
           throw err
         })
-      pending = createdPromise
-      this.inflight.set(frame.id, pending)
+      pendingEntry = { blob: targetBlob, promise: createdPromise }
+      this.inflight.set(frame.id, pendingEntry)
     }
 
-    const resolved = await pending
+    const resolved = await pendingEntry.promise
     if (this.destroyed) {
       if (forExport) {
         throw new DOMException("拼图渲染已取消", "AbortError")
@@ -608,7 +638,11 @@ export class StitchBitmapCache {
       }
       return { source: this.getEmptyFallbackSource(), dispose: () => {} }
     }
-    if (!resolved || resolved.evicted) {
+    if (
+      !resolved ||
+      resolved.evicted ||
+      (resolved.blob && resolved.blob !== targetBlob)
+    ) {
       return decodeFrameBlob(frame)
     }
 
@@ -635,7 +669,8 @@ export class StitchBitmapCache {
     subtitleStyle: SubtitleRenderStyle
   ): CanvasImageSource | null {
     const key = `${frame.id}|${frame.width}x${frame.height}|${subtitleStyle}|${frame.subtitleText}`
-    if (this.burnedKey === key && this.burnedCanvas) {
+    const frameBlob = frame.blob ?? null
+    if (this.burnedKey === key && this.burnedBlob === frameBlob && this.burnedCanvas) {
       return this.burnedCanvas
     }
 
@@ -671,6 +706,7 @@ export class StitchBitmapCache {
     this.burnedCanvas = canvas
     this.burnedKey = key
     this.burnedFrameId = frame.id
+    this.burnedBlob = frameBlob
     return canvas
   }
 }

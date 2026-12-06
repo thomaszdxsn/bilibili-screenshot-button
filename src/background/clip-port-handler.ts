@@ -20,6 +20,284 @@ const CHECK_PERM_TIMEOUT_MS = 3_000
 const DELEGATE_ACK_TIMEOUT_MS = 45_000
 const MAX_STAGE_DIAGNOSTICS = 256
 
+let nextSwOpaqueSeq = 1
+
+/**
+ * Generates an opaque, Service-Worker-owned identifier (`R2-P1-2` & `R2-P2-2`):
+ * - Prevents cross-Port / cross-tab collisions in global `activeDnrLeases` & `activeAbortRegistry`
+ * - Ensures diagnostic ring records NEVER store untrusted client-supplied strings.
+ */
+function allocateSwOpaqueId(prefix: string): string {
+  const seq = nextSwOpaqueSeq++
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${seq}_${crypto.randomUUID().slice(0, 12)}`
+  }
+  return `${prefix}_${seq}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+}
+
+const SAFE_DIAG_CODES: ReadonlySet<string> = new Set([
+  "DUPLICATE_JOB",
+  "INVALID_JOB_ID",
+  PORT_ERROR_GRANT_EXPIRED,
+  PORT_ERROR_DNR_UNAVAILABLE,
+  "DNR_ERROR",
+  "PERMISSION_CHECK_TIMEOUT",
+  "PERMISSION_REQUIRED",
+  "PERMISSION_REVOKED",
+  "INVALID_URL",
+  "INVALID_RANGE",
+  "SIZE_LIMIT_EXCEEDED",
+  "STREAM_TOO_LARGE",
+  "HTTP_FORBIDDEN",
+  "HTTP_RATE_LIMITED",
+  "HTTP_SERVER_ERROR",
+  "HTTP_STATUS_ERROR",
+  "OPAQUE_REDIRECT",
+  "REDIRECT_BLOCKED",
+  "INVALID_CONTENT_RANGE",
+  "SHORT_BODY",
+  "LENGTH_MISMATCH",
+  "TIMEOUT",
+  "NETWORK_ERROR",
+  "ABORTED",
+  "PORT_DISCONNECTED",
+  "FETCH_FAILED",
+  "DELEGATE_FAILED"
+])
+
+function toSafeDiagCode(rawCode: unknown, fallback: string): string {
+  return typeof rawCode === "string" && SAFE_DIAG_CODES.has(rawCode) ? rawCode : fallback
+}
+
+export interface DnrRuleControllerLike {
+  RuleActionType: { MODIFY_HEADERS: chrome.declarativeNetRequest.RuleActionType }
+  HeaderOperation: { SET: chrome.declarativeNetRequest.HeaderOperation }
+  ResourceType: {
+    XMLHTTPREQUEST: chrome.declarativeNetRequest.ResourceType
+    OTHER: chrome.declarativeNetRequest.ResourceType
+  }
+  updateSessionRules?: (options: chrome.declarativeNetRequest.UpdateRuleOptions) => Promise<void>
+}
+
+export interface DnrLeaseManagerDeps {
+  ruleId: number
+  runtimeId: string
+  timeoutMs?: number
+  getDnrApi: () => DnrRuleControllerLike | undefined
+  onErrorLog?: (err: unknown) => void
+}
+
+export interface DnrLeaseManager {
+  acquireDnrLease: (leaseId: string) => Promise<void>
+  releaseDnrLease: (leaseId: string) => Promise<void>
+  clearIdleRuleOnBoot: () => Promise<void>
+  resetUnavailableFlag: () => void
+  revokeAllLeasesAndClearRule: (abortRegistry: Map<string, AbortController>) => void
+  getState: () => {
+    activeLeaseCount: number
+    dnrInstalled: boolean
+    dnrSessionRuleUnavailable: boolean
+  }
+}
+
+/**
+ * Lease-based `declarativeNetRequest` session rule coordinator (`R2-P2-1`):
+ * - Decouples the fast `1500ms` caller fallback deadline from Chrome's native `updateSessionRules`
+ *   execution queue.
+ * - If `updateSessionRules({ addRules })` resolves AFTER timing out (or after all leases have
+ *   already been released/revoked), immediately removes `ruleId` so orphan session rules NEVER persist!
+ */
+export function createDnrLeaseManager(deps: DnrLeaseManagerDeps): DnrLeaseManager {
+  const timeoutMs = deps.timeoutMs ?? 1_500
+  const activeDnrLeases = new Set<string>()
+  let dnrInstalled = false
+  let dnrSessionRuleUnavailable = false
+  let nativeChain: Promise<void> = Promise.resolve()
+
+  const enqueueNative = (op: () => Promise<void>): Promise<void> => {
+    const next = nativeChain.then(op, op)
+    nativeChain = next.catch(() => {})
+    return next
+  }
+
+  const withCallerDeadline = <T>(op: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = globalThis.setTimeout(() => {
+        const err = new Error("DNR updateSessionRules timed out") as Error & { code?: string }
+        err.code = PORT_ERROR_DNR_UNAVAILABLE
+        reject(err)
+      }, timeoutMs)
+      op.then(
+        (v) => {
+          globalThis.clearTimeout(timer)
+          resolve(v)
+        },
+        (e) => {
+          globalThis.clearTimeout(timer)
+          reject(e)
+        }
+      )
+    })
+
+  const runNativeRemove = async (): Promise<void> => {
+    const dnr = deps.getDnrApi()
+    if (!dnr?.updateSessionRules) {
+      dnrInstalled = false
+      return
+    }
+    try {
+      await dnr.updateSessionRules({ removeRuleIds: [deps.ruleId] })
+      dnrInstalled = false
+    } catch (err) {
+      deps.onErrorLog?.(err)
+    }
+  }
+
+  const clearIdleRuleOnBoot = async (): Promise<void> => {
+    const dnr = deps.getDnrApi()
+    if (dnrSessionRuleUnavailable || !dnr?.updateSessionRules) {
+      dnrInstalled = false
+      return
+    }
+    try {
+      await withCallerDeadline(
+        enqueueNative(async () => {
+          if (activeDnrLeases.size === 0) {
+            await runNativeRemove()
+          }
+        })
+      )
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
+        dnrSessionRuleUnavailable = true
+        dnrInstalled = false
+      }
+    }
+  }
+
+  const acquireDnrLease = async (leaseId: string): Promise<void> => {
+    const dnr = deps.getDnrApi()
+    if (dnrSessionRuleUnavailable || !dnr?.updateSessionRules) {
+      const unavailableErr = new Error("当前会话按需 Referer 规则不可用") as Error & {
+        code?: string
+      }
+      unavailableErr.code = PORT_ERROR_DNR_UNAVAILABLE
+      throw unavailableErr
+    }
+
+    activeDnrLeases.add(leaseId)
+    if (dnrInstalled) return
+
+    let timedOut = false
+    const nativeAddPromise = enqueueNative(async () => {
+      if (activeDnrLeases.size === 0 || timedOut || dnrSessionRuleUnavailable) {
+        return
+      }
+      const liveDnr = deps.getDnrApi()
+      if (!liveDnr?.updateSessionRules) {
+        throw new Error("declarativeNetRequest unavailable")
+      }
+      await liveDnr.updateSessionRules({
+        removeRuleIds: [deps.ruleId],
+        addRules: [
+          {
+            id: deps.ruleId,
+            priority: 1,
+            action: {
+              type: liveDnr.RuleActionType.MODIFY_HEADERS,
+              requestHeaders: [
+                {
+                  header: "Referer",
+                  operation: liveDnr.HeaderOperation.SET,
+                  value: "https://www.bilibili.com/"
+                }
+              ]
+            },
+            condition: {
+              initiatorDomains: [deps.runtimeId],
+              requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
+              resourceTypes: [
+                liveDnr.ResourceType.XMLHTTPREQUEST,
+                liveDnr.ResourceType.OTHER
+              ]
+            }
+          }
+        ]
+      })
+      dnrInstalled = true
+
+      // R2-P2-1: Reconcile late completion! If our 1500ms deadline already tripped (`timedOut`) or
+      // all leases were released/revoked while `updateSessionRules` was pending in Chrome,
+      // immediately remove the rule so rule 9101 NEVER leaks as an orphan session rule!
+      if (timedOut || dnrSessionRuleUnavailable || activeDnrLeases.size === 0) {
+        dnrInstalled = false
+        await liveDnr.updateSessionRules({ removeRuleIds: [deps.ruleId] }).catch(() => {})
+      }
+    })
+
+    try {
+      await withCallerDeadline(nativeAddPromise)
+    } catch (err) {
+      activeDnrLeases.delete(leaseId)
+      if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
+        timedOut = true
+        dnrSessionRuleUnavailable = true
+        throw err
+      }
+      throw new Error(
+        err instanceof Error ? `安装防盗链规则失败：${err.message}` : "安装防盗链规则失败"
+      )
+    }
+  }
+
+  const releaseDnrLease = async (leaseId: string): Promise<void> => {
+    activeDnrLeases.delete(leaseId)
+    if (activeDnrLeases.size > 0 || !dnrInstalled) return
+    try {
+      await withCallerDeadline(
+        enqueueNative(async () => {
+          if (activeDnrLeases.size === 0 && dnrInstalled) {
+            await runNativeRemove()
+          }
+        })
+      )
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
+        dnrSessionRuleUnavailable = true
+        dnrInstalled = false
+      }
+    }
+  }
+
+  const revokeAllLeasesAndClearRule = (abortRegistry: Map<string, AbortController>): void => {
+    for (const ctrl of abortRegistry.values()) {
+      ctrl.abort()
+    }
+    abortRegistry.clear()
+    activeDnrLeases.clear()
+    void enqueueNative(async () => {
+      if (activeDnrLeases.size === 0) {
+        await runNativeRemove()
+      }
+    })
+  }
+
+  return {
+    acquireDnrLease,
+    releaseDnrLease,
+    clearIdleRuleOnBoot,
+    resetUnavailableFlag: () => {
+      dnrSessionRuleUnavailable = false
+    },
+    revokeAllLeasesAndClearRule,
+    getState: () => ({
+      activeLeaseCount: activeDnrLeases.size,
+      dnrInstalled,
+      dnrSessionRuleUnavailable
+    })
+  }
+}
+
 export type ClipPortStageName =
   | "START_JOB"
   | "resolveGrant"
@@ -144,6 +422,7 @@ export interface ClipPortHandlerInspection {
 
 interface ActiveJobState {
   jobId: string
+  diagJobId: string
   allowedUrls: Set<string>
   totalBytes: number
 }
@@ -156,9 +435,14 @@ interface StartJobFailure {
 interface DelegatedSettlementMsg {
   ok: boolean
   byteLength?: number
-  cdnHost?: string
+  candidateIndex?: number
   code?: string
-  error?: string
+}
+
+interface ActiveRequestEntry {
+  controller: AbortController
+  leaseId: string
+  cancelledByClient: boolean
 }
 
 /**
@@ -178,7 +462,7 @@ export function attachClipFetchPortHandler(
   port: MinimalPort,
   deps: ClipPortHandlerDeps
 ): ClipPortHandlerInspection {
-  const activeRequests = new Map<string, { controller: AbortController; leaseId: string }>()
+  const activeRequests = new Map<string, ActiveRequestEntry>()
   const pendingDelegated = new Map<string, (settlement: DelegatedSettlementMsg) => void>()
   let activeJob: ActiveJobState | null = null
   let startJobPending: Promise<void> | null = null
@@ -197,7 +481,7 @@ export function attachClipFetchPortHandler(
   port.onDisconnect.addListener(() => {
     portDisconnected = true
     for (const settle of pendingDelegated.values()) {
-      settle({ ok: false, code: "PORT_DISCONNECTED", error: "Port disconnected" })
+      settle({ ok: false, code: "PORT_DISCONNECTED" })
     }
     pendingDelegated.clear()
     for (const { controller, leaseId } of activeRequests.values()) {
@@ -213,10 +497,11 @@ export function attachClipFetchPortHandler(
 
     if (msg.type === "START_JOB") {
       const startAt = nowPerfMs()
+      const diagJobId = activeJob?.diagJobId ?? allocateSwOpaqueId("sjob")
       if (activeJob !== null || startJobPending !== null) {
         recordStageDiagnostic(
           {
-            jobId: activeJob?.jobId ?? "",
+            jobId: diagJobId,
             requestId: "",
             stage: "START_JOB",
             status: "error",
@@ -237,7 +522,7 @@ export function attachClipFetchPortHandler(
         startJobFailure = { error: "无效的任务 ID" }
         recordStageDiagnostic(
           {
-            jobId: "",
+            jobId: diagJobId,
             requestId: "",
             stage: "START_JOB",
             status: "error",
@@ -258,7 +543,7 @@ export function attachClipFetchPortHandler(
         }
         recordStageDiagnostic(
           {
-            jobId,
+            jobId: diagJobId,
             requestId: "",
             stage: "START_JOB",
             status: "error",
@@ -278,7 +563,7 @@ export function attachClipFetchPortHandler(
 
       recordStageDiagnostic(
         {
-          jobId,
+          jobId: diagJobId,
           requestId: "",
           stage: "START_JOB",
           status: "ok",
@@ -297,7 +582,7 @@ export function attachClipFetchPortHandler(
           }
           recordStageDiagnostic(
             {
-              jobId,
+              jobId: diagJobId,
               requestId: "",
               stage: "resolveGrant",
               status: "error",
@@ -328,7 +613,7 @@ export function attachClipFetchPortHandler(
           }
           recordStageDiagnostic(
             {
-              jobId,
+              jobId: diagJobId,
               requestId: "",
               stage: "resolveGrant",
               status: "error",
@@ -347,10 +632,10 @@ export function attachClipFetchPortHandler(
         }
 
         startJobFailure = null
-        activeJob = { jobId, allowedUrls, totalBytes: 0 }
+        activeJob = { jobId, diagJobId, allowedUrls, totalBytes: 0 }
         recordStageDiagnostic(
           {
-            jobId,
+            jobId: diagJobId,
             requestId: "",
             stage: "resolveGrant",
             status: "ok",
@@ -380,17 +665,17 @@ export function attachClipFetchPortHandler(
           })
           .catch((err) => {
             if (portDisconnected) return
-            const code =
-              typeof (err as { code?: unknown } | null)?.code === "string"
-                ? ((err as { code: string }).code)
-                : PORT_ERROR_GRANT_EXPIRED
+            const code = toSafeDiagCode(
+              (err as { code?: unknown } | null)?.code,
+              PORT_ERROR_GRANT_EXPIRED
+            )
             startJobFailure = {
               code,
               error: err instanceof Error ? err.message : "后台核验凭证恢复失败，请重新核验当前页面"
             }
             recordStageDiagnostic(
               {
-                jobId,
+                jobId: diagJobId,
                 requestId: "",
                 stage: "resolveGrant",
                 status: "error",
@@ -422,24 +707,27 @@ export function attachClipFetchPortHandler(
       waiter({
         ok: msg.ok === true,
         byteLength: typeof msg.byteLength === "number" ? msg.byteLength : undefined,
-        cdnHost: typeof msg.cdnHost === "string" ? msg.cdnHost.slice(0, 128) : undefined,
-        code: typeof msg.code === "string" ? msg.code : undefined,
-        error: typeof msg.error === "string" ? msg.error : undefined
+        candidateIndex:
+          typeof msg.candidateIndex === "number" && Number.isSafeInteger(msg.candidateIndex)
+            ? msg.candidateIndex
+            : undefined,
+        code: typeof msg.code === "string" ? msg.code : undefined
       })
       return
     }
 
     if (msg.type === "CANCEL" && typeof msg.requestId === "string") {
-      const delegatedWaiter = pendingDelegated.get(msg.requestId)
-      if (delegatedWaiter) {
-        pendingDelegated.delete(msg.requestId)
-        delegatedWaiter({ ok: false, code: "ABORTED", error: "Cancelled" })
-      }
       const entry = activeRequests.get(msg.requestId)
       if (entry) {
+        entry.cancelledByClient = true
         entry.controller.abort()
         activeRequests.delete(msg.requestId)
         deps.unregisterActiveAbort(entry.leaseId)
+      }
+      const delegatedWaiter = pendingDelegated.get(msg.requestId)
+      if (delegatedWaiter) {
+        pendingDelegated.delete(msg.requestId)
+        delegatedWaiter({ ok: false, code: "ABORTED" })
       }
       return
     }
@@ -537,41 +825,98 @@ export function attachClipFetchPortHandler(
         }
         activeJob.totalBytes += rangeCheck.requestedLength
         const jobRef = activeJob
+        const diagJobId = jobRef.diagJobId
+        const diagReqId = allocateSwOpaqueId("sreq")
 
         const userAbortCtrl = new AbortController()
-        const leaseId = `${activeJob.jobId}:${requestId}`
-        activeRequests.set(requestId, { controller: userAbortCtrl, leaseId })
+        // R2-P1-2: Lease/abort identity MUST be generated strictly inside SW so client-controlled
+        // jobId/requestId values can NEVER collide across tabs or Ports!
+        const leaseId = allocateSwOpaqueId("lease")
+        const reqEntry: ActiveRequestEntry = {
+          controller: userAbortCtrl,
+          leaseId,
+          cancelledByClient: false
+        }
+        activeRequests.set(requestId, reqEntry)
         deps.registerActiveAbort(leaseId, userAbortCtrl)
 
+        let acquiredLease = false
+        let delivered = false
+        let delegatedDispatched = false
+        let terminalSent = false
+
+        const sendRevokedTerminalIfNeeded = () => {
+          if (
+            terminalSent ||
+            portDisconnected ||
+            reqEntry.cancelledByClient ||
+            delegatedDispatched ||
+            !userAbortCtrl.signal.aborted
+          ) {
+            return
+          }
+          terminalSent = true
+          safePost({
+            type: "ERROR",
+            requestId,
+            code: "PERMISSION_REVOKED",
+            error: "扩展权限已变更或已撤销，已中止切片拉取"
+          })
+        }
+
         const runAuthorizedDelegatedFetch = async (): Promise<void> => {
+          // R2-P1-2: Re-verify abort/disconnect immediately before registering waiter or delegating!
+          if (userAbortCtrl.signal.aborted || portDisconnected) {
+            sendRevokedTerminalIfNeeded()
+            return
+          }
+
           const delegateAt = nowPerfMs()
           const onRevokeAbort = () => {
             safePost({ type: "ABORT_DELEGATED", requestId })
             const waiter = pendingDelegated.get(requestId)
             if (waiter) {
               pendingDelegated.delete(requestId)
-              waiter({ ok: false, code: "ABORTED", error: "Aborted" })
+              waiter({ ok: false, code: "ABORTED" })
             }
           }
+
+          let timerHandle: ReturnType<typeof setTimeout> | null = null
+          const settlementPromise = new Promise<DelegatedSettlementMsg>((resolve) => {
+            timerHandle = globalThis.setTimeout(() => {
+              pendingDelegated.delete(requestId)
+              resolve({
+                ok: false,
+                code: "TIMEOUT"
+              })
+            }, DELEGATE_ACK_TIMEOUT_MS)
+
+            pendingDelegated.set(requestId, (res) => {
+              if (timerHandle !== null) {
+                globalThis.clearTimeout(timerHandle)
+                timerHandle = null
+              }
+              resolve(res)
+            })
+          })
+
           userAbortCtrl.signal.addEventListener("abort", onRevokeAbort, { once: true })
 
           try {
-            const settlementPromise = new Promise<DelegatedSettlementMsg>((resolve) => {
-              const timer = globalThis.setTimeout(() => {
-                pendingDelegated.delete(requestId)
-                resolve({
-                  ok: false,
-                  code: "TIMEOUT",
-                  error: "受控分片拉取确认超时"
-                })
-              }, DELEGATE_ACK_TIMEOUT_MS)
+            if (userAbortCtrl.signal.aborted || portDisconnected) {
+              if (timerHandle !== null) {
+                globalThis.clearTimeout(timerHandle)
+                timerHandle = null
+              }
+              pendingDelegated.delete(requestId)
+              sendRevokedTerminalIfNeeded()
+              return
+            }
 
-              pendingDelegated.set(requestId, (res) => {
-                globalThis.clearTimeout(timer)
-                resolve(res)
-              })
-            })
-
+            // R2-P1-1: Once `DELEGATE_FETCH` is dispatched to content, the full approved
+            // `rangeCheck.requestedLength` is permanently charged against `jobRef.totalBytes` —
+            // NEVER refunded on content-reported failure, short read, cancel, or disconnect!
+            delegatedDispatched = true
             safePost({
               type: "DELEGATE_FETCH",
               requestId,
@@ -591,60 +936,67 @@ export function attachClipFetchPortHandler(
               (settlement.byteLength === rangeCheck.requestedLength ||
                 (allowEofShortening && settlement.byteLength <= rangeCheck.requestedLength))
 
+            // R2-P2-2: Derive `cdnHost` strictly in SW from SW-verified `candidateUrls`!
+            const safeIdx =
+              typeof settlement.candidateIndex === "number" &&
+              settlement.candidateIndex >= 0 &&
+              settlement.candidateIndex < candidateUrls.length
+                ? settlement.candidateIndex
+                : 0
+            const swVerifiedHost = extractSafeCdnHost(candidateUrls[safeIdx] ?? candidateUrls[0])
+
             if (settlement.ok && validLen) {
               const actualLen = settlement.byteLength!
-              if (actualLen < rangeCheck.requestedLength) {
-                jobRef.totalBytes = Math.max(
-                  0,
-                  jobRef.totalBytes - (rangeCheck.requestedLength - actualLen)
-                )
-              }
               const elapsed = nowPerfMs() - delegateAt
               recordStageDiagnostic(
                 {
-                  jobId: jobRef.jobId,
-                  requestId,
+                  jobId: diagJobId,
+                  requestId: diagReqId,
                   stage: "fetchValidatedCdnRange",
                   status: "delegated",
                   elapsedMs: elapsed,
                   byteLength: actualLen,
-                  cdnHost: settlement.cdnHost ?? extractSafeCdnHost(candidateUrls[0])
+                  cdnHost: swVerifiedHost
                 },
                 deps.onStageDiagnostic
               )
               recordStageDiagnostic(
                 {
-                  jobId: jobRef.jobId,
-                  requestId,
+                  jobId: diagJobId,
+                  requestId: diagReqId,
                   stage: "CHUNK_DONE",
                   status: "delegated",
                   elapsedMs: 0,
-                  byteLength: actualLen
+                  byteLength: actualLen,
+                  cdnHost: swVerifiedHost
                 },
                 deps.onStageDiagnostic
               )
               delivered = true
+              terminalSent = true
               return
             }
 
             recordStageDiagnostic(
               {
-                jobId: jobRef.jobId,
-                requestId,
+                jobId: diagJobId,
+                requestId: diagReqId,
                 stage: "fetchValidatedCdnRange",
                 status: "error",
                 elapsedMs: nowPerfMs() - delegateAt,
-                code: settlement.code ?? "DELEGATE_FAILED"
+                code: toSafeDiagCode(settlement.code, "DELEGATE_FAILED"),
+                cdnHost: swVerifiedHost
               },
               deps.onStageDiagnostic
             )
           } finally {
+            if (timerHandle !== null) {
+              globalThis.clearTimeout(timerHandle)
+              timerHandle = null
+            }
             userAbortCtrl.signal.removeEventListener("abort", onRevokeAbort)
           }
         }
-
-        let acquiredLease = false
-        let delivered = false
 
         void (async () => {
           try {
@@ -654,12 +1006,15 @@ export function attachClipFetchPortHandler(
               "PERMISSION_CHECK_TIMEOUT",
               "检查 CDN 按需访问权限超时"
             )
+            if (userAbortCtrl.signal.aborted || portDisconnected) {
+              sendRevokedTerminalIfNeeded()
+              return
+            }
             if (!granted) {
               const permErr = new Error("缺少 CDN 按需访问权限") as Error & { code?: string }
               permErr.code = "PERMISSION_REQUIRED"
               throw permErr
             }
-            if (userAbortCtrl.signal.aborted || portDisconnected) return
 
             const dnrAt = nowPerfMs()
             let shouldDelegate = false
@@ -668,8 +1023,8 @@ export function attachClipFetchPortHandler(
               acquiredLease = true
               recordStageDiagnostic(
                 {
-                  jobId: jobRef.jobId,
-                  requestId,
+                  jobId: diagJobId,
+                  requestId: diagReqId,
                   stage: "acquireDnrLease",
                   status: "ok",
                   elapsedMs: nowPerfMs() - dnrAt
@@ -685,8 +1040,8 @@ export function attachClipFetchPortHandler(
                 shouldDelegate = true
                 recordStageDiagnostic(
                   {
-                    jobId: jobRef.jobId,
-                    requestId,
+                    jobId: diagJobId,
+                    requestId: diagReqId,
                     stage: "acquireDnrLease",
                     status: "delegated",
                     elapsedMs: nowPerfMs() - dnrAt,
@@ -697,12 +1052,12 @@ export function attachClipFetchPortHandler(
               } else {
                 recordStageDiagnostic(
                   {
-                    jobId: jobRef.jobId,
-                    requestId,
+                    jobId: diagJobId,
+                    requestId: diagReqId,
                     stage: "acquireDnrLease",
                     status: "error",
                     elapsedMs: nowPerfMs() - dnrAt,
-                    code: dnrCode ?? "DNR_ERROR"
+                    code: toSafeDiagCode(dnrCode, "DNR_ERROR")
                   },
                   deps.onStageDiagnostic
                 )
@@ -710,7 +1065,10 @@ export function attachClipFetchPortHandler(
               }
             }
 
-            if (userAbortCtrl.signal.aborted || portDisconnected) return
+            if (userAbortCtrl.signal.aborted || portDisconnected) {
+              sendRevokedTerminalIfNeeded()
+              return
+            }
 
             if (shouldDelegate) {
               await runAuthorizedDelegatedFetch()
@@ -726,7 +1084,10 @@ export function attachClipFetchPortHandler(
             const fetchAt = nowPerfMs()
 
             for (let i = 0; i < candidateUrls.length; i++) {
-              if (userAbortCtrl.signal.aborted || portDisconnected) return
+              if (userAbortCtrl.signal.aborted || portDisconnected) {
+                sendRevokedTerminalIfNeeded()
+                return
+              }
               const tryUrl = candidateUrls[i]
               try {
                 buffer = await fetchValidatedCdnRange(
@@ -745,7 +1106,10 @@ export function attachClipFetchPortHandler(
                 break
               } catch (err) {
                 lastErr = err
-                if (userAbortCtrl.signal.aborted || portDisconnected) return
+                if (userAbortCtrl.signal.aborted || portDisconnected) {
+                  sendRevokedTerminalIfNeeded()
+                  return
+                }
                 const code = err instanceof CdnGuardError ? err.code : undefined
                 if (code !== "HTTP_FORBIDDEN") {
                   allForbidden = false
@@ -771,15 +1135,22 @@ export function attachClipFetchPortHandler(
                   acquiredLease = false
                   await deps.releaseDnrLease(leaseId)
                 }
+                // R2-P1-2: Re-check abort/disconnect immediately after `await releaseDnrLease`!
+                if (userAbortCtrl.signal.aborted || portDisconnected) {
+                  sendRevokedTerminalIfNeeded()
+                  return
+                }
                 await runAuthorizedDelegatedFetch()
                 return
               }
               const failCode =
-                lastErr instanceof CdnGuardError ? lastErr.code : "FETCH_FAILED"
+                lastErr instanceof CdnGuardError
+                  ? toSafeDiagCode(lastErr.code, "FETCH_FAILED")
+                  : "FETCH_FAILED"
               recordStageDiagnostic(
                 {
-                  jobId: jobRef.jobId,
-                  requestId,
+                  jobId: diagJobId,
+                  requestId: diagReqId,
                   stage: "fetchValidatedCdnRange",
                   status: "error",
                   elapsedMs: nowPerfMs() - fetchAt,
@@ -793,8 +1164,8 @@ export function attachClipFetchPortHandler(
 
             recordStageDiagnostic(
               {
-                jobId: jobRef.jobId,
-                requestId,
+                jobId: diagJobId,
+                requestId: diagReqId,
                 stage: "fetchValidatedCdnRange",
                 status: "ok",
                 elapsedMs: nowPerfMs() - fetchAt,
@@ -806,11 +1177,17 @@ export function attachClipFetchPortHandler(
 
             const chunkAt = nowPerfMs()
             for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
-              if (userAbortCtrl.signal.aborted || portDisconnected) return
+              if (userAbortCtrl.signal.aborted || portDisconnected) {
+                sendRevokedTerminalIfNeeded()
+                return
+              }
               if (offset > 0) {
                 // True macrotask yield between 1 MiB frames so Port CANCEL/disconnect callbacks interleave cleanly
                 await yieldMacrotask()
-                if (userAbortCtrl.signal.aborted || portDisconnected) return
+                if (userAbortCtrl.signal.aborted || portDisconnected) {
+                  sendRevokedTerminalIfNeeded()
+                  return
+                }
               }
               const slice = buffer.subarray(
                 offset,
@@ -831,10 +1208,11 @@ export function attachClipFetchPortHandler(
                 )
               }
               delivered = true
+              terminalSent = true
               recordStageDiagnostic(
                 {
-                  jobId: jobRef.jobId,
-                  requestId,
+                  jobId: diagJobId,
+                  requestId: diagReqId,
                   stage: "CHUNK_DONE",
                   status: "ok",
                   elapsedMs: nowPerfMs() - chunkAt,
@@ -850,9 +1228,12 @@ export function attachClipFetchPortHandler(
                 ...(usedCandidateIdx > 0 ? { failoverOccurred: true } : {}),
                 ...(sawRateLimitOrFlake ? { throttled: true } : {})
               })
+            } else {
+              sendRevokedTerminalIfNeeded()
             }
           } catch (err) {
             if (userAbortCtrl.signal.aborted || portDisconnected) {
+              sendRevokedTerminalIfNeeded()
               return
             }
             const errCode =
@@ -861,6 +1242,7 @@ export function attachClipFetchPortHandler(
                 : typeof (err as { code?: unknown } | null)?.code === "string"
                   ? ((err as { code: string }).code)
                   : undefined
+            terminalSent = true
             safePost({
               type: "ERROR",
               requestId,
@@ -868,7 +1250,9 @@ export function attachClipFetchPortHandler(
               error: err instanceof Error ? err.message : "拉取分片失败"
             })
           } finally {
-            if (!delivered) {
+            // R2-P1-1: Refund ONLY when SW itself performed the fetch and did not deliver;
+            // once `delegatedDispatched === true`, quota is NEVER refunded!
+            if (!delivered && !delegatedDispatched) {
               jobRef.totalBytes = Math.max(0, jobRef.totalBytes - rangeCheck.requestedLength)
             }
             pendingDelegated.delete(requestId)

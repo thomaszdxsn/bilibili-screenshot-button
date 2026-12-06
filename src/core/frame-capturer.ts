@@ -495,9 +495,19 @@ export function captureVideoFrameSnapshot(
   const subtitleStyle = options.subtitleStyle ?? "outline"
 
   if (canUseNativeOffscreenCapture() && typeof createImageBitmap === "function") {
-    let bitmapTaken = false
+    let bitmapTakeStarted = false
+    let bitmapTakeCompleted = false
     let disposed = false
     let resolvedRetainedBitmap: ImageBitmap | null = null
+
+    const safeCloseBitmap = (candidate: ImageBitmap | null | undefined): void => {
+      if (!candidate) return
+      try {
+        candidate.close()
+      } catch {
+        // ignore already-detached or closed bitmap
+      }
+    }
 
     // Kick off non-blocking GPU frame grab synchronously inside user gesture (<0.3ms on main thread!)
     let rawFrameBmpPromise: Promise<ImageBitmap> | null = null
@@ -519,102 +529,111 @@ export function captureVideoFrameSnapshot(
             subtitleStyle,
             subtitleRoot
           })
+          let clonedFallbackBmp: ImageBitmap | null = null
           try {
-            if (options.retainBitmap && !disposed) {
-              resolvedRetainedBitmap = await createImageBitmap(fallback.canvas).catch(
+            if (options.retainBitmap && !disposed && !bitmapTakeCompleted) {
+              clonedFallbackBmp = await createImageBitmap(fallback.canvas).catch(
                 () => null
               )
+              if (disposed || bitmapTakeCompleted) {
+                safeCloseBitmap(clonedFallbackBmp)
+                clonedFallbackBmp = null
+              }
             }
-            return await canvasToBlob(fallback.canvas, format, jpegQualityPct)
+            const blob = await canvasToBlob(fallback.canvas, format, jpegQualityPct)
+            if (clonedFallbackBmp) {
+              if (options.retainBitmap && !disposed && !bitmapTakeCompleted) {
+                resolvedRetainedBitmap = clonedFallbackBmp
+                clonedFallbackBmp = null
+              } else {
+                safeCloseBitmap(clonedFallbackBmp)
+                clonedFallbackBmp = null
+              }
+            }
+            return blob
           } finally {
+            safeCloseBitmap(clonedFallbackBmp)
             fallback.canvas.width = 0
             fallback.canvas.height = 0
           }
         }
 
-        // Fast path A: Verified CSP-safe Worker thread encoding (0ms main-thread canvas/zlib work!).
-        // CRITICAL (P1-4): Always transfer a cloned `workerBmp` handle while keeping `bmp` (the exact
-        // click-instant GPU frame!) alive & undetached until Worker succeeds, so any post-PONG Worker
-        // error/crash/timeout encodes the EXACT same `bmp` frame on main-thread OffscreenCanvas — NEVER
-        // re-reading a later `<video>` frame mismatched with `currentTimeSec` / `detectedSubtitle`!
-        const workerHandle = await getVerifiedEncodeWorker()
-        if (workerHandle) {
-          let workerBmp: ImageBitmap | null = null
-          try {
-            workerBmp = await createImageBitmap(bmp)
-          } catch {
-            workerBmp = null
-          }
-          if (workerBmp) {
-            try {
-              const blob = await workerHandle.encodeTransferredBitmap(
-                workerBmp,
-                mimeType,
-                quality,
-                subtitleToBurn,
-                subtitleStyle
-              )
-              if (options.retainBitmap && !disposed) {
-                resolvedRetainedBitmap = bmp
-              } else {
-                try {
-                  bmp.close()
-                } catch {
-                  // ignore
-                }
-              }
-              return blob
-            } catch {
-              // Ensure `workerBmp` is closed if `postMessage` threw before detaching it;
-              // `bmp` itself remains live & undetached and falls straight through to Fast path B!
-              try {
-                workerBmp.close()
-              } catch {
-                // ignore detached ImageBitmap
-              }
-            }
-          }
-        }
-
-        // Fast path B: Main-thread OffscreenCanvas + background convertToBlob
-        // (used when CSP blocks Blob Worker OR when Worker fails after PONG — draws exact `bmp`!)
-        const offscreen = new OffscreenCanvas(width, height)
-        let retainedOwnershipTransferred = false
+        // Unified ownership guard (`R2-P2-4`): guarantees `bmp.close()` executes even if
+        // `getVerifiedEncodeWorker()`, `new OffscreenCanvas(width, height)`, `getContext("2d")`,
+        // or `canvasToBlob(...)` throws, or if `disposeBitmap()` races with async completion!
+        let bmpTransferredToRetained = false
         try {
-          const octx = offscreen.getContext("2d")
-          if (!octx) {
-            throw new Error("无法创建离屏绘图上下文")
-          }
-          octx.drawImage(bmp, 0, 0, width, height)
-          if (subtitleToBurn) {
-            drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
-          }
-          if (options.retainBitmap && !disposed) {
-            resolvedRetainedBitmap = bmp
-            retainedOwnershipTransferred = true
-          } else {
-            bmp.close()
-            retainedOwnershipTransferred = true
-          }
-          const blob = await canvasToBlob(offscreen, format, jpegQualityPct)
-          if (disposed && resolvedRetainedBitmap) {
+          // Fast path A: Verified CSP-safe Worker thread encoding (0ms main-thread canvas/zlib work!).
+          // CRITICAL (P1-4): Always transfer a cloned `workerBmp` handle while keeping `bmp` (the exact
+          // click-instant GPU frame!) alive & undetached until Worker succeeds, so any post-PONG Worker
+          // error/crash/timeout encodes the EXACT same `bmp` frame on main-thread OffscreenCanvas — NEVER
+          // re-reading a later `<video>` frame mismatched with `currentTimeSec` / `detectedSubtitle`!
+          const workerHandle = await getVerifiedEncodeWorker()
+          if (workerHandle) {
+            let workerBmp: ImageBitmap | null = null
             try {
-              resolvedRetainedBitmap.close()
+              workerBmp = await createImageBitmap(bmp)
             } catch {
-              // ignore
+              workerBmp = null
             }
-            resolvedRetainedBitmap = null
+            if (workerBmp) {
+              try {
+                const blob = await workerHandle.encodeTransferredBitmap(
+                  workerBmp,
+                  mimeType,
+                  quality,
+                  subtitleToBurn,
+                  subtitleStyle
+                )
+                if (options.retainBitmap && !disposed && !bitmapTakeCompleted) {
+                  resolvedRetainedBitmap = bmp
+                  bmpTransferredToRetained = true
+                }
+                return blob
+              } catch {
+                // Ensure `workerBmp` is closed if `postMessage` threw before detaching it;
+                // `bmp` itself remains live & undetached and falls straight through to Fast path B!
+                safeCloseBitmap(workerBmp)
+              }
+            }
           }
-          return blob
+
+          // Fast path B: Main-thread OffscreenCanvas + background convertToBlob
+          // (used when CSP blocks Blob Worker OR when Worker fails after PONG — draws exact `bmp`!)
+          const offscreen = new OffscreenCanvas(width, height)
+          try {
+            const octx = offscreen.getContext("2d")
+            if (!octx) {
+              throw new Error("无法创建离屏绘图上下文")
+            }
+            octx.drawImage(bmp, 0, 0, width, height)
+            if (subtitleToBurn) {
+              drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
+            }
+            if (!options.retainBitmap || disposed || bitmapTakeCompleted) {
+              // Release raw ImageBitmap before async PNG/JPEG compression when retention is unneeded
+              safeCloseBitmap(bmp)
+              bmpTransferredToRetained = true
+            }
+            const blob = await canvasToBlob(offscreen, format, jpegQualityPct)
+            if (!bmpTransferredToRetained) {
+              if (options.retainBitmap && !disposed && !bitmapTakeCompleted) {
+                resolvedRetainedBitmap = bmp
+                bmpTransferredToRetained = true
+              }
+            }
+            return blob
+          } finally {
+            offscreen.width = 0
+            offscreen.height = 0
+          }
         } finally {
-          offscreen.width = 0
-          offscreen.height = 0
-          if (!retainedOwnershipTransferred) {
-            try {
-              bmp.close()
-            } catch {
-              // ignore
-            }
+          if (!bmpTransferredToRetained) {
+            safeCloseBitmap(bmp)
+          }
+          if ((disposed || bitmapTakeCompleted) && resolvedRetainedBitmap) {
+            safeCloseBitmap(resolvedRetainedBitmap)
+            resolvedRetainedBitmap = null
           }
         }
       })()
@@ -626,9 +645,15 @@ export function captureVideoFrameSnapshot(
         detectedSubtitle,
         blobPromise: encodedTask,
         takeBitmap: async () => {
-          if (bitmapTaken || disposed || !options.retainBitmap) return null
-          bitmapTaken = true
+          if (bitmapTakeStarted || disposed || !options.retainBitmap) return null
+          bitmapTakeStarted = true
           await encodedTask.catch(() => {})
+          bitmapTakeCompleted = true
+          if (disposed) {
+            safeCloseBitmap(resolvedRetainedBitmap)
+            resolvedRetainedBitmap = null
+            return null
+          }
           const bmp = resolvedRetainedBitmap
           resolvedRetainedBitmap = null
           return bmp
@@ -636,11 +661,7 @@ export function captureVideoFrameSnapshot(
         disposeBitmap: () => {
           disposed = true
           if (resolvedRetainedBitmap) {
-            try {
-              resolvedRetainedBitmap.close()
-            } catch {
-              // ignore
-            }
+            safeCloseBitmap(resolvedRetainedBitmap)
             resolvedRetainedBitmap = null
           }
         }

@@ -8,8 +8,8 @@ import {
 } from "../shared/settings"
 import {
   attachClipFetchPortHandler,
-  getClipPortStageDiagnostics,
-  PORT_ERROR_DNR_UNAVAILABLE
+  createDnrLeaseManager,
+  getClipPortStageDiagnostics
 } from "./clip-port-handler"
 import {
   cancelWaiterInFlight,
@@ -49,13 +49,9 @@ async function hasClipPermissions(): Promise<boolean> {
   })
 }
 
-// ---- Lease-based DNR Referer Rule Management ----
+// ---- Lease-based DNR Referer Rule Management (`R2-P1-2` & `R2-P2-1`) ----
 const DNR_RULE_OP_TIMEOUT_MS = 1_500
-const activeDnrLeases = new Set<string>()
 const activeAbortRegistry = new Map<string, AbortController>()
-let dnrInstalled = false
-let dnrSessionRuleUnavailable = false
-let dnrOpQueue: Promise<void> = Promise.resolve()
 
 // Sanitized stage telemetry hook for MV3 integration verification (never stores signed URLs)
 ;(
@@ -64,144 +60,28 @@ let dnrOpQueue: Promise<void> = Promise.resolve()
   }
 ).__bilishotGetClipStageDiagnostics = getClipPortStageDiagnostics
 
-function runDnrSerialized(op: () => Promise<void>): Promise<void> {
-  const next = dnrOpQueue.then(op, op)
-  dnrOpQueue = next.catch(() => {})
-  return next
-}
-
-function withDnrTimeout<T>(op: Promise<T>, timeoutMs = DNR_RULE_OP_TIMEOUT_MS): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = globalThis.setTimeout(() => {
-      const err = new Error("DNR updateSessionRules timed out") as Error & { code?: string }
-      err.code = PORT_ERROR_DNR_UNAVAILABLE
-      reject(err)
-    }, timeoutMs)
-    op.then(
-      (v) => {
-        globalThis.clearTimeout(timer)
-        resolve(v)
-      },
-      (err) => {
-        globalThis.clearTimeout(timer)
-        reject(err)
-      }
-    )
-  })
-}
-
-async function removeDnrSessionRule(): Promise<void> {
-  if (dnrSessionRuleUnavailable || !chrome.declarativeNetRequest?.updateSessionRules) {
-    dnrInstalled = false
-    return
-  }
-  try {
-    await withDnrTimeout(
-      chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [DNR_REFERER_RULE_ID]
-      })
-    )
-    dnrInstalled = false
-  } catch (err) {
-    if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
-      dnrSessionRuleUnavailable = true
-      dnrInstalled = false
-      return
-    }
+const dnrLeaseManager = createDnrLeaseManager({
+  ruleId: DNR_REFERER_RULE_ID,
+  runtimeId: chrome.runtime.id,
+  timeoutMs: DNR_RULE_OP_TIMEOUT_MS,
+  getDnrApi: () => chrome.declarativeNetRequest,
+  onErrorLog: (err) => {
     console.error("[BiliShot] Failed to remove DNR session rule:", err)
-  }
-}
-
-void runDnrSerialized(async () => {
-  if (activeDnrLeases.size === 0) {
-    await removeDnrSessionRule()
   }
 })
 
-async function acquireDnrLease(leaseId: string): Promise<void> {
-  return runDnrSerialized(async () => {
-    if (dnrSessionRuleUnavailable || !chrome.declarativeNetRequest?.updateSessionRules) {
-      const unavailableErr = new Error("当前会话按需 Referer 规则不可用") as Error & {
-        code?: string
-      }
-      unavailableErr.code = PORT_ERROR_DNR_UNAVAILABLE
-      throw unavailableErr
-    }
-    activeDnrLeases.add(leaseId)
-    if (dnrInstalled) return
-    try {
-      await withDnrTimeout(
-        chrome.declarativeNetRequest.updateSessionRules({
-          removeRuleIds: [DNR_REFERER_RULE_ID],
-          addRules: [
-            {
-              id: DNR_REFERER_RULE_ID,
-              priority: 1,
-              action: {
-                type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
-                requestHeaders: [
-                  {
-                    header: "Referer",
-                    operation: chrome.declarativeNetRequest.HeaderOperation.SET,
-                    value: "https://www.bilibili.com/"
-                  }
-                ]
-              },
-              condition: {
-                initiatorDomains: [chrome.runtime.id],
-                requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
-                resourceTypes: [
-                  chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
-                  chrome.declarativeNetRequest.ResourceType.OTHER
-                ]
-              }
-            }
-          ]
-        })
-      )
-      dnrInstalled = true
-    } catch (err) {
-      activeDnrLeases.delete(leaseId)
-      if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
-        dnrSessionRuleUnavailable = true
-        throw err
-      }
-      throw new Error(
-        err instanceof Error ? `安装防盗链规则失败：${err.message}` : "安装防盗链规则失败"
-      )
-    }
-  })
-}
-
-async function releaseDnrLease(leaseId: string): Promise<void> {
-  return runDnrSerialized(async () => {
-    activeDnrLeases.delete(leaseId)
-    if (activeDnrLeases.size > 0 || !dnrInstalled) return
-    await removeDnrSessionRule()
-  })
-}
-
-function revokeAllLeasesAndClearDnr(): void {
-  for (const ctrl of activeAbortRegistry.values()) {
-    ctrl.abort()
-  }
-  activeAbortRegistry.clear()
-  void runDnrSerialized(async () => {
-    activeDnrLeases.clear()
-    await removeDnrSessionRule()
-  })
-}
+void dnrLeaseManager.clearIdleRuleOnBoot()
 
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(() => {
-    dnrSessionRuleUnavailable = false
-    revokeAllLeasesAndClearDnr()
+    dnrLeaseManager.resetUnavailableFlag()
+    dnrLeaseManager.revokeAllLeasesAndClearRule(activeAbortRegistry)
   })
 }
 
 if (chrome.permissions?.onAdded) {
   chrome.permissions.onAdded.addListener(() => {
-    dnrSessionRuleUnavailable = false
+    dnrLeaseManager.resetUnavailableFlag()
   })
 }
 
@@ -508,8 +388,8 @@ chrome.runtime.onConnect.addListener((port) => {
         frameId: port.sender?.frameId,
         url: port.sender?.url
       }),
-    acquireDnrLease,
-    releaseDnrLease,
+    acquireDnrLease: dnrLeaseManager.acquireDnrLease,
+    releaseDnrLease: dnrLeaseManager.releaseDnrLease,
     registerActiveAbort: (leaseId, ctrl) => activeAbortRegistry.set(leaseId, ctrl),
     unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId),
     allowDelegatedFallbackOnForbidden: true

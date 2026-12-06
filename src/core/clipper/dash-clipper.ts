@@ -1,7 +1,6 @@
 import { decodeBase64Into, decodeBase64ToUint8 } from "../../shared/fast-base64"
 import {
   CdnGuardError,
-  extractSafeCdnHost,
   fetchValidatedCdnRange,
   isRetryableCdnGuardCode,
   MAX_JOB_TOTAL_BYTES,
@@ -486,7 +485,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
       requestId,
       ok: true,
       byteLength: buffer.byteLength,
-      cdnHost: extractSafeCdnHost(usedUrl)
+      candidateIndex: usedIdx
     })
     req.resolve(req.targetView ?? buffer)
   }
@@ -495,7 +494,7 @@ class ClipFetchSession implements RangeFetchSessionLike {
     requestId: string
     ok: boolean
     byteLength?: number
-    cdnHost?: string
+    candidateIndex?: number
     code?: string
     error?: string
   }): void {

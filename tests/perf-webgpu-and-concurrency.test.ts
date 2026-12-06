@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest"
 import {
   attachClipFetchPortHandler,
   clearClipPortStageDiagnostics,
+  createDnrLeaseManager,
   getClipPortStageDiagnostics,
   PORT_ERROR_DNR_UNAVAILABLE,
   type MinimalPort
@@ -17,6 +18,7 @@ import {
   CdnGuardError,
   fetchValidatedCdnRange,
   MAX_JOB_TOTAL_BYTES,
+  MAX_SINGLE_RANGE_BYTES,
   readBoundedResponseBody,
   validatePartialContentResponse
 } from "../src/background/range-guard"
@@ -3400,6 +3402,7 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
             setLocaleOverride("en");
             const ctrl = new BiliShotPlayerController();
             await ctrl.init();
+            window.__r2Ctrl = ctrl;
             const stitchCtrl = ctrl.stitchController;
             await stitchCtrl.addCurrentFrame({ silent: true });
             await stitchCtrl.addCurrentFrame({ silent: true });
@@ -3514,31 +3517,175 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
             };
           })()`)
 
-          // === 5) N-2: Resize browser viewport to 520px, 390px, and 295px over 668px min-width #bilibili-player! ===
-          const narrowRightChecks: Array<{ vw: number; capsuleRight: number; badgeRight: number }> = []
-          for (const vw of [520, 390, 295]) {
-            await sendCdp(
-              "Emulation.setDeviceMetricsOverride",
-              { width: vw, height: 640, deviceScaleFactor: 1, mobile: false },
-              sid
-            )
-            const rCheck = await evalInPage<{ capsuleRight: number; badgeRight: number }>(`(async () => {
-              window.dispatchEvent(new Event("resize"));
-              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-              const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
-              const cap = shadow.querySelector('[data-role="stitch-capsule-wrap"]');
-              const capRight = cap ? cap.getBoundingClientRect().right : 0;
-              // Also check collapsed badge
-              const collapseBtn = shadow.querySelector('[data-role="stitch-collapse-btn"]');
-              if (collapseBtn) collapseBtn.click();
-              await new Promise((r) => requestAnimationFrame(() => r()));
-              const badge = shadow.querySelector('[data-role="stitch-compact-badge"]');
-              const badgeRight = badge ? badge.getBoundingClientRect().right : 0;
-              const expandBtn = shadow.querySelector('[data-role="compact-expand-btn"]');
-              if (expandBtn) expandBtn.click();
-              return { capsuleRight: capRight, badgeRight };
+          // === 5) N-2 & R1-N-3 & R2-P2-7: Strict existence, visibility, bounds & zero-button-clipping across 960/520/390/295px in EN & ZH! ===
+          const narrowRightChecks: Array<{
+            locale: "en" | "zh"
+            vw: number
+            capsuleExists: boolean
+            capsuleWidth: number
+            capsuleLeft: number
+            capsuleRight: number
+            capsuleClippedButtons: string[]
+            badgeExists: boolean
+            badgeWidth: number
+            badgeLeft: number
+            badgeRight: number
+            clipBarExists: boolean
+            clipBarWidth: number
+            clipBarLeft: number
+            clipBarRight: number
+            clipBarClippedButtons: string[]
+            dockBtnVisible: boolean
+            closeBtnVisible: boolean
+            saveBtnVisible: boolean
+          }> = []
+          for (const locale of ["en", "zh"] as const) {
+            await evalInPage<void>(`(() => {
+              window.__R2BrowserSuite.setLocaleOverride(${JSON.stringify(locale)});
             })()`)
-            narrowRightChecks.push({ vw, ...rCheck })
+            for (const vw of [960, 520, 390, 295]) {
+              await sendCdp(
+                "Emulation.setDeviceMetricsOverride",
+                { width: vw, height: 640, deviceScaleFactor: 1, mobile: false },
+                sid
+              )
+              const rCheck = await evalInPage<{
+                capsuleExists: boolean
+                capsuleWidth: number
+                capsuleLeft: number
+                capsuleRight: number
+                capsuleClippedButtons: string[]
+                badgeExists: boolean
+                badgeWidth: number
+                badgeLeft: number
+                badgeRight: number
+                clipBarExists: boolean
+                clipBarWidth: number
+                clipBarLeft: number
+                clipBarRight: number
+                clipBarClippedButtons: string[]
+                dockBtnVisible: boolean
+                closeBtnVisible: boolean
+                saveBtnVisible: boolean
+              }>(`(async () => {
+                const { BiliShotPlayerController } = window.__R2BrowserSuite;
+                window.dispatchEvent(new Event("resize"));
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+
+                // Ensure expanded capsule is active first
+                const preExpand = shadow.querySelector('[data-role="compact-expand-btn"]');
+                if (preExpand) {
+                  preExpand.click();
+                  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                }
+
+                const cap = shadow.querySelector('[data-role="stitch-capsule-wrap"]');
+                const shell = shadow.querySelector('[data-role="stitch-capsule-shell"]');
+                const capRect = cap ? cap.getBoundingClientRect() : null;
+                const capCs = cap ? getComputedStyle(cap) : null;
+                const capsuleExists = Boolean(
+                  cap && capCs && capCs.display !== "none" && capCs.visibility !== "hidden"
+                );
+                const capsuleClippedButtons = [];
+                if (shell) {
+                  for (const el of Array.from(shell.querySelectorAll("button, .bs-capsule-title"))) {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === "none" || cs.visibility === "hidden") continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) {
+                      capsuleClippedButtons.push((el.getAttribute("data-role") || el.className) + ":zero-size");
+                    } else if (el.scrollWidth > el.clientWidth + 1) {
+                      capsuleClippedButtons.push(
+                        (el.getAttribute("data-role") || el.className) +
+                          ":" +
+                          el.scrollWidth +
+                          ">" +
+                          el.clientWidth
+                      );
+                    }
+                  }
+                }
+
+                // Check collapsed badge
+                const collapseBtn = shadow.querySelector('[data-role="stitch-collapse-btn"]');
+                if (collapseBtn) collapseBtn.click();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const badge = shadow.querySelector('[data-role="stitch-compact-badge"]');
+                const badgeCs = badge ? getComputedStyle(badge) : null;
+                const badgeRect = badge ? badge.getBoundingClientRect() : null;
+                const badgeExists = Boolean(
+                  badge && badgeCs && badgeCs.display !== "none" && badgeCs.visibility !== "hidden"
+                );
+
+                // Open ClipBar at this viewport width and inspect bounds + controls
+                const ccEl = document.getElementById("cc");
+                ccEl.style.display = "none";
+                ccEl.textContent = "";
+                window.__r2Ctrl.clipController.show();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const bar = shadow.querySelector(".bs-clip-bar");
+                const barCs = bar ? getComputedStyle(bar) : null;
+                const barRect = bar ? bar.getBoundingClientRect() : null;
+                const clipBarExists = Boolean(
+                  bar && barCs && barCs.display !== "none" && barCs.visibility !== "hidden"
+                );
+                const clipBarClippedButtons = [];
+                let dockBtnVisible = false;
+                let closeBtnVisible = false;
+                let saveBtnVisible = false;
+                if (bar) {
+                  for (const btn of Array.from(bar.querySelectorAll("button"))) {
+                    if (btn.hidden) continue;
+                    const cs = getComputedStyle(btn);
+                    if (cs.display === "none" || cs.visibility === "hidden") continue;
+                    const br = btn.getBoundingClientRect();
+                    if (br.width <= 0 || br.height <= 0) {
+                      clipBarClippedButtons.push((btn.dataset.role || btn.textContent || "btn") + ":zero-size");
+                    } else if (btn.scrollWidth > btn.clientWidth + 1) {
+                      clipBarClippedButtons.push(
+                        (btn.dataset.role || btn.textContent || "btn") +
+                          ":" +
+                          btn.scrollWidth +
+                          ">" +
+                          btn.clientWidth
+                      );
+                    }
+                    const inVw = br.left >= 0 && br.right <= window.innerWidth + 0.5 && br.width > 0;
+                    if (btn.dataset.role === "clip-dock-toggle-btn") dockBtnVisible = inVw;
+                    if (btn.dataset.role === "clip-close-btn") closeBtnVisible = inVw;
+                    if (btn.classList.contains("primary")) saveBtnVisible = inVw;
+                  }
+                  const closeClip = bar.querySelector('[data-role="clip-close-btn"]');
+                  if (closeClip) closeClip.click();
+                }
+
+                const expandBtn = shadow.querySelector('[data-role="compact-expand-btn"]');
+                if (expandBtn) expandBtn.click();
+                await new Promise((r) => requestAnimationFrame(() => r()));
+                void BiliShotPlayerController;
+                return {
+                  capsuleExists,
+                  capsuleWidth: capRect ? capRect.width : 0,
+                  capsuleLeft: capRect ? capRect.left : -1,
+                  capsuleRight: capRect ? capRect.right : -1,
+                  capsuleClippedButtons,
+                  badgeExists,
+                  badgeWidth: badgeRect ? badgeRect.width : 0,
+                  badgeLeft: badgeRect ? badgeRect.left : -1,
+                  badgeRight: badgeRect ? badgeRect.right : -1,
+                  clipBarExists,
+                  clipBarWidth: barRect ? barRect.width : 0,
+                  clipBarLeft: barRect ? barRect.left : -1,
+                  clipBarRight: barRect ? barRect.right : -1,
+                  clipBarClippedButtons,
+                  dockBtnVisible,
+                  closeBtnVisible,
+                  saveBtnVisible
+                };
+              })()`)
+              narrowRightChecks.push({ locale, vw, ...rCheck })
+            }
           }
 
           return { part1, narrowRightChecks }
@@ -3560,8 +3707,25 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
       expect(out.part1.clipBadgeOverlapArea).toBe(0)
 
       for (const c of out.narrowRightChecks) {
-        expect(c.capsuleRight).toBeLessThanOrEqual(c.vw)
-        expect(c.badgeRight).toBeLessThanOrEqual(c.vw)
+        expect(c.capsuleExists).toBe(true)
+        expect(c.capsuleWidth).toBeGreaterThan(150)
+        expect(c.capsuleLeft).toBeGreaterThanOrEqual(0)
+        expect(c.capsuleRight).toBeLessThanOrEqual(c.vw + 0.5)
+        expect(c.capsuleClippedButtons).toEqual([])
+
+        expect(c.badgeExists).toBe(true)
+        expect(c.badgeWidth).toBeGreaterThan(100)
+        expect(c.badgeLeft).toBeGreaterThanOrEqual(0)
+        expect(c.badgeRight).toBeLessThanOrEqual(c.vw + 0.5)
+
+        expect(c.clipBarExists).toBe(true)
+        expect(c.clipBarWidth).toBeGreaterThan(170)
+        expect(c.clipBarLeft).toBeGreaterThanOrEqual(0)
+        expect(c.clipBarRight).toBeLessThanOrEqual(c.vw + 0.5)
+        expect(c.clipBarClippedButtons).toEqual([])
+        expect(c.dockBtnVisible).toBe(true)
+        expect(c.closeBtnVisible).toBe(true)
+        expect(c.saveBtnVisible).toBe(true)
       }
     } finally {
       server.close()
@@ -4280,4 +4444,906 @@ describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", 
       rmSync(mediaDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 60_000)
+
+  it("R2-P1-1, R2-P1-2, R2-P2-1 & R2-P2-2: permanent DELEGATE_FETCH byte quota, opaque SW lease isolation + post-await revoke abort, late DNR rule reconciliation, and protocol-enforced sanitized diagnostics", async () => {
+    const createMockPort = () => {
+      const msgListeners = new Set<(m: unknown) => void>()
+      const discListeners = new Set<() => void>()
+      const posted: Array<Record<string, unknown>> = []
+      const port: MinimalPort = {
+        postMessage: (m) => {
+          posted.push(m as Record<string, unknown>)
+        },
+        disconnect: () => {
+          for (const fn of discListeners) fn()
+        },
+        onMessage: {
+          addListener: (fn) => msgListeners.add(fn)
+        },
+        onDisconnect: {
+          addListener: (fn) => discListeners.add(fn)
+        }
+      }
+      return {
+        port,
+        posted,
+        send: (m: Record<string, unknown>) => {
+          for (const fn of msgListeners) fn(m)
+        }
+      }
+    }
+
+    const urlPrimary = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/r2-v.m4s?token=TOP_SECRET_999"
+    const urlBackup = "https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/r2-v.m4s?token=TOP_SECRET_999"
+    const grantRecord = {
+      grantId: "gr_r2",
+      bvid: "BV1r2test",
+      cid: 1,
+      partNumber: 1,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      allowedUrls: new Set([urlPrimary, urlBackup])
+    }
+
+    // === 1) R2-P1-1: Permanent byte accounting once DELEGATE_FETCH is dispatched! ===
+    const pQuota = createMockPort()
+    const ctlQuota = attachClipFetchPortHandler(pQuota.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => grantRecord as never,
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {},
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {},
+      allowDelegatedFallbackOnForbidden: true,
+      fetchImpl: async () => new Response("Forbidden", { status: 403 })
+    })
+
+    pQuota.send({ type: "START_JOB", jobId: "job_q", grantId: "gr_r2" })
+    // 1a) Delegated failure (`ok: false`) -> 100,000 bytes stay permanently charged!
+    pQuota.send({
+      type: "FETCH_RANGE",
+      jobId: "job_q",
+      requestId: "rq1",
+      url: urlPrimary,
+      start: 0,
+      end: 99_999
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(pQuota.posted.some((m) => m.type === "DELEGATE_FETCH" && m.requestId === "rq1")).toBe(true)
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(100_000)
+
+    pQuota.send({
+      type: "DELEGATE_SETTLED",
+      jobId: "job_q",
+      requestId: "rq1",
+      ok: false,
+      code: "NETWORK_ERROR"
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(100_000)
+
+    // 1b) Delegated short-read lie (`byteLength: 1` for 100,000-byte range) -> NO short-read refund!
+    pQuota.send({
+      type: "FETCH_RANGE",
+      jobId: "job_q",
+      requestId: "rq2",
+      url: urlPrimary,
+      start: 100_000,
+      end: 199_999
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(200_000)
+    pQuota.send({
+      type: "DELEGATE_SETTLED",
+      jobId: "job_q",
+      requestId: "rq2",
+      ok: true,
+      byteLength: 1,
+      candidateIndex: 0
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(200_000)
+
+    // 1c) Delegated CANCEL -> NO refund!
+    pQuota.send({
+      type: "FETCH_RANGE",
+      jobId: "job_q",
+      requestId: "rq3",
+      url: urlPrimary,
+      start: 200_000,
+      end: 299_999
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(300_000)
+    pQuota.send({ type: "CANCEL", requestId: "rq3" })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(ctlQuota.getActiveJobTotalBytes()).toBe(300_000)
+
+    // 1d) Exhaust remaining budget with delegated `ok: false` chunks -> next request MUST hit SIZE_LIMIT_EXCEEDED!
+    const bigChunk = MAX_SINGLE_RANGE_BYTES // 4 MiB (max allowed single Range request)
+    let cursor = 300_000
+    let seq = 10
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+    while (ctlQuota.getActiveJobTotalBytes() + bigChunk <= MAX_JOB_TOTAL_BYTES) {
+      const reqId = `rq_fill_${seq++}`
+      pQuota.send({
+        type: "FETCH_RANGE",
+        jobId: "job_q",
+        requestId: reqId,
+        url: urlPrimary,
+        start: cursor,
+        end: cursor + bigChunk - 1
+      })
+      await flushMicrotasks()
+      pQuota.send({
+        type: "DELEGATE_SETTLED",
+        jobId: "job_q",
+        requestId: reqId,
+        ok: false,
+        code: "FETCH_FAILED"
+      })
+      await flushMicrotasks()
+      cursor += bigChunk
+    }
+    const rem = MAX_JOB_TOTAL_BYTES - ctlQuota.getActiveJobTotalBytes()
+    pQuota.send({
+      type: "FETCH_RANGE",
+      jobId: "job_q",
+      requestId: "rq_overflow",
+      url: urlPrimary,
+      start: cursor,
+      end: cursor + rem // 1 byte over MAX_JOB_TOTAL_BYTES!
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(
+      pQuota.posted.some(
+        (m) => m.type === "ERROR" && m.requestId === "rq_overflow" && m.code === "SIZE_LIMIT_EXCEEDED"
+      )
+    ).toBe(true)
+
+    // === 2) R2-P1-2 & R2-P2-1: Cross-Port opaque lease isolation, revoke during releaseDnrLease, and late DNR rule cleanup ===
+    const dnrCalls: Array<chrome.declarativeNetRequest.UpdateRuleOptions> = []
+    let slowAddResolve: (() => void) | null = null
+    const dnrManager = createDnrLeaseManager({
+      ruleId: 9101,
+      runtimeId: "ext_test_id",
+      timeoutMs: 25,
+      getDnrApi: () => ({
+        RuleActionType: { MODIFY_HEADERS: "modifyHeaders" as chrome.declarativeNetRequest.RuleActionType },
+        HeaderOperation: { SET: "set" as chrome.declarativeNetRequest.HeaderOperation },
+        ResourceType: {
+          XMLHTTPREQUEST: "xmlhttprequest" as chrome.declarativeNetRequest.ResourceType,
+          OTHER: "other" as chrome.declarativeNetRequest.ResourceType
+        },
+        updateSessionRules: async (opts) => {
+          dnrCalls.push(opts)
+          if (opts.addRules && slowAddResolve === null && dnrCalls.length === 1) {
+            await new Promise<void>((r) => {
+              slowAddResolve = r
+            })
+          }
+        }
+      })
+    })
+
+    // 2a) R2-P2-1: First acquireDnrLease times out at 25ms, then native addRules resolves late -> immediately removes rule 9101!
+    await expect(dnrManager.acquireDnrLease("lease_late_1")).rejects.toMatchObject({
+      code: PORT_ERROR_DNR_UNAVAILABLE
+    })
+    await dnrManager.releaseDnrLease("lease_late_1")
+    expect(slowAddResolve).not.toBeNull()
+    slowAddResolve!()
+    await new Promise((r) => setTimeout(r, 25))
+    expect(dnrCalls.length).toBeGreaterThanOrEqual(2)
+    expect(dnrCalls[dnrCalls.length - 1]).toEqual({ removeRuleIds: [9101] })
+    expect(dnrManager.getState().dnrInstalled).toBe(false)
+
+    // Reset unavailable flag for live multi-Port isolation test
+    dnrManager.resetUnavailableFlag()
+    const sharedAbortRegistry = new Map<string, AbortController>()
+    let portBFetchAborted = false
+    let releasePortBFetch!: () => void
+
+    const portA = createMockPort()
+    const portB = createMockPort()
+    attachClipFetchPortHandler(portA.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => grantRecord as never,
+      acquireDnrLease: dnrManager.acquireDnrLease,
+      releaseDnrLease: dnrManager.releaseDnrLease,
+      registerActiveAbort: (id, c) => sharedAbortRegistry.set(id, c),
+      unregisterActiveAbort: (id) => sharedAbortRegistry.delete(id),
+      fetchImpl: (_u, init) =>
+        new Promise((_res, rej) => {
+          init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")))
+        })
+    })
+    attachClipFetchPortHandler(portB.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => grantRecord as never,
+      acquireDnrLease: dnrManager.acquireDnrLease,
+      releaseDnrLease: dnrManager.releaseDnrLease,
+      registerActiveAbort: (id, c) => sharedAbortRegistry.set(id, c),
+      unregisterActiveAbort: (id) => sharedAbortRegistry.delete(id),
+      fetchImpl: (_u, init) =>
+        new Promise((res, rej) => {
+          init?.signal?.addEventListener("abort", () => {
+            portBFetchAborted = true
+            rej(new DOMException("aborted", "AbortError"))
+          })
+          releasePortBFetch = () =>
+            res(
+              new Response(new Uint8Array(16).fill(7), {
+                status: 206,
+                headers: { "Content-Range": "bytes 0-15/1000", "Content-Length": "16" }
+              })
+            )
+        })
+    })
+
+    // Both ports send the EXACT same client requestId (`same_req`); globalActiveJobIds blocks duplicate jobId across ports,
+    // and SW-owned opaque `lease_*` IDs guarantee zero cross-Port collision in activeAbortRegistry / activeDnrLeases!
+    portA.send({ type: "START_JOB", jobId: "job_iso_a", grantId: "gr_r2" })
+    portB.send({ type: "START_JOB", jobId: "job_iso_b", grantId: "gr_r2" })
+    portA.send({ type: "FETCH_RANGE", jobId: "job_iso_a", requestId: "same_req", url: urlPrimary, start: 0, end: 15 })
+    portB.send({ type: "FETCH_RANGE", jobId: "job_iso_b", requestId: "same_req", url: urlPrimary, start: 0, end: 15 })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(sharedAbortRegistry.size).toBe(2)
+
+    // Cancelling same_req on portA MUST NOT abort portB or remove DNR rule while portB still holds its lease!
+    portA.send({ type: "CANCEL", requestId: "same_req" })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(portBFetchAborted).toBe(false)
+    expect(dnrManager.getState().activeLeaseCount).toBe(1)
+    expect(dnrManager.getState().dnrInstalled).toBe(true)
+
+    releasePortBFetch()
+    await new Promise((r) => setTimeout(r, 25))
+    expect(portB.posted.some((m) => m.type === "DONE" && m.requestId === "same_req")).toBe(true)
+    expect(dnrManager.getState().activeLeaseCount).toBe(0)
+    expect(dnrManager.getState().dnrInstalled).toBe(false)
+
+    // 2b) R2-P1-2: Permission revocation arriving WHILE releaseDnrLease is awaiting after all-403 MUST NOT post DELEGATE_FETCH!
+    const portRevoke = createMockPort()
+    const revokeRegistry = new Map<string, AbortController>()
+    attachClipFetchPortHandler(portRevoke.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => grantRecord as never,
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {
+        // Simulate chrome.permissions.onRemoved firing during releaseDnrLease await!
+        for (const c of revokeRegistry.values()) c.abort()
+        revokeRegistry.clear()
+        await new Promise((r) => setTimeout(r, 10))
+      },
+      registerActiveAbort: (id, c) => revokeRegistry.set(id, c),
+      unregisterActiveAbort: (id) => revokeRegistry.delete(id),
+      allowDelegatedFallbackOnForbidden: true,
+      fetchImpl: async () => new Response("Forbidden", { status: 403 })
+    })
+    portRevoke.send({ type: "START_JOB", jobId: "job_rev", grantId: "gr_r2" })
+    portRevoke.send({
+      type: "FETCH_RANGE",
+      jobId: "job_rev",
+      requestId: "req_rev",
+      url: urlPrimary,
+      start: 0,
+      end: 63
+    })
+    await new Promise((r) => setTimeout(r, 35))
+    expect(portRevoke.posted.some((m) => m.type === "DELEGATE_FETCH")).toBe(false)
+    expect(
+      portRevoke.posted.some(
+        (m) => m.type === "ERROR" && m.requestId === "req_rev" && m.code === "PERMISSION_REVOKED"
+      )
+    ).toBe(true)
+
+    // === 3) R2-P2-2: Protocol-enforced sanitized diagnostics (opaque IDs, SW-derived cdnHost, closed-set code) ===
+    clearClipPortStageDiagnostics()
+    const portDiag = createMockPort()
+    attachClipFetchPortHandler(portDiag.port, {
+      hasClipPermissions: async () => true,
+      resolveGrant: async () => grantRecord as never,
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {},
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {},
+      allowDelegatedFallbackOnForbidden: true,
+      fetchImpl: async () => new Response("Forbidden", { status: 403 })
+    })
+    const hostileJobId = "job_https://evil.example/leak?sig=HOSTILE_JOB_SECRET"
+    const hostileReqId = "req_HOSTILE_REQ_SECRET"
+    portDiag.send({ type: "START_JOB", jobId: hostileJobId, grantId: "gr_r2" })
+    portDiag.send({
+      type: "FETCH_RANGE",
+      jobId: hostileJobId,
+      requestId: hostileReqId,
+      url: urlPrimary,
+      fallbackUrls: [urlBackup],
+      start: 0,
+      end: 63
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    // Hostile client sends untrusted cdnHost + arbitrary secret error code + candidateIndex: 1
+    portDiag.send({
+      type: "DELEGATE_SETTLED",
+      jobId: hostileJobId,
+      requestId: hostileReqId,
+      ok: false,
+      code: "LEAKED_TOKEN_SECRET_CODE",
+      cdnHost: "https://evil.example/steal?cookie=SUPER_SECRET",
+      candidateIndex: 1
+    } as Record<string, unknown>)
+    await new Promise((r) => setTimeout(r, 15))
+
+    const diags = getClipPortStageDiagnostics()
+    const dump = JSON.stringify(diags)
+    expect(dump).not.toContain("HOSTILE_JOB_SECRET")
+    expect(dump).not.toContain("HOSTILE_REQ_SECRET")
+    expect(dump).not.toContain("LEAKED_TOKEN_SECRET_CODE")
+    expect(dump).not.toContain("SUPER_SECRET")
+    expect(dump).not.toContain("TOP_SECRET_999")
+    expect(dump).not.toContain("evil.example")
+    for (const entry of diags) {
+      expect(entry.jobId).toMatch(/^sjob_\d+_/)
+      if (entry.requestId !== "" && entry.requestId !== "*") {
+        expect(entry.requestId).toMatch(/^sreq_\d+_/)
+      }
+    }
+    const settledRec = diags.find(
+      (d) => d.stage === "fetchValidatedCdnRange" && d.status === "error"
+    )
+    expect(settledRec).toBeDefined()
+    expect(settledRec?.code).toBe("DELEGATE_FAILED")
+    expect(settledRec?.cdnHost).toBe("upos-sz-mirrorhw.bilivideo.com")
+  })
+
+  it("R2-P1-3 & R2-P2-6: achieves 100% Recall & 0 FP on textured moving-background hard subtitles and preserves new subtitle line when WebGPU device.lost lands on its first frame", async () => {
+    const W = SUBTITLE_SAMPLE_WIDTH // 128
+    const H = SUBTITLE_SAMPLE_HEIGHT // 32
+    const det = new SubtitleChangeDetector({
+      settleDurationMs: 200,
+      minCaptureIntervalMs: 300
+    })
+
+    // Synthesize a textured, actively moving background (simulating chopping wood / Minecraft camera walk)
+    // plus optional burned-in white-with-dark-outline CJK glyph strokes in rows 14..18!
+    const renderMovingSceneBand = (motionPhase: number, glyphSeed: number | null): Uint8Array => {
+      const buf = new Uint8Array(W * H)
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          // Smooth + moderately textured moving background across ALL rows (rowEdge ~ 8..11)
+          const wave = Math.round(95 + 32 * Math.sin((x + motionPhase * 5) * 0.14 + y * 0.22))
+          const grain = ((x * 5 + y * 7 + motionPhase * 3) % 13) - 6
+          buf[y * W + x] = Math.max(10, Math.min(220, wave + grain))
+        }
+      }
+      if (glyphSeed !== null) {
+        // Burn 10 CJK-like character boxes in x=[26..102], y=[14..19] with dark 1px outline + bright strokes
+        for (let y = 13; y <= 20; y++) {
+          for (let x = 25; x <= 103; x++) {
+            const inStrokeBand = y >= 14 && y <= 19 && x >= 26 && x <= 102
+            if (!inStrokeBand) {
+              buf[y * W + x] = Math.min(buf[y * W + x], 36)
+              continue
+            }
+            const charIdx = Math.floor((x - 26) / 7)
+            const localX = (x - 26) % 7
+            if (localX === 6) {
+              // Inter-character dark outline gap
+              buf[y * W + x] = 24
+              continue
+            }
+            const bit = ((charIdx * 31 + localX * 17 + y * 13 + glyphSeed * 43) % 5) < 3
+            buf[y * W + x] = bit ? 242 : 26
+          }
+        }
+      }
+      return buf
+    }
+
+    // 1) 10 frames of moving textured background WITHOUT subtitles -> 0 false positives!
+    let fpCount = 0
+    for (let i = 0; i < 10; i++) {
+      const frame = renderMovingSceneBand(i, null)
+      expect(analyzeSubtitleStripGeometry(frame, W, H).isSubtitleLike).toBe(false)
+      if (det.evaluate(frame, i * 100, W, H) === "capture") fpCount++
+    }
+    expect(fpCount).toBe(0)
+
+    // 2) 3 consecutive burned-in subtitle lines over CONTINUOUSLY MOVING background (`motionPhase` increments every frame!)
+    const capturedSeeds: number[] = []
+    let tMs = 1200
+    for (const seed of [1, 2, 3]) {
+      for (let f = 0; f < 6; f++) {
+        const frame = renderMovingSceneBand(tMs / 80, seed)
+        expect(analyzeSubtitleStripGeometry(frame, W, H).isSubtitleLike).toBe(true)
+        const d = det.evaluate(frame, tMs, W, H)
+        if (d === "capture") capturedSeeds.push(seed)
+        tMs += 90
+      }
+    }
+    expect(capturedSeeds).toEqual([1, 2, 3])
+
+    // 3) R2-P2-6: WebGPU commits line #1, then device.lost happens RIGHT as line #2 appears on the fallback frame!
+    let triggerLost!: () => void
+    // 32-byte WebGpuFrameStats: [edgeEnergy, madFromLast, changedRatioFromLast, madFromPending, upperMadLast, prominence, penalty, maxRowEdge]
+    const gpuStats = [18.0, 14.0, 0.12, 1.5, 5.0, 2.5, 0.0, 24.0]
+    const adaptive = new AdaptiveSubtitleChangeDetector({
+      settleDurationMs: 180,
+      minCaptureIntervalMs: 250,
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise<void>((r) => {
+              triggerLost = r
+            }),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createBuffer: ({ size }: { size: number }) => ({
+              mapAsync: async () => {},
+              getMappedRange: () => {
+                const ab = new ArrayBuffer(Math.max(WEBGPU_STATS_BYTE_LENGTH, size))
+                const dv = new DataView(ab)
+                for (let k = 0; k < 8; k++) {
+                  dv.setFloat32(k * 4, gpuStats[k], true)
+                }
+                return ab
+              },
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {}
+          })
+        })
+      }
+    })
+
+    const line1 = renderMovingSceneBand(1, 11)
+    const line2 = renderMovingSceneBand(2, 29)
+    let currentCpuBand = line1
+    ;(adaptive as unknown as {
+      cpuSampler: { sampleBands: () => { subtitleLuma: Uint8Array } }
+    }).cpuSampler.sampleBands = () => ({ subtitleLuma: currentCpuBand })
+
+    const fakeVideo = { width: 1280, height: 720 } as unknown as HTMLVideoElement
+    expect(await adaptive.evaluateVideo(fakeVideo, 1000)).toBe("pending")
+    expect(await adaptive.evaluateVideo(fakeVideo, 1220)).toBe("capture")
+    expect(adaptive.getActiveBackend()).toBe("webgpu")
+
+    // Device is lost right BEFORE the first frame of line2 is evaluated!
+    triggerLost()
+    await new Promise((r) => setTimeout(r, 10))
+    currentCpuBand = line2
+
+    // Because `lastCommittedCpuBaseline` seeded `line1` at commit time (`R2-P2-6`), line2 is NOT swallowed!
+    expect(await adaptive.evaluateVideo(fakeVideo, 1600)).toBe("pending")
+    expect(adaptive.getActiveBackend()).toBe("cpu")
+    expect(await adaptive.evaluateVideo(fakeVideo, 1820)).toBe("capture")
+  })
+
+  it("R2-P2-3, R2-P2-4, R2-P2-5, R2-P2-8, R2-N-1 & R1-N-1 (Real Chromium): flight-token isolation, OffscreenCanvas throw ImageBitmap .close() proof, mid-export snapshot/blob immutability, bidirectional explicit CC switch priority, end-point snap toast & Edit subtitle copy", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+          import { captureVideoFrameSnapshot, __resetEncodeWorkerForTests } from "./src/core/frame-capturer.ts";
+          import { DEFAULT_STITCH_CONFIG, renderStitchedBlob } from "./src/core/stitch-engine.ts";
+          import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+          (window as any).__R2DeepSuite = {
+            BiliShotPlayerController,
+            captureVideoFrameSnapshot,
+            __resetEncodeWorkerForTests,
+            DEFAULT_STITCH_CONFIG,
+            renderStitchedBlob,
+            setLocaleOverride
+          };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      target: "chrome113",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "").startsWith("/bundle.js")) {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+        <h1 class="video-title">R2 Deep Browser Suite</h1>
+        <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:720px;height:420px;background:#000">
+          <div class="bpx-player-video-wrap" style="width:100%;height:385px">
+            <video id="v" muted playsinline style="width:100%;height:100%"></video>
+          </div>
+          <div class="bpx-player-subtitle-wrap" style="position:absolute;bottom:56px;left:0;right:0;text-align:center">
+            <span class="bpx-player-subtitle-panel-text" id="cc" style="display:none;padding:4px 12px;color:#fff;font-size:18px"></span>
+          </div>
+          <div class="bpx-player-control-bottom" style="position:absolute;bottom:0;left:0;right:0;height:35px;display:flex;justify-content:flex-end">
+            <div class="bpx-player-control-bottom-right" style="display:flex;height:35px">
+              <div class="bpx-player-ctrl-subtitle">
+                <div class="bpx-player-ctrl-subtitle-close-switch bpx-state-active" id="cc-close-sw"></div>
+                <div class="bpx-player-ctrl-subtitle-language-item" id="cc-zh-item" data-lan="zh-CN"></div>
+              </div>
+              <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+            </div>
+          </div>
+        </div>
+        <script src="/bundle.js"></script>
+      </body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const res = await withCustomChromePage(
+        chromePath,
+        ["--disable-gpu", "--window-size=960,720"],
+        `http://127.0.0.1:${port}/video/BV1r2deep/`,
+        async (evalInPage) => {
+          return evalInPage<{
+            closedOnOffscreenThrow: number
+            closedOnEarlyDispose: number
+            earlyDisposeTakeNull: boolean
+            staleCaptureDidNotClearGen2: boolean
+            staleEvalDidNotClearGen2: boolean
+            snapshotBlobRenderedRedR: number
+            snapshotBlobRenderedGreenG: number
+            recaptureBlockedWhileExporting: boolean
+            delayedMountStayedCcPriority: boolean
+            delayedMountVisualCaptures: number
+            lingeringTextIgnoredWhenCcOff: boolean
+            capturedSubWhenCcOffWithLingeringDom: string
+            editSubLabelEn: string
+            editSubBadgeEn: string
+            editSubLabelZh: string
+            editSubBadgeZh: string
+            endSnapToastText: string
+          }>(`(async () => {
+            const {
+              BiliShotPlayerController,
+              captureVideoFrameSnapshot,
+              __resetEncodeWorkerForTests,
+              DEFAULT_STITCH_CONFIG,
+              renderStitchedBlob,
+              setLocaleOverride
+            } = window.__R2DeepSuite;
+
+            HTMLAnchorElement.prototype.click = function () {};
+
+            const feed = document.createElement("canvas");
+            feed.width = 320;
+            feed.height = 180;
+            const fctx = feed.getContext("2d");
+            fctx.fillStyle = "rgb(230,25,35)";
+            fctx.fillRect(0, 0, 320, 180);
+            const v = document.getElementById("v");
+            const stream = feed.captureStream(30);
+            const track = stream.getVideoTracks()[0];
+            v.srcObject = stream;
+            await v.play();
+            while (v.readyState < 2 || v.videoWidth === 0) {
+              if (track.requestFrame) track.requestFrame();
+              await new Promise((r) => setTimeout(r, 20));
+            }
+
+            // === 1) R2-P2-4: ImageBitmap.prototype.close called when OffscreenCanvas constructor throws OR disposeBitmap races ===
+            // Disable Worker path so captureVideoFrameSnapshot hits Fast path B (new OffscreenCanvas)
+            __resetEncodeWorkerForTests("self.onmessage = () => {};", 25);
+            await captureVideoFrameSnapshot(v, "png", 92, { retainBitmap: false }).blobPromise; // warm worker timeout fallback
+
+            let closeCount = 0;
+            const origClose = ImageBitmap.prototype.close;
+            ImageBitmap.prototype.close = function () {
+              closeCount++;
+              return origClose.call(this);
+            };
+
+            const OrigOffscreen = window.OffscreenCanvas;
+            closeCount = 0;
+            function ThrowingOffscreen() {
+              throw new Error("Simulated OffscreenCanvas OOM");
+            }
+            ThrowingOffscreen.prototype = OrigOffscreen.prototype;
+            window.OffscreenCanvas = ThrowingOffscreen;
+            let threwAsExpected = false;
+            try {
+              await captureVideoFrameSnapshot(v, "png", 92, { retainBitmap: true }).blobPromise;
+            } catch {
+              threwAsExpected = true;
+            } finally {
+              window.OffscreenCanvas = OrigOffscreen;
+            }
+            const closedOnOffscreenThrow = threwAsExpected ? closeCount : -1;
+
+            closeCount = 0;
+            const snapRace = captureVideoFrameSnapshot(v, "png", 92, { retainBitmap: true });
+            snapRace.disposeBitmap(); // called synchronously BEFORE encodedTask finishes!
+            await snapRace.blobPromise;
+            const earlyDisposeTakeNull = (await snapRace.takeBitmap()) === null;
+            const closedOnEarlyDispose = closeCount;
+            ImageBitmap.prototype.close = origClose;
+            __resetEncodeWorkerForTests(null);
+
+            // === 2) R2-P2-3: Per-flight token guard prevents Gen 1 finally() from clearing Gen 2 in-flight flags ===
+            setLocaleOverride("en");
+            const ctrl = new BiliShotPlayerController();
+            await ctrl.init();
+            window.__r2Ctrl = ctrl;
+            const stitchCtrl = ctrl.stitchController;
+            await stitchCtrl.addCurrentFrame({ silent: true });
+
+            const closeSw = document.getElementById("cc-close-sw");
+            const zhItem = document.getElementById("cc-zh-item");
+            const ccEl = document.getElementById("cc");
+
+            // Test autoCaptureInFlight token isolation
+            closeSw.classList.remove("bpx-state-active");
+            zhItem.classList.add("bpx-state-active");
+            ccEl.style.display = "inline-block";
+            ccEl.textContent = "Gen1 Line";
+
+            let resolveGen1Add;
+            let resolveGen2Add;
+            const origAdd = stitchCtrl.addCurrentFrame.bind(stitchCtrl);
+            let addCallIdx = 0;
+            stitchCtrl.addCurrentFrame = () => {
+              addCallIdx++;
+              if (addCallIdx === 1) {
+                return new Promise((r) => { resolveGen1Add = () => r(false); });
+              }
+              return new Promise((r) => { resolveGen2Add = () => r(false); });
+            };
+            stitchCtrl.toggleAutoCapture(); // starts Gen 1 addCurrentFrame
+            stitchCtrl.stopAutoCapture();
+            ccEl.textContent = "Gen2 Line";
+            stitchCtrl.toggleAutoCapture(); // starts Gen 2 addCurrentFrame
+            resolveGen1Add(); // Gen 1 finishes WHILE Gen 2 is still in flight!
+            await new Promise((r) => setTimeout(r, 20));
+            const staleCaptureDidNotClearGen2 = stitchCtrl.autoCaptureInFlight === true;
+            resolveGen2Add();
+            await new Promise((r) => setTimeout(r, 20));
+            stitchCtrl.addCurrentFrame = origAdd;
+            stitchCtrl.stopAutoCapture();
+
+            // Test autoVisualEvalInFlight token isolation
+            closeSw.classList.add("bpx-state-active");
+            zhItem.classList.remove("bpx-state-active");
+            ccEl.style.display = "none";
+            ccEl.textContent = "";
+            let resolveEval1;
+            let resolveEval2;
+            let evalIdx = 0;
+            stitchCtrl.hardSubtitleDetector = {
+              reset() {},
+              destroy() {},
+              seedCapturedVideo: async () => {},
+              evaluateVideo: () => {
+                evalIdx++;
+                if (evalIdx === 1) return new Promise((r) => { resolveEval1 = () => r("idle"); });
+                return new Promise((r) => { resolveEval2 = () => r("idle"); });
+              }
+            };
+            stitchCtrl.toggleAutoCapture(); // starts Eval 1
+            stitchCtrl.stopAutoCapture();
+            stitchCtrl.toggleAutoCapture(); // starts Eval 2
+            resolveEval1(); // Eval 1 settles while Eval 2 is still in flight!
+            await new Promise((r) => setTimeout(r, 20));
+            const staleEvalDidNotClearGen2 = stitchCtrl.autoVisualEvalInFlight === true;
+            resolveEval2();
+            await new Promise((r) => setTimeout(r, 20));
+            stitchCtrl.stopAutoCapture();
+            stitchCtrl.hardSubtitleDetector = null;
+
+            // === 3) R2-P2-5: Snapshot immutability + StitchBitmapCache blob identity binding + recaptureFrame export guard ===
+            stitchCtrl.clearQueue({ allowUndo: false, silent: true });
+            fctx.fillStyle = "rgb(230,20,30)"; // RED
+            fctx.fillRect(0, 0, 320, 180);
+            if (track.requestFrame) track.requestFrame();
+            await new Promise((r) => setTimeout(r, 50));
+            await stitchCtrl.addCurrentFrame({ silent: true });
+
+            const frozenSnapshot = stitchCtrl.frames.map((f) => ({ ...f }));
+            const origBlob = stitchCtrl.frames[0].blob;
+
+            // Simulate live cache overwritten with a GREEN frame under the SAME frame.id!
+            const greenCanvas = document.createElement("canvas");
+            greenCanvas.width = 320;
+            greenCanvas.height = 180;
+            const gctx = greenCanvas.getContext("2d");
+            gctx.fillStyle = "rgb(10,235,30)";
+            gctx.fillRect(0, 0, 320, 180);
+            const greenBlob = await new Promise((r) => greenCanvas.toBlob(r, "image/png"));
+            const greenBmp = await createImageBitmap(greenBlob);
+            stitchCtrl.bitmapCache.put(stitchCtrl.frames[0].id, greenBmp, 320, 180, greenBlob);
+
+            const { blob: snapExportBlob } = await renderStitchedBlob(
+              frozenSnapshot,
+              { ...DEFAULT_STITCH_CONFIG, gapStyle: "none" },
+              "png",
+              92,
+              { bitmapCache: stitchCtrl.bitmapCache, forExport: true }
+            );
+            const expBmp = await createImageBitmap(snapExportBlob);
+            const expC = document.createElement("canvas");
+            expC.width = expBmp.width;
+            expC.height = expBmp.height;
+            const expCtx = expC.getContext("2d");
+            expCtx.drawImage(expBmp, 0, 0);
+            expBmp.close();
+            const px = expCtx.getImageData(160, 90, 1, 1).data;
+            const snapshotBlobRenderedRedR = px[0];
+            const snapshotBlobRenderedGreenG = px[1];
+
+            // Verify recaptureFrame refuses to mutate while exportInFlight === true
+            stitchCtrl.exportInFlight = true;
+            await stitchCtrl.recaptureFrame(stitchCtrl.frames[0].id);
+            const recaptureBlockedWhileExporting = stitchCtrl.frames[0].blob === origBlob;
+            stitchCtrl.exportInFlight = false;
+            // Restore valid cache entry
+            stitchCtrl.bitmapCache.evict(stitchCtrl.frames[0].id);
+
+            // === 4) R2-P2-8: Explicit Bilibili CC switch priority in BOTH delayed-mount and delayed-unmount races ===
+            // 4a) CC turned ON (zhItem active, closeSw inactive) BEFORE first text mounts (#cc empty):
+            closeSw.classList.remove("bpx-state-active");
+            zhItem.classList.add("bpx-state-active");
+            ccEl.style.display = "none";
+            ccEl.textContent = "";
+            let visualEvalCountWhileCcOn = 0;
+            stitchCtrl.hardSubtitleDetector = {
+              reset() {},
+              destroy() {},
+              seedCapturedVideo: async () => {},
+              evaluateVideo: async () => {
+                visualEvalCountWhileCcOn++;
+                return "capture";
+              }
+            };
+            stitchCtrl.toggleAutoCapture();
+            stitchCtrl.pollAutoCcTick(performance.now());
+            const delayedMountStayedCcPriority = stitchCtrl.autoCcPriorityActive === true;
+            const delayedMountVisualCaptures = visualEvalCountWhileCcOn;
+
+            // 4b) CC turned OFF (closeSw active, zhItem inactive) WHILE stale DOM text lingers in #cc:
+            ccEl.style.display = "inline-block";
+            ccEl.textContent = "Stale Lingering Subtitle";
+            closeSw.classList.add("bpx-state-active");
+            zhItem.classList.remove("bpx-state-active");
+            stitchCtrl.pollAutoCcTick(performance.now());
+            const lingeringTextIgnoredWhenCcOff = stitchCtrl.autoCcPriorityActive === false;
+            await stitchCtrl.addCurrentFrame({ silent: true });
+            const capturedSubWhenCcOffWithLingeringDom =
+              stitchCtrl.frames[stitchCtrl.frames.length - 1].subtitleText;
+            stitchCtrl.stopAutoCapture();
+            stitchCtrl.hardSubtitleDetector = null;
+
+            // === 5) R1-N-1: Workbench button & inline badge say "Edit subtitle" / "修改字幕" ===
+            setLocaleOverride("en");
+            stitchCtrl.openWorkbench();
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const editBtnEn = shadow.querySelector('[data-role="slice-edit-sub-btn"]');
+            const editSubLabelEn = editBtnEn?.textContent?.trim() || "";
+            editBtnEn.click();
+            const editSubBadgeEn = shadow.querySelector(".bs-cc-edit-badge")?.textContent?.trim() || "";
+
+            setLocaleOverride("zh");
+            ctrl.stitchController.refreshLocale();
+            const editBtnZh = shadow.querySelector('[data-role="slice-edit-sub-btn"]');
+            const editSubLabelZh = editBtnZh?.textContent?.trim() || "";
+            editBtnZh.click();
+            const editSubBadgeZh = shadow.querySelector(".bs-cc-edit-badge")?.textContent?.trim() || "";
+            stitchCtrl.closeWorkbench();
+
+            // === 6) R2-N-1: End-point keyframe snap >= 0.8s triggers (saved ...) toast note ===
+            setLocaleOverride("en");
+            const toasts = [];
+            const origToast = ctrl.clipController.deps.showToast;
+            ctrl.clipController.deps.showToast = (msg, kind, opts) => {
+              toasts.push(String(msg));
+              return origToast(msg, kind, opts);
+            };
+            Object.defineProperty(v, "duration", { configurable: true, get: () => 30 });
+            ctrl.clipController.getComplianceStatus = () => ({ allowed: true });
+            ctrl.clipController.deps.checkPermissions = async () => ({ granted: true });
+            const fakeGrant = {
+              ok: true,
+              grantId: "gr_snap",
+              bvid: "BV1r2deep",
+              cid: 1,
+              authoritativeDurationSec: 30,
+              isPublicUgc: true,
+              hasDash: true,
+              rawHadAudio: false,
+              playInfo: {
+                videoStreams: [{ id: 80, baseUrl: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s", codecs: "avc1", mimeType: "video/mp4" }],
+                audioStreams: []
+              }
+            };
+            ctrl.clipController.getVerifiedGrant = () => fakeGrant;
+            ctrl.clipController.verifyCurrentMediaNow = async () => fakeGrant;
+            ctrl.clipController.verifyVideoMatchesPublicGrant = () => ({ ok: true });
+            ctrl.clipController.deps.clipDash = async () => ({
+              blob: new Blob([new Uint8Array(64)], { type: "video/mp4" }),
+              actualStartSec: 10.0, // start did NOT snap (< 0.8s)
+              actualEndSec: 16.2,   // end snapped by +1.2s (>= 0.8s)!
+              ext: "mp4"
+            });
+            ctrl.clipController.show();
+            ctrl.clipController.startSec = 10.0;
+            ctrl.clipController.endSec = 15.0;
+            await ctrl.clipController.exportClip();
+            const endSnapToastText = toasts.join(" | ");
+            ctrl.clipController.close();
+
+            return {
+              closedOnOffscreenThrow,
+              closedOnEarlyDispose,
+              earlyDisposeTakeNull,
+              staleCaptureDidNotClearGen2,
+              staleEvalDidNotClearGen2,
+              snapshotBlobRenderedRedR,
+              snapshotBlobRenderedGreenG,
+              recaptureBlockedWhileExporting,
+              delayedMountStayedCcPriority,
+              delayedMountVisualCaptures,
+              lingeringTextIgnoredWhenCcOff,
+              capturedSubWhenCcOffWithLingeringDom,
+              editSubLabelEn,
+              editSubBadgeEn,
+              editSubLabelZh,
+              editSubBadgeZh,
+              endSnapToastText
+            };
+          })()`)
+        }
+      )
+
+      expect(res.closedOnOffscreenThrow).toBeGreaterThanOrEqual(1)
+      expect(res.closedOnEarlyDispose).toBeGreaterThanOrEqual(1)
+      expect(res.earlyDisposeTakeNull).toBe(true)
+      expect(res.staleCaptureDidNotClearGen2).toBe(true)
+      expect(res.staleEvalDidNotClearGen2).toBe(true)
+      expect(res.snapshotBlobRenderedRedR).toBeGreaterThan(180)
+      expect(res.snapshotBlobRenderedGreenG).toBeLessThan(80)
+      expect(res.recaptureBlockedWhileExporting).toBe(true)
+      expect(res.delayedMountStayedCcPriority).toBe(true)
+      expect(res.delayedMountVisualCaptures).toBe(0)
+      expect(res.lingeringTextIgnoredWhenCcOff).toBe(true)
+      expect(res.capturedSubWhenCcOffWithLingeringDom).toBe("")
+      expect(res.editSubLabelEn).toBe("Edit subtitle")
+      expect(res.editSubBadgeEn).toBe("Edit subtitle")
+      expect(res.editSubLabelZh).toBe("修改字幕")
+      expect(res.editSubBadgeZh).toBe("修改字幕")
+      expect(res.endSnapToastText).toContain("(saved 00:10 - 00:16)")
+    } finally {
+      server.close()
+    }
+  }, 45_000)
 })

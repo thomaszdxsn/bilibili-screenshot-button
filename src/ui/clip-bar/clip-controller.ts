@@ -755,7 +755,45 @@ export class ClipBarController {
       }
     }
 
-    const isCompactViewport = cRect.width < 560 || cRect.height < 420
+    const vw =
+      typeof window.innerWidth === "number" && window.innerWidth > 0
+        ? window.innerWidth
+        : 0
+    const visLeft = vw > 0 ? Math.max(0, cRect.left) : cRect.left
+    const visRight = vw > 0 ? Math.min(vw, cRect.right) : cRect.right
+    const visWidth = vw > 0 ? Math.max(180, Math.floor(visRight - visLeft)) : cRect.width
+    const effectiveAvailWidth = Math.min(cRect.width, visWidth)
+    const isHorizontalViewportClipped =
+      vw > 0 && (cRect.right > vw + 0.5 || cRect.left < -0.5)
+    const applyHorizontalViewportClamp = (sideMarginPx: number) => {
+      if (!this.barEl) return
+      if (!isHorizontalViewportClipped) {
+        this.barEl.style.width = ""
+        this.barEl.style.left = ""
+        this.barEl.style.right = ""
+        this.barEl.style.transform = ""
+        return
+      }
+      const clampedW = Math.max(
+        180,
+        Math.min(
+          740,
+          Math.floor(cRect.width - sideMarginPx * 2),
+          Math.floor(visWidth - sideMarginPx * 2)
+        )
+      )
+      const relVisLeft = Math.max(0, -cRect.left)
+      const centeredLeft =
+        relVisLeft + Math.max(sideMarginPx, Math.floor((visWidth - clampedW) / 2))
+      const maxAllowedLeft = Math.max(0, Math.floor(cRect.width - clampedW - sideMarginPx))
+      this.barEl.style.width = `${clampedW}px`
+      this.barEl.style.left = `${Math.min(centeredLeft, maxAllowedLeft)}px`
+      this.barEl.style.right = "auto"
+      this.barEl.style.transform = "none"
+    }
+
+    const isCompactViewport = effectiveAvailWidth < 560 || cRect.height < 420
+    const isUltraNarrowViewport = effectiveAvailWidth < 430
     const subRect = this.measureVisibleSubtitleRect(container)
     const bottomLimit = cRect.bottom - bottomOffsetPx
     const topMargin = isCompactViewport || cRect.height < 300 ? 6 : 12
@@ -767,12 +805,8 @@ export class ClipBarController {
       ? Math.floor(bottomLimit - subRect.bottom - 6)
       : Math.floor(bottomLimit - topBarTop - 6)
     const canDockInternally = cRect.height >= 300 && cRect.width >= 260
-    const rightOverflowPx =
-      typeof window.innerWidth === "number" && window.innerWidth > 0
-        ? Math.max(0, Math.ceil(cRect.right - window.innerWidth))
-        : 0
 
-    // Measure natural bar height after applying/removing compact styling when docking internally
+    // Measure natural bar height after applying/removing compact & horizontal clamp styling when docking internally
     if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-micro")
@@ -781,8 +815,8 @@ export class ClipBarController {
         this.refs.microExpandBtn.hidden = true
       }
       this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
-      this.barEl.style.left = ""
-      this.barEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 10}px` : ""
+      this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
+      applyHorizontalViewportClamp(8)
       this.barEl.style.maxHeight = ""
 
       const measuredH = Math.max(
@@ -850,14 +884,18 @@ export class ClipBarController {
 
       if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
         this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.remove("bs-clip-ultra-narrow")
         this.barEl.classList.remove("bs-clip-micro")
         this.barEl.classList.add("bs-clip-external")
         this.barEl.style.right = ""
-        const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
+        this.barEl.style.transform = ""
+        const extVw = vw > 0 ? vw : cRect.width
+        const barW = Math.min(720, Math.max(180, extVw - 16))
+        this.barEl.style.width = `${Math.round(barW)}px`
         const left = clampNumber(
-          cRect.left + (cRect.width - barW) / 2,
-          12,
-          Math.max(12, window.innerWidth - barW - 12)
+          visLeft + (visWidth - barW) / 2,
+          8,
+          Math.max(8, extVw - barW - 8)
         )
         const dockBelow = availBelow >= naturalBarH || availBelow >= availAbove
         this.barEl.style.left = `${Math.round(left)}px`
@@ -882,8 +920,8 @@ export class ClipBarController {
     // subtitle rect AND native progress bar, AND honor `dockPreference` when no subtitle blocks bottom!
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
-    this.barEl.style.left = ""
-    this.barEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
+    this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
+    applyHorizontalViewportClamp(8)
 
     let useBottomBand: boolean
     let strictMaxH: number
@@ -1690,7 +1728,8 @@ export class ClipBarController {
         doDownload(result.blob, filename)
         const doneLocale = getUiLocale()
         const snappedNote =
-          Math.abs(result.actualStartSec - this.startSec) >= 0.8
+          Math.abs(result.actualStartSec - this.startSec) >= 0.8 ||
+          Math.abs(result.actualEndSec - this.endSec) >= 0.8
             ? t(
                 `（实际保存 ${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
                   result.actualEndSec
@@ -1910,6 +1949,7 @@ export class ClipBarController {
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
+    closeBtn.dataset.role = "clip-close-btn"
     closeBtn.title = t("关闭", "Close", locale)
     closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
     closeBtn.appendChild(createIconElement("close", 14))
