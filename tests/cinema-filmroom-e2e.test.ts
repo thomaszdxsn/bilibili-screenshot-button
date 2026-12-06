@@ -322,7 +322,7 @@ describe("Cinema Filmroom dual-theme tokens, retro insertion & zero-emoji contra
 })
 
 describe("Real Headless Chromium E2E: Capsule v1.1, Workbench, Theme & Zero-Flash Popup/Permission", () => {
-  it("verifies fixed 3-button capsule, auto-round-trip back-capture, real CC trigger & no-CC disable, collapse badge, workbench confirm+undo, micro-menu contract & compliance banner", async () => {
+  it("verifies fixed 3-button capsule, auto-round-trip back-capture, real CC trigger & visual subtitle fallback, collapse badge, workbench confirm+undo, micro-menu contract & compliance banner", async () => {
     const chromePath = findChromeBinary()
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return

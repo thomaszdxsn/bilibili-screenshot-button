@@ -31,6 +31,7 @@ export interface StitchFrameMeta {
   timestampSec: number
   subtitleText: string
   subtitleEnabled: boolean
+  userDisabledSubtitle?: boolean
   isMain: boolean
   hidden: boolean
   customCrop: FrameCropRange | null
@@ -499,8 +500,15 @@ export class StitchBitmapCache {
     }
   }
 
-  public async acquire(frame: StitchFrame): Promise<DecodedImageHandle> {
+  public async acquire(
+    frame: StitchFrame,
+    options: { forExport?: boolean } = {}
+  ): Promise<DecodedImageHandle> {
+    const forExport = options.forExport === true
     if (this.destroyed) {
+      if (forExport) {
+        throw new DOMException("拼图渲染已取消", "AbortError")
+      }
       return { source: this.getEmptyFallbackSource(), dispose: () => {} }
     }
     if (typeof createImageBitmap !== "function" || !frame.blob) {
@@ -582,11 +590,22 @@ export class StitchBitmapCache {
     }
 
     const resolved = await pending
+    if (this.destroyed) {
+      if (forExport) {
+        throw new DOMException("拼图渲染已取消", "AbortError")
+      }
+      return { source: this.getEmptyFallbackSource(), dispose: () => {} }
+    }
     if (
-      this.destroyed ||
       this.cacheEpoch !== startEpoch ||
       (this.frameInvalidationSeq.get(frame.id) ?? 0) !== startFrameSeq
     ) {
+      // P1-5: Never paint a 1x1 blank placeholder into an exported image if a frame was evicted
+      // from cache mid-export while `signal` has NOT been aborted — decode directly from the
+      // immutable `frame.blob` snapshot and dispose immediately after drawing!
+      if (forExport) {
+        return decodeFrameBlob(frame)
+      }
       return { source: this.getEmptyFallbackSource(), dispose: () => {} }
     }
     if (!resolved || resolved.evicted) {
@@ -660,6 +679,8 @@ export interface RenderStitchOptions {
   maxWidthOverride?: number
   signal?: AbortSignal
   bitmapCache?: StitchBitmapCache
+  /** When true (default for full canvas/blob exports), decodes directly from `frame.blob` if cache evicted mid-flight instead of using a 1x1 preview placeholder. */
+  forExport?: boolean
 }
 
 export interface RenderedStitchResult {
@@ -787,7 +808,7 @@ async function paintStitchedSlicesOntoContext(
       if (!frame) continue
 
       const decoded = options.bitmapCache
-        ? await options.bitmapCache.acquire(frame)
+        ? await options.bitmapCache.acquire(frame, { forExport: options.forExport === true })
         : await decodeFrameBlob(frame)
       try {
         if (options.signal?.aborted) {
@@ -906,7 +927,10 @@ export async function renderStitchedCanvas(
     throw new Error("无法创建拼图画布上下文")
   }
 
-  await paintStitchedSlicesOntoContext(ctx, frames, config, layout, options)
+  await paintStitchedSlicesOntoContext(ctx, frames, config, layout, {
+    forExport: true,
+    ...options
+  })
   return { canvas, layout }
 }
 
@@ -941,13 +965,24 @@ export async function renderStitchedBlob(
         .call(CanvasRenderingContext2D.prototype.drawImage)
         .includes("[native code]"))
 
+  const exportOpts: RenderStitchOptions = {
+    forExport: true,
+    ...options
+  }
+
   if (canOffscreen) {
     const offscreen = new OffscreenCanvas(layout.outputWidth, layout.outputHeight)
     const octx = offscreen.getContext("2d")
     if (octx) {
       try {
-        await paintStitchedSlicesOntoContext(octx, frames, config, layout, options)
+        await paintStitchedSlicesOntoContext(octx, frames, config, layout, exportOpts)
+        if (exportOpts.signal?.aborted) {
+          throw new DOMException("拼图渲染已取消", "AbortError")
+        }
         const blob = await canvasToBlob(offscreen, format, jpegQualityPct)
+        if (exportOpts.signal?.aborted) {
+          throw new DOMException("拼图渲染已取消", "AbortError")
+        }
         return { blob, layout }
       } finally {
         offscreen.width = 0
@@ -956,9 +991,15 @@ export async function renderStitchedBlob(
     }
   }
 
-  const { canvas } = await renderStitchedCanvas(frames, config, options)
+  const { canvas } = await renderStitchedCanvas(frames, config, exportOpts)
   try {
+    if (exportOpts.signal?.aborted) {
+      throw new DOMException("拼图渲染已取消", "AbortError")
+    }
     const blob = await canvasToBlob(canvas, format, jpegQualityPct)
+    if (exportOpts.signal?.aborted) {
+      throw new DOMException("拼图渲染已取消", "AbortError")
+    }
     return { blob, layout }
   } finally {
     canvas.width = 0
@@ -995,6 +1036,7 @@ export async function renderStitchedPreviewIntoCanvas(
 
   await paintStitchedSlicesOntoContext(ctx, frames, config, layout, {
     ...options,
+    forExport: false,
     maxWidthOverride: maxWidth
   })
   return layout

@@ -6,7 +6,11 @@ import {
   type LanguageMode,
   type ThemeMode
 } from "../shared/settings"
-import { attachClipFetchPortHandler } from "./clip-port-handler"
+import {
+  attachClipFetchPortHandler,
+  getClipPortStageDiagnostics,
+  PORT_ERROR_DNR_UNAVAILABLE
+} from "./clip-port-handler"
 import {
   cancelWaiterInFlight,
   settleWaiterFlight,
@@ -46,10 +50,19 @@ async function hasClipPermissions(): Promise<boolean> {
 }
 
 // ---- Lease-based DNR Referer Rule Management ----
+const DNR_RULE_OP_TIMEOUT_MS = 1_500
 const activeDnrLeases = new Set<string>()
 const activeAbortRegistry = new Map<string, AbortController>()
 let dnrInstalled = false
+let dnrSessionRuleUnavailable = false
 let dnrOpQueue: Promise<void> = Promise.resolve()
+
+// Sanitized stage telemetry hook for MV3 integration verification (never stores signed URLs)
+;(
+  globalThis as unknown as {
+    __bilishotGetClipStageDiagnostics?: typeof getClipPortStageDiagnostics
+  }
+).__bilishotGetClipStageDiagnostics = getClipPortStageDiagnostics
 
 function runDnrSerialized(op: () => Promise<void>): Promise<void> {
   const next = dnrOpQueue.then(op, op)
@@ -57,14 +70,44 @@ function runDnrSerialized(op: () => Promise<void>): Promise<void> {
   return next
 }
 
+function withDnrTimeout<T>(op: Promise<T>, timeoutMs = DNR_RULE_OP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      const err = new Error("DNR updateSessionRules timed out") as Error & { code?: string }
+      err.code = PORT_ERROR_DNR_UNAVAILABLE
+      reject(err)
+    }, timeoutMs)
+    op.then(
+      (v) => {
+        globalThis.clearTimeout(timer)
+        resolve(v)
+      },
+      (err) => {
+        globalThis.clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
 async function removeDnrSessionRule(): Promise<void> {
-  if (!chrome.declarativeNetRequest?.updateSessionRules) return
+  if (dnrSessionRuleUnavailable || !chrome.declarativeNetRequest?.updateSessionRules) {
+    dnrInstalled = false
+    return
+  }
   try {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_REFERER_RULE_ID]
-    })
+    await withDnrTimeout(
+      chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [DNR_REFERER_RULE_ID]
+      })
+    )
     dnrInstalled = false
   } catch (err) {
+    if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
+      dnrSessionRuleUnavailable = true
+      dnrInstalled = false
+      return
+    }
     console.error("[BiliShot] Failed to remove DNR session rule:", err)
   }
 }
@@ -77,43 +120,52 @@ void runDnrSerialized(async () => {
 
 async function acquireDnrLease(leaseId: string): Promise<void> {
   return runDnrSerialized(async () => {
+    if (dnrSessionRuleUnavailable || !chrome.declarativeNetRequest?.updateSessionRules) {
+      const unavailableErr = new Error("当前会话按需 Referer 规则不可用") as Error & {
+        code?: string
+      }
+      unavailableErr.code = PORT_ERROR_DNR_UNAVAILABLE
+      throw unavailableErr
+    }
     activeDnrLeases.add(leaseId)
     if (dnrInstalled) return
-    if (!chrome.declarativeNetRequest?.updateSessionRules) {
-      activeDnrLeases.delete(leaseId)
-      throw new Error("当前浏览器不支持按需 Referer 规则配置")
-    }
     try {
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [DNR_REFERER_RULE_ID],
-        addRules: [
-          {
-            id: DNR_REFERER_RULE_ID,
-            priority: 1,
-            action: {
-              type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
-              requestHeaders: [
-                {
-                  header: "Referer",
-                  operation: chrome.declarativeNetRequest.HeaderOperation.SET,
-                  value: "https://www.bilibili.com/"
-                }
-              ]
-            },
-            condition: {
-              initiatorDomains: [chrome.runtime.id],
-              requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
-              resourceTypes: [
-                chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
-                chrome.declarativeNetRequest.ResourceType.OTHER
-              ]
+      await withDnrTimeout(
+        chrome.declarativeNetRequest.updateSessionRules({
+          removeRuleIds: [DNR_REFERER_RULE_ID],
+          addRules: [
+            {
+              id: DNR_REFERER_RULE_ID,
+              priority: 1,
+              action: {
+                type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+                requestHeaders: [
+                  {
+                    header: "Referer",
+                    operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+                    value: "https://www.bilibili.com/"
+                  }
+                ]
+              },
+              condition: {
+                initiatorDomains: [chrome.runtime.id],
+                requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
+                resourceTypes: [
+                  chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
+                  chrome.declarativeNetRequest.ResourceType.OTHER
+                ]
+              }
             }
-          }
-        ]
-      })
+          ]
+        })
+      )
       dnrInstalled = true
     } catch (err) {
       activeDnrLeases.delete(leaseId)
+      if ((err as { code?: string } | null)?.code === PORT_ERROR_DNR_UNAVAILABLE) {
+        dnrSessionRuleUnavailable = true
+        throw err
+      }
       throw new Error(
         err instanceof Error ? `安装防盗链规则失败：${err.message}` : "安装防盗链规则失败"
       )
@@ -142,7 +194,14 @@ function revokeAllLeasesAndClearDnr(): void {
 
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(() => {
+    dnrSessionRuleUnavailable = false
     revokeAllLeasesAndClearDnr()
+  })
+}
+
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(() => {
+    dnrSessionRuleUnavailable = false
   })
 }
 
@@ -452,6 +511,7 @@ chrome.runtime.onConnect.addListener((port) => {
     acquireDnrLease,
     releaseDnrLease,
     registerActiveAbort: (leaseId, ctrl) => activeAbortRegistry.set(leaseId, ctrl),
-    unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId)
+    unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId),
+    allowDelegatedFallbackOnForbidden: true
   })
 })

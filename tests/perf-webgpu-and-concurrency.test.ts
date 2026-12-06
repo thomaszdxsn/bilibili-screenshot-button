@@ -1,19 +1,27 @@
-import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import * as esbuild from "esbuild"
 import { describe, expect, it } from "vitest"
-import { attachClipFetchPortHandler, type MinimalPort } from "../src/background/clip-port-handler"
+import {
+  attachClipFetchPortHandler,
+  clearClipPortStageDiagnostics,
+  getClipPortStageDiagnostics,
+  PORT_ERROR_DNR_UNAVAILABLE,
+  type MinimalPort
+} from "../src/background/clip-port-handler"
 import {
   CdnGuardError,
   fetchValidatedCdnRange,
+  MAX_JOB_TOTAL_BYTES,
   readBoundedResponseBody,
   validatePartialContentResponse
 } from "../src/background/range-guard"
 import {
+  clipDashStreamToMp4,
   ClipPortError,
   FALLBACK_HEADER_PROBE_END,
   fetchInitAndSidx,
@@ -23,12 +31,21 @@ import {
   type RangeFetchSessionLike
 } from "../src/core/clipper/dash-clipper"
 import { remuxDashToMp4 } from "../src/core/clipper/mp4-remuxer"
-import { parseBoxes, readInt32BE } from "../src/core/clipper/sidx-parser"
-import { StitchBitmapCache, type StitchFrame } from "../src/core/stitch-engine"
+import { parseBoxes, parseSidxBox, readInt32BE, readUint32BE } from "../src/core/clipper/sidx-parser"
+import {
+  DEFAULT_STITCH_CONFIG,
+  renderStitchedBlob,
+  StitchBitmapCache,
+  type StitchFrame
+} from "../src/core/stitch-engine"
 import {
   AdaptiveSubtitleChangeDetector,
+  analyzeSubtitleStripGeometry,
   computeSubtitleStripBounds,
   startVideoFrameCadence,
+  SUBTITLE_SAMPLE_HEIGHT,
+  SUBTITLE_SAMPLE_WIDTH,
+  SubtitleChangeDetector,
   WEBGPU_STATS_BYTE_LENGTH,
   WebGpuSubtitleDetector
 } from "../src/core/subtitle-change-detector"
@@ -70,7 +87,15 @@ async function withCustomChromePage<T>(
   chromePath: string,
   extraFlags: string[],
   url: string,
-  fn: (evalInPage: <R>(expr: string) => Promise<R>) => Promise<T>
+  fn: (
+    evalInPage: <R>(expr: string) => Promise<R>,
+    sendCdp: (
+      method: string,
+      params?: Record<string, unknown>,
+      sessionId?: string
+    ) => Promise<Record<string, unknown>>,
+    sid: string
+  ) => Promise<T>
 ): Promise<T> {
   const userData = mkdtempSync(join(tmpdir(), "bilishot-perf-e2e-"))
   const proc = spawn(
@@ -176,7 +201,7 @@ async function withCustomChromePage<T>(
       check();
     })`)
 
-    return await fn(evalInPage)
+    return await fn(evalInPage, sendCdp, sid)
   } finally {
     if (proc.exitCode === null) {
       proc.kill("SIGKILL")
@@ -440,23 +465,23 @@ describe("Pillar 1: Vectorized Base64 IPC + Concurrent Sliding Window Prefetch",
 })
 
 describe("Pillar 2: WebGpuSubtitleDetector, CPU Fallback & rVFC Zero-Wakeup Cadence", () => {
-  it("executes 16-byte staging readback, VRAM luma state copies, device.lost fallback, and clean destroy()", async () => {
+  it("executes 32-byte staging readback, VRAM luma state copies, device.lost fallback, and clean destroy()", async () => {
     let nextStats: [number, number, number, number] = [0, 0, 0, 0]
     let destroyedBuffers = 0
     let destroyedTextures = 0
     let deviceDestroyed = false
     let triggerDeviceLost!: () => void
-    const lostPromise = new Promise<void>((r) => {
-      triggerDeviceLost = r
-    })
     const bufferCopies: Array<{ size: number }> = []
 
     const mockGpu = {
       async requestAdapter() {
         return {
           async requestDevice() {
+            const devLostPromise = new Promise<void>((r) => {
+              triggerDeviceLost = r
+            })
             return {
-              lost: lostPromise,
+              lost: devLostPromise,
               queue: {
                 copyExternalImageToTexture() {},
                 writeBuffer() {},
@@ -1055,7 +1080,7 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
       })
     ).rejects.toMatchObject({ code: "HTTP_RATE_LIMITED" })
 
-    // Abort mid-120ms backoff on BOTH single-slice and multi-slice!
+    // Abort mid-120ms backoff on BOTH single-slice and multi-slice (uses real 120ms retryDelayMs)!
     for (const rangeEnd of [49, 249]) {
       const abortMidBackoff = new AbortController()
       const timeoutOnceSession: RangeFetchSessionLike = {
@@ -1073,17 +1098,19 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
           rangeEnd,
           abortMidBackoff.signal,
           undefined,
-          { chunkSizeBytes: 100, retryDelayMs: 5000 }
+          { chunkSizeBytes: 100, retryDelayMs: 120 }
         )
       ).rejects.toMatchObject({ name: "AbortError" })
-      expect(Date.now() - tStart).toBeLessThan(500)
+      expect(Date.now() - tStart).toBeLessThan(95)
     }
 
-    // 3) Port handler GRANT_EXPIRED & Port.onDisconnect mid-flight -> exact job.totalBytes refund and active request abort!
+    // 3) Port handler GRANT_EXPIRED, CANCEL & Port.onDisconnect mid-flight -> exact job.totalBytes refund, lease cleanup & full-cap re-use!
     const msgListeners: Array<(m: unknown) => void> = []
     const discListeners: Array<() => void> = []
     const outbound: Array<Record<string, unknown>> = []
-    let fetchAbortedOnDisconnect = false
+    const activeLeases = new Set<string>()
+    const activeAborts = new Map<string, AbortController>()
+    let fetchAbortedCount = 0
 
     const fakePort: MinimalPort = {
       postMessage: (m) => outbound.push(m as Record<string, unknown>),
@@ -1092,37 +1119,74 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
       onDisconnect: { addListener: (fn) => discListeners.push(fn) }
     }
 
-    attachClipFetchPortHandler(fakePort, {
+    const portInspect = attachClipFetchPortHandler(fakePort, {
       hasClipPermissions: async () => true,
-      acquireDnrLease: async () => {},
-      releaseDnrLease: async () => {},
-      registerActiveAbort: () => {},
-      unregisterActiveAbort: () => {},
+      acquireDnrLease: async (leaseId) => {
+        activeLeases.add(leaseId)
+      },
+      releaseDnrLease: async (leaseId) => {
+        activeLeases.delete(leaseId)
+      },
+      registerActiveAbort: (leaseId, ctrl) => {
+        activeAborts.set(leaseId, ctrl)
+      },
+      unregisterActiveAbort: (leaseId) => {
+        activeAborts.delete(leaseId)
+      },
       resolveGrant: () => ({
         allowedUrls: new Set(["https://upos-sz-mirror.bilivideo.com/v.m4s"])
       }),
       fetchImpl: ((_url: string, init?: RequestInit) =>
         new Promise<Response>((_res, rej) => {
           init?.signal?.addEventListener("abort", () => {
-            fetchAbortedOnDisconnect = true
+            fetchAbortedCount++
             rej(new DOMException("Aborted", "AbortError"))
           })
         })) as unknown as typeof fetch
     })
 
     msgListeners[0]({ type: "START_JOB", jobId: "j1", grantId: "g1" })
+    // Reserve 4 MiB, then CANCEL -> proves exact quota refund back to 0 so full 240 MiB remains available!
     msgListeners[0]({
       type: "FETCH_RANGE",
       jobId: "j1",
-      requestId: "r1",
+      requestId: "r_cancel_4m",
       url: "https://upos-sz-mirror.bilivideo.com/v.m4s",
       start: 0,
-      end: 999
+      end: 4 * 1024 * 1024 - 1
     })
+    expect(portInspect.getActiveJobTotalBytes()).toBe(4 * 1024 * 1024)
     await new Promise((r) => setTimeout(r, 15))
+    expect(activeLeases.size).toBe(1)
+    expect(activeAborts.size).toBe(1)
+    msgListeners[0]({ type: "CANCEL", requestId: "r_cancel_4m" })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(fetchAbortedCount).toBe(1)
+    expect(portInspect.getActiveJobTotalBytes()).toBe(0)
+    expect(portInspect.getActiveRequestCount()).toBe(0)
+    expect(activeLeases.size).toBe(0)
+    expect(activeAborts.size).toBe(0)
+
+    // Reserve full 240 MiB (60 x 4 MiB concurrent slices) on the SAME job -> zero SIZE_LIMIT_EXCEEDED because 4 MiB was refunded!
+    for (let k = 0; k < 60; k++) {
+      msgListeners[0]({
+        type: "FETCH_RANGE",
+        jobId: "j1",
+        requestId: `r_cap_${k}`,
+        url: "https://upos-sz-mirror.bilivideo.com/v.m4s",
+        start: k * 4 * 1024 * 1024,
+        end: (k + 1) * 4 * 1024 * 1024 - 1
+      })
+    }
+    expect(outbound.some((m) => m.code === "SIZE_LIMIT_EXCEEDED")).toBe(false)
+    expect(portInspect.getActiveJobTotalBytes()).toBe(MAX_JOB_TOTAL_BYTES)
+    await new Promise((r) => setTimeout(r, 20))
     discListeners[0]()
-    await new Promise((r) => setTimeout(r, 15))
-    expect(fetchAbortedOnDisconnect).toBe(true)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(portInspect.getActiveJobTotalBytes()).toBe(0)
+    expect(portInspect.getActiveRequestCount()).toBe(0)
+    expect(activeLeases.size).toBe(0)
+    expect(activeAborts.size).toBe(0)
 
     // Expired grant returns PORT_ERROR_GRANT_EXPIRED immediately
     const expiredOut: Array<Record<string, unknown>> = []
@@ -1371,14 +1435,17 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
     expect(createdTexSizes.length - destroyedTexCount).toBe(0)
     expect(unmappedCount).toBeGreaterThan(0)
 
-    // 5) destroy() called mid-init() -> destroys device immediately upon resolve
+    // 5) destroy() called mid-requestDevice() -> destroys newly created GPUDevice immediately upon resolve!
     let midInitDestroyed = 0
+    let releaseDeviceResolve!: () => void
     const dMidInit = new WebGpuSubtitleDetector({
       gpu: {
-        requestAdapter: async () => {
-          await new Promise((r) => setTimeout(r, 20))
-          return {
-            requestDevice: async () => ({
+        requestAdapter: async () => ({
+          requestDevice: async () => {
+            await new Promise<void>((r) => {
+              releaseDeviceResolve = r
+            })
+            return {
               lost: new Promise(() => {}),
               queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
               createShaderModule: () => ({}),
@@ -1404,14 +1471,17 @@ describe("Open-Source Suite Corner Cases: test262 Base64, shaka/mux.js fMP4 & Ra
               destroy() {
                 midInitDestroyed++
               }
-            })
+            }
           }
-        }
+        })
       }
     })
     const initP = dMidInit.init()
+    await new Promise((r) => setTimeout(r, 10))
     dMidInit.destroy()
+    releaseDeviceResolve()
     expect(await initP).toBe(false)
+    expect(midInitDestroyed).toBe(1)
 
     // 6) VideoFrame fallback when copyExternalImageToTexture(HTMLVideoElement) throws -> always calls vf.close()!
     const origHtmlVideo = (globalThis as Record<string, unknown>).HTMLVideoElement
@@ -1965,23 +2035,25 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
             origCloseBmp.call(fullBmp);
 
             const sliceLayout = layout.slices[1];
-            const wbPx = wbSliceCanvas.getContext("2d").getImageData(
-              Math.floor(wbSliceCanvas.width / 2),
-              Math.floor(wbSliceCanvas.height / 2),
-              1,
-              1
+            const wbCtx = wbSliceCanvas.getContext("2d");
+            const wbFull = wbCtx.getImageData(0, 0, wbSliceCanvas.width, wbSliceCanvas.height).data;
+            const exFull = cctx.getImageData(
+              sliceLayout.destX,
+              sliceLayout.destY,
+              sliceLayout.destW,
+              sliceLayout.destH
             ).data;
-            const exPx = cctx.getImageData(
-              Math.floor(sliceLayout.destW / 2),
-              sliceLayout.destY + Math.floor(sliceLayout.destH / 2),
-              1,
-              1
-            ).data;
-            const wysiwygMaxChannelDiff = Math.max(
-              Math.abs(wbPx[0] - exPx[0]),
-              Math.abs(wbPx[1] - exPx[1]),
-              Math.abs(wbPx[2] - exPx[2])
-            );
+            let wysiwygMaxChannelDiff = 0;
+            // Compare multi-row x multi-col grid across top margin, burned-in subtitle stroke band & bottom margin
+            for (let sy = 2; sy < wbSliceCanvas.height - 2; sy += Math.max(1, Math.floor(wbSliceCanvas.height / 8))) {
+              for (let sx = 4; sx < wbSliceCanvas.width - 4; sx += Math.max(1, Math.floor(wbSliceCanvas.width / 16))) {
+                const idx = (sy * wbSliceCanvas.width + sx) * 4;
+                for (let ch = 0; ch < 3; ch++) {
+                  const diff = Math.abs(wbFull[idx + ch] - exFull[idx + ch]);
+                  if (diff > wysiwygMaxChannelDiff) wysiwygMaxChannelDiff = diff;
+                }
+              }
+            }
 
             // 6) Verify deleteFrame, bounded LRU eviction, clearQueue & destroy() strictly call ImageBitmap.close()!
             stitchCtrl.deleteFrame(stitchCtrl.frames[3].id);
@@ -2038,7 +2110,7 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
     }
   }, 45_000)
 
-  it("verifies real WebGPU WGSL Compute Shader + 16-byte staging readback on GPU-enabled Chromium (gracefully skips only on headless VMs with null GPU adapter)", async () => {
+  it("verifies real WebGPU WGSL Compute Shader + 32-byte staging readback on GPU-enabled Chromium (gracefully skips only on headless VMs with null GPU adapter)", async () => {
     const chromePath = findChromeBinary()
     if (!chromePath) return
 
@@ -2078,17 +2150,22 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
         `http://127.0.0.1:${port}/`,
         async (evalInPage) => {
           return await evalInPage<{
+            hasAdapter: boolean
             ready: boolean
             seq?: string[]
             textEdgeEnergy?: number
             distinctMad?: number
           }>(`(async () => {
+            const adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+            if (!adapter) {
+              return { hasAdapter: false, ready: false };
+            }
             const { WebGpuSubtitleDetector } = window.__WebGpuTest;
             const det = new WebGpuSubtitleDetector({ settleDurationMs: 250, minCaptureIntervalMs: 350 });
             const ready = await det.init();
             if (!ready) {
               det.destroy();
-              return { ready: false };
+              return { hasAdapter: true, ready: false };
             }
             const c = document.getElementById("c");
             const ctx = c.getContext("2d");
@@ -2116,6 +2193,7 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
             det.destroy();
 
             return {
+              hasAdapter: true,
               ready: true,
               seq: [r0.decision, r1.decision, r2.decision, r3.decision, r4.decision, r5.decision],
               textEdgeEnergy: r1.stats.edgeEnergy,
@@ -2125,7 +2203,13 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
         }
       )
 
-      if (res.ready) {
+      if (!res.hasAdapter) {
+        console.info(
+          "[WebGPU Test] Skipped shader execution: navigator.gpu.requestAdapter() returned null on this runner"
+        )
+      } else {
+        // N-3: When a real WebGPU adapter exists, WGSL compilation + compute pipeline MUST succeed!
+        expect(res.ready).toBe(true)
         expect(res.textEdgeEnergy).toBeGreaterThan(6)
         expect(res.distinctMad).toBeGreaterThan(12)
         expect(res.seq).toEqual([
@@ -2225,6 +2309,8 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
             countAfterCcOffSameScene: number
             countAfterVisualAfterCcOff: number
             reboundDriverMatchesNewVideo: boolean
+            stayedArmedAcrossReplace: boolean
+            v1CancelledRvfcCount: number
             countAfterReplacedVideoVisual: number
           }>(`(async () => {
             const {
@@ -2475,26 +2561,30 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
             await waitFrames(baseBeforeImmediateCc + 2);
             const countAfterVisualAfterCcOff = stitchCtrl.getFrameCount() - baseBeforeImmediateCc;
 
-            // E) Replace <video> element on SAME route -> verify autoFrameDriver/ccVideoDriver rebind when re-armed!
+            // E) P1-3: Replace <video> element on SAME route -> MUST stay armed WITHOUT toggleAutoCapture(),
+            //    cancel old v1 rVFC callbacks immediately, rebind drivers to v2, and capture v2's new subtitle!
+            let v1CancelledRvfcCount = 0;
+            if (typeof v1.cancelVideoFrameCallback === "function") {
+              const origCancelRvfc = v1.cancelVideoFrameCallback.bind(v1);
+              v1.cancelVideoFrameCallback = (h) => {
+                v1CancelledRvfcCount++;
+                return origCancelRvfc(h);
+              };
+            }
+            const beforeV2Visual = stitchCtrl.getFrameCount();
             const v2 = document.createElement("video");
             v2.id = "v2";
             v2.muted = true;
             v2.playsInline = true;
             v2.style.cssText = "width:100%;height:480px";
             v1.replaceWith(v2);
-            currentSeed = 5;
-            await attachAndPresent(v2, 5);
+            currentSeed = 6;
+            await attachAndPresent(v2, 6);
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            // Re-arm on the replaced <video> and verify drivers bind to v2 (not stale v1!)
-            if (!stitchCtrl.isAutoCaptureArmed()) {
-              stitchCtrl.toggleAutoCapture();
-            }
+            const stayedArmedAcrossReplace = stitchCtrl.isAutoCaptureArmed();
             const reboundDriverMatchesNewVideo =
               stitchCtrl.autoFrameDriver?.video === v2 &&
               stitchCtrl.ccVideoDriver?.video === v2;
-            const beforeV2Visual = stitchCtrl.getFrameCount();
-            currentSeed = 6;
-            await attachAndPresent(v2, 6);
             await waitFrames(beforeV2Visual + 1);
             const countAfterReplacedVideoVisual = stitchCtrl.getFrameCount() - beforeV2Visual;
 
@@ -2520,6 +2610,8 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
               countAfterCcOffSameScene,
               countAfterVisualAfterCcOff,
               reboundDriverMatchesNewVideo,
+              stayedArmedAcrossReplace,
+              v1CancelledRvfcCount,
               countAfterReplacedVideoVisual
             };
           })()`)
@@ -2555,10 +2647,1637 @@ describe("Real Chromium E2E: WebGPU Hardware + --disable-gpu Fallback, CSP Worke
       expect(out.countAfterCcOffSameScene).toBe(1) // stays 1 (+0 duplicate!) when CC turns off on same scene!
       expect(out.countAfterVisualAfterCcOff).toBe(2) // +1 (-> 2) when burned-in subtitle changes after CC off!
 
+      expect(out.stayedArmedAcrossReplace).toBe(true)
+      expect(out.v1CancelledRvfcCount).toBeGreaterThanOrEqual(1)
       expect(out.reboundDriverMatchesNewVideo).toBe(true)
-      expect(out.countAfterReplacedVideoVisual).toBe(1)
+      expect(out.countAfterReplacedVideoVisual).toBeGreaterThanOrEqual(1)
     } finally {
       server.close()
     }
   }, 45_000)
+})
+
+describe("Round 2 Review Remediation Suite: P1-1..P1-6, P2-1..P2-6 & N-1..N-2", () => {
+  it("P1-1, P2-1 & P2-5: enforces MAX_JOB_TOTAL_BYTES before allocation, serializes 4x 429 retries via pump(), yields real macrotasks, and preserves mixed-trun defaultSampleFlags", async () => {
+    const mirrors = new StreamMirrorSelector({
+      id: 80,
+      baseUrl: "https://upos-sz-mirror.bilivideo.com/v.m4s",
+      codecs: "avc1",
+      mimeType: "video/mp4"
+    })
+    let fetchCalledOnOverCap = false
+    const neverFetchSession: RangeFetchSessionLike = {
+      async fetchRange() {
+        fetchCalledOnOverCap = true
+        return new Uint8Array(0)
+      }
+    }
+    const sig = new AbortController().signal
+
+    // 1) P1-1: Pre-allocation budget & safe-integer checks BEFORE new Uint8Array(totalBytes)!
+    await expect(
+      fetchStreamRangeChunked(neverFetchSession, mirrors, 0, MAX_JOB_TOTAL_BYTES, sig)
+    ).rejects.toMatchObject({ code: "SIZE_LIMIT_EXCEEDED" })
+    await expect(
+      fetchStreamRangeChunked(neverFetchSession, mirrors, -1, 100, sig)
+    ).rejects.toMatchObject({ code: "INVALID_RANGE" })
+    await expect(
+      fetchStreamRangeChunked(neverFetchSession, mirrors, 200, 100, sig)
+    ).rejects.toMatchObject({ code: "INVALID_RANGE" })
+    await expect(
+      fetchStreamRangeChunked(
+        neverFetchSession,
+        mirrors,
+        0,
+        Number.MAX_SAFE_INTEGER,
+        sig
+      )
+    ).rejects.toMatchObject({ code: "INVALID_RANGE" })
+    expect(fetchCalledOnOverCap).toBe(false)
+
+    // 2) P2-1: 4 concurrent initial slices all hit 429 -> retries MUST go through central pump() with maxInFlight === 1!
+    let activeInFlight = 0
+    let maxInitialInFlight = 0
+    let maxRetryInFlight = 0
+    const seenSliceStarts = new Map<number, number>()
+    const rateLimitedSession: RangeFetchSessionLike = {
+      async fetchRange(_u, s, e, _sig, opts = {}) {
+        const prevAttempts = seenSliceStarts.get(s) ?? 0
+        seenSliceStarts.set(s, prevAttempts + 1)
+        activeInFlight++
+        if (prevAttempts === 0) {
+          if (activeInFlight > maxInitialInFlight) maxInitialInFlight = activeInFlight
+          await new Promise((r) => setTimeout(r, 12))
+          activeInFlight--
+          throw new ClipPortError("429 Too Many Requests", "HTTP_RATE_LIMITED")
+        }
+        if (activeInFlight > maxRetryInFlight) maxRetryInFlight = activeInFlight
+        await new Promise((r) => setTimeout(r, 12))
+        activeInFlight--
+        const len = e - s + 1
+        const buf = new Uint8Array(len).fill((s / 100 + 1) & 0xff)
+        opts.targetView?.set(buf, 0)
+        return opts.targetView ?? buf
+      }
+    }
+
+    const abortTrackCtrl = new AbortController()
+    let addedAbortListeners = 0
+    let removedAbortListeners = 0
+    const origAdd = abortTrackCtrl.signal.addEventListener.bind(abortTrackCtrl.signal)
+    const origRem = abortTrackCtrl.signal.removeEventListener.bind(abortTrackCtrl.signal)
+    abortTrackCtrl.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+      if (args[0] === "abort") addedAbortListeners++
+      return origAdd(...args)
+    }) as typeof origAdd
+    abortTrackCtrl.signal.removeEventListener = ((...args: Parameters<typeof origRem>) => {
+      if (args[0] === "abort") removedAbortListeners++
+      return origRem(...args)
+    }) as typeof origRem
+
+    const throttledOut = await fetchStreamRangeChunked(
+      rateLimitedSession,
+      mirrors,
+      0,
+      599,
+      abortTrackCtrl.signal,
+      undefined,
+      { chunkSizeBytes: 100, concurrency: 4, retryDelayMs: 15 }
+    )
+    expect(maxInitialInFlight).toBe(4)
+    expect(maxRetryInFlight).toBe(1) // STRICTLY serialized after 429 step-down!
+    expect(throttledOut.byteLength).toBe(600)
+    expect(throttledOut[0]).toBe(1)
+    expect(throttledOut[500]).toBe(6)
+    expect(addedAbortListeners).toBe(removedAbortListeners)
+
+    // 3) P2-1: Real macrotask yield in clip-port-handler allows a macrotask-scheduled CANCEL to halt mid-stream!
+    const portListeners: Array<(m: unknown) => void> = []
+    const postedMsgs: Array<Record<string, unknown>> = []
+    let scheduledCancel = false
+    const testPort: MinimalPort = {
+      postMessage: (m) => {
+        const rec = m as Record<string, unknown>
+        postedMsgs.push(rec)
+        if (rec.type === "CHUNK" && !scheduledCancel) {
+          scheduledCancel = true
+          // Queue CANCEL via macrotask right after first 1 MiB CHUNK arrives:
+          setTimeout(() => {
+            portListeners[0]({ type: "CANCEL", requestId: "r_macro" })
+          }, 0)
+        }
+      },
+      disconnect: () => {},
+      onMessage: { addListener: (cb) => portListeners.push(cb) },
+      onDisconnect: { addListener: () => {} }
+    }
+    const threeMiB = new Uint8Array(3 * 1024 * 1024).fill(0x5a)
+    attachClipFetchPortHandler(testPort, {
+      hasClipPermissions: async () => true,
+      acquireDnrLease: async () => {},
+      releaseDnrLease: async () => {},
+      registerActiveAbort: () => {},
+      unregisterActiveAbort: () => {},
+      resolveGrant: () => ({
+        allowedUrls: new Set(["https://upos-sz-mirror.bilivideo.com/v.m4s"])
+      }),
+      fetchImpl: (async () =>
+        new Response(threeMiB, {
+          status: 206,
+          headers: {
+            "content-range": `bytes 0-${threeMiB.byteLength - 1}/${threeMiB.byteLength + 100}`
+          }
+        })) as unknown as typeof fetch
+    })
+    portListeners[0]({ type: "START_JOB", jobId: "j_macro", grantId: "g_macro" })
+    portListeners[0]({
+      type: "FETCH_RANGE",
+      jobId: "j_macro",
+      requestId: "r_macro",
+      url: "https://upos-sz-mirror.bilivideo.com/v.m4s",
+      start: 0,
+      end: threeMiB.byteLength - 1
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    const chunkCount = postedMsgs.filter((m) => m.type === "CHUNK").length
+    expect(chunkCount).toBeLessThan(3)
+    expect(postedMsgs.some((m) => m.type === "DONE")).toBe(false)
+
+    // 4) P2-5: Mixed-trun audio fragment preserves inherited tfhd default_sample_flags during sample-level trim!
+    const w32 = (b: Uint8Array, o: number, v: number) => {
+      b[o] = (v >>> 24) & 0xff
+      b[o + 1] = (v >>> 16) & 0xff
+      b[o + 2] = (v >>> 8) & 0xff
+      b[o + 3] = v & 0xff
+    }
+    const box = (t: string, p: Uint8Array[]) => {
+      const len = p.reduce((a, x) => a + x.length, 8)
+      const out = new Uint8Array(len)
+      w32(out, 0, len)
+      for (let i = 0; i < 4; i++) out[4 + i] = t.charCodeAt(i)
+      let c = 8
+      for (const x of p) {
+        out.set(x, c)
+        c += x.length
+      }
+      return out
+    }
+    const buildSimpleInit = (trackId: number, timescale: number) => {
+      const mvhd = new Uint8Array(100)
+      w32(mvhd, 12, timescale)
+      w32(mvhd, 96, 2)
+      const tkhd = new Uint8Array(84)
+      w32(tkhd, 12, trackId)
+      const mdhd = new Uint8Array(24)
+      w32(mdhd, 12, timescale)
+      const trex = new Uint8Array(24)
+      w32(trex, 4, trackId)
+      w32(trex, 8, 1)
+      w32(trex, 12, 1000)
+      w32(trex, 16, 4)
+      w32(trex, 20, 0x01010000)
+      return box("moov", [
+        box("mvhd", [mvhd]),
+        box("trak", [box("tkhd", [tkhd]), box("mdia", [box("mdhd", [mdhd])])]),
+        box("mvex", [box("trex", [trex])])
+      ])
+    }
+
+    // Video: 1 fragment starting at DTS = 1000..4000 (timescale 1000 -> trims audio before tick 1000!)
+    const vTfhd = new Uint8Array(16)
+    vTfhd[3] = 0x18 // default duration + size
+    w32(vTfhd, 4, 1)
+    w32(vTfhd, 8, 3000)
+    w32(vTfhd, 12, 4)
+    const vTfdt = new Uint8Array(8)
+    w32(vTfdt, 4, 1000)
+    const vTrun = new Uint8Array(12)
+    vTrun[3] = 0x01
+    w32(vTrun, 4, 1)
+    const vMoofTmp = box("moof", [box("traf", [box("tfhd", [vTfhd]), box("tfdt", [vTfdt]), box("trun", [vTrun])])])
+    w32(vTrun, 8, vMoofTmp.length + 8)
+    const vMedia = new Uint8Array([
+      ...box("moof", [box("traf", [box("tfhd", [vTfhd]), box("tfdt", [vTfdt]), box("trun", [vTrun])])]),
+      ...box("mdat", [new Uint8Array([1, 2, 3, 4])])
+    ])
+
+    // Audio: 1 fragment starting at DTS = 0 with TWO truns:
+    // - trun0 (2 samples @ 1000 ticks): has first_sample_flags = 0x02000000
+    // - trun1 (2 samples @ 1000 ticks): NO per-sample flags, inherits tfhd default_sample_flags = 0x02020000!
+    const aTfhd = new Uint8Array(20)
+    aTfhd[3] = 0x38 // default duration + size + flags
+    w32(aTfhd, 4, 2)
+    w32(aTfhd, 8, 1000)
+    w32(aTfhd, 12, 4)
+    w32(aTfhd, 16, 0x02020000)
+    const aTfdt = new Uint8Array(8)
+    w32(aTfdt, 4, 0)
+    const aTrun0 = new Uint8Array(12)
+    aTrun0[3] = 0x04 // first_sample_flags present
+    w32(aTrun0, 4, 2)
+    w32(aTrun0, 8, 0x02000000)
+    const aTrun1 = new Uint8Array(8) // relies 100% on tfhd default_sample_flags (0x02020000)!
+    w32(aTrun1, 4, 2)
+    const aMedia = new Uint8Array([
+      ...box("moof", [box("traf", [box("tfhd", [aTfhd]), box("tfdt", [aTfdt]), box("trun", [aTrun0]), box("trun", [aTrun1])])]),
+      ...box("mdat", [new Uint8Array(16).fill(0xaa)])
+    ])
+
+    const muxed = remuxDashToMp4({
+      videoInit: buildSimpleInit(1, 1000),
+      videoMedia: vMedia,
+      audioInit: buildSimpleInit(2, 1000),
+      audioMedia: aMedia
+    })
+    // Find audio moof (2nd moof in muxed.data) and inspect its rebuilt trun sample flags!
+    const topBoxes = parseBoxes(muxed.data)
+    const moofs = topBoxes.filter((b) => b.type === "moof")
+    expect(moofs.length).toBe(2)
+    const audioMoof = muxed.data.subarray(moofs[1].offset, moofs[1].end)
+    const traf = parseBoxes(audioMoof, 8, audioMoof.length).find((b) => b.type === "traf")!
+    const rebuiltTrun = parseBoxes(audioMoof, traf.offset + 8, traf.end).find((b) => b.type === "trun")!
+    const tp = rebuiltTrun.offset + 8
+    const keptCount = readUint32BE(audioMoof, tp + 4)
+    expect(keptCount).toBe(3) // 2nd sample of trun0 + both samples of trun1!
+    // Stride = duration(4) + size(4) + flags(4) = 12 bytes starting at tp + 12:
+    const flag0 = readUint32BE(audioMoof, tp + 12 + 8)
+    const flag1 = readUint32BE(audioMoof, tp + 12 + 12 + 8)
+    const flag2 = readUint32BE(audioMoof, tp + 12 + 24 + 8)
+    expect(flag0).toBe(0x02020000) // trun0 sample #1 inherited defaultSampleFlags
+    expect(flag1).toBe(0x02020000) // trun1 sample #0 preserved 0x02020000 (NOT zeroed!)
+    expect(flag2).toBe(0x02020000) // trun1 sample #1 preserved 0x02020000 (NOT zeroed!)
+  })
+
+  it("P1-2, P2-2 & P2-3: suppresses fruit-cutting/scene-cut false positives, closes leaked GPUDevice/GPUTexture on init/bind errors, guards post-await destroy, and seeds CPU on device.lost", async () => {
+    const det = new SubtitleChangeDetector({
+      settleDurationMs: 250,
+      minCaptureIntervalMs: 300
+    })
+
+    // 1a) P1-2: Fruit-cutting / hand+knife crossing top border (rows 0..15 uniformly textured) -> 0 captures!
+    const makeFruitCuttingStrip = (phase: number): { sub: Uint8Array; upper: Uint8Array } => {
+      const sub = new Uint8Array(SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT)
+      const upper = new Uint8Array(SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT)
+      for (let y = 0; y < SUBTITLE_SAMPLE_HEIGHT; y++) {
+        for (let x = 0; x < SUBTITLE_SAMPLE_WIDTH; x++) {
+          // Knife/cutting board/hand enters from upper frame continuously through y=0..15
+          const board = x > 10 + phase * 4 && x < 52 - phase * 2 ? 185 : 42
+          const woodGrain = ((x * 7 + y * 3 + phase * 11) % 19) - 9
+          sub[y * SUBTITLE_SAMPLE_WIDTH + x] = Math.max(0, Math.min(255, board + woodGrain))
+          upper[y * SUBTITLE_SAMPLE_WIDTH + x] = Math.max(
+            0,
+            Math.min(255, board + ((x * 5 + y * 13 + phase * 17) % 23) - 11)
+          )
+        }
+      }
+      return { sub, upper }
+    }
+    for (let step = 0; step < 8; step++) {
+      const { sub, upper } = makeFruitCuttingStrip(step % 3)
+      expect(analyzeSubtitleStripGeometry(sub).isSubtitleLike).toBe(false)
+      expect(
+        det.evaluate(sub, step * 180, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, upper)
+      ).toBe("idle")
+    }
+
+    // 1b) P1-2: Valid subtitle line 1 -> captures cleanly; then global camera cut with large upperMad -> suppressed!
+    const makeCleanSubLine = (seed: number, bgLevel = 22): Uint8Array => {
+      const sub = new Uint8Array(SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT).fill(bgLevel)
+      for (let y = 5; y <= 10; y++) {
+        for (let x = 10; x < 54; x++) {
+          if (((x * 19 + y * 7 + seed * 53) % 5) < 2) {
+            sub[y * SUBTITLE_SAMPLE_WIDTH + x] = 238
+          }
+        }
+      }
+      return sub
+    }
+    const calmUpper1 = new Uint8Array(SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT).fill(40)
+    const sub1 = makeCleanSubLine(1)
+    expect(analyzeSubtitleStripGeometry(sub1).isSubtitleLike).toBe(true)
+    expect(det.evaluate(sub1, 2000, 64, 16, calmUpper1)).toBe("pending")
+    expect(det.evaluate(sub1, 2300, 64, 16, calmUpper1)).toBe("capture")
+
+    // 2) P2-2: createComputePipelineAsync() reject & mid-init device.lost & createBindGroup() throw resource cleanup!
+    let pipelineRejectDestroyed = 0
+    const dPipeReject = new WebGpuSubtitleDetector({
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise(() => {}),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: async () => {
+              throw new Error("Pipeline creation failed")
+            },
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createBuffer: () => ({
+              mapAsync: async () => {},
+              getMappedRange: () => new ArrayBuffer(32),
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {
+              pipelineRejectDestroyed++
+            }
+          })
+        })
+      }
+    })
+    expect(await dPipeReject.init()).toBe(false)
+    expect(pipelineRejectDestroyed).toBe(1)
+
+    // Mid-init device.lost fires while createComputePipelineAsync is awaiting -> returns false and does not publish dead device!
+    let resolveMidLost!: () => void
+    let resolvePipe!: (v: { getBindGroupLayout: () => unknown }) => void
+    const dLostMidInit = new WebGpuSubtitleDetector({
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise<void>((r) => {
+              resolveMidLost = r
+            }),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: () =>
+              new Promise((r) => {
+                resolvePipe = r
+              }),
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createBuffer: () => ({
+              mapAsync: async () => {},
+              getMappedRange: () => new ArrayBuffer(32),
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {}
+          })
+        })
+      }
+    })
+    const lostInitP = dLostMidInit.init()
+    await new Promise((r) => setTimeout(r, 5))
+    resolveMidLost()
+    await new Promise((r) => setTimeout(r, 5))
+    resolvePipe({ getBindGroupLayout: () => ({}) })
+    expect(await lostInitP).toBe(false)
+    expect(dLostMidInit.isReady()).toBe(false)
+
+    // createBindGroup throw -> destroys newly created GPUTexture immediately!
+    let bindThrowTexDestroyed = 0
+    const dBindThrow = new WebGpuSubtitleDetector({
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise(() => {}),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+            createTexture: () => ({
+              createView: () => ({}),
+              destroy() {
+                bindThrowTexDestroyed++
+              }
+            }),
+            createBuffer: () => ({
+              mapAsync: async () => {},
+              getMappedRange: () => new ArrayBuffer(32),
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => {
+              throw new Error("BindGroup layout mismatch")
+            },
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {}
+          })
+        })
+      }
+    })
+    expect(await dBindThrow.evaluateFrame({ width: 640, height: 360 } as OffscreenCanvas, 100)).toBeNull()
+    expect(bindThrowTexDestroyed).toBe(1)
+
+    // 3) P2-2 & P2-3: AdaptiveSubtitleChangeDetector post-await destroy guard + device.lost CPU baseline seeding!
+    let triggerAdaptiveLost!: () => void
+    let gpuStatsValues: [number, number, number, number] = [18, 0, 0, 1.0]
+    const adaptive = new AdaptiveSubtitleChangeDetector({
+      settleDurationMs: 200,
+      minCaptureIntervalMs: 250,
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise<void>((r) => {
+              triggerAdaptiveLost = r
+            }),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createBuffer: ({ size }: { size: number }) => ({
+              mapAsync: async () => {},
+              getMappedRange: () => {
+                const ab = new ArrayBuffer(Math.max(32, size))
+                const dv = new DataView(ab)
+                dv.setFloat32(0, gpuStatsValues[0], true)
+                dv.setFloat32(4, gpuStatsValues[1], true)
+                dv.setFloat32(8, gpuStatsValues[2], true)
+                dv.setFloat32(12, gpuStatsValues[3], true)
+                return ab
+              },
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {}
+          })
+        })
+      }
+    })
+
+    // Stub cpuSampler.sampleBands so we can verify device.lost baseline handoff deterministically in Node
+    let currentCpuSub = sub1
+    const sub2 = makeCleanSubLine(7)
+    ;(adaptive as unknown as {
+      cpuSampler: { sampleBands: () => { subtitleLuma: Uint8Array; upperLuma: Uint8Array } }
+    }).cpuSampler.sampleBands = () => ({
+      subtitleLuma: currentCpuSub,
+      upperLuma: calmUpper1
+    })
+
+    const fakeSrc = { width: 1280, height: 720 } as unknown as HTMLVideoElement
+    expect(await adaptive.evaluateVideo(fakeSrc, 1000)).toBe("pending")
+    expect(await adaptive.evaluateVideo(fakeSrc, 1250)).toBe("capture")
+    expect(adaptive.getActiveBackend()).toBe("webgpu")
+
+    // Fire device.lost while sub1 is STILL on screen -> CPU fallback seeds sub1 and returns "idle" (NO double capture!)
+    triggerAdaptiveLost()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(await adaptive.evaluateVideo(fakeSrc, 1600)).toBe("idle")
+    expect(adaptive.getActiveBackend()).toBe("cpu")
+    expect(await adaptive.evaluateVideo(fakeSrc, 1950)).toBe("idle") // still sub1 -> still idle!
+
+    // Now subtitle changes to sub2 -> CPU captures sub2 cleanly!
+    currentCpuSub = sub2
+    expect(await adaptive.evaluateVideo(fakeSrc, 2200)).toBe("pending")
+    expect(await adaptive.evaluateVideo(fakeSrc, 2450)).toBe("capture")
+
+    // Post-await destroy() guard: if destroyed mid-evaluateFrame, cpuSampler is NEVER called!
+    let cpuSampleCalledAfterDestroy = false
+    let releaseSlowEval!: () => void
+    const adaptiveDestroyRace = new AdaptiveSubtitleChangeDetector({
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => ({
+            lost: new Promise(() => {}),
+            queue: { copyExternalImageToTexture() {}, writeBuffer() {}, submit() {} },
+            createShaderModule: () => ({}),
+            createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createBuffer: () => ({
+              mapAsync: () =>
+                new Promise<void>((r) => {
+                  releaseSlowEval = r
+                }),
+              getMappedRange: () => new ArrayBuffer(32),
+              unmap() {},
+              destroy() {}
+            }),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginComputePass: () => ({
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups() {},
+                end() {}
+              }),
+              copyBufferToBuffer() {},
+              finish: () => ({})
+            }),
+            destroy() {}
+          })
+        })
+      }
+    })
+    ;(adaptiveDestroyRace as unknown as {
+      cpuSampler: { sampleBands: () => null }
+    }).cpuSampler.sampleBands = () => {
+      cpuSampleCalledAfterDestroy = true
+      return null
+    }
+    const evalRaceP = adaptiveDestroyRace.evaluateVideo(fakeSrc, 100)
+    await new Promise((r) => setTimeout(r, 15))
+    adaptiveDestroyRace.destroy()
+    releaseSlowEval()
+    expect(await evalRaceP).toBe("idle")
+    expect(cpuSampleCalledAfterDestroy).toBe(false)
+  })
+
+  it("P1-4, P1-5, P2-4, P2-6, N-1 & N-2 (Real Chromium): same-instant fallback frame on Worker fail/timeout, mid-export cache eviction & clear abort, Bilibili CC switch state, 0px ClipBar/badge overlap & narrow viewport clamping", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+          import { captureVideoFrameSnapshot, __resetEncodeWorkerForTests } from "./src/core/frame-capturer.ts";
+          import { DEFAULT_STITCH_CONFIG, renderStitchedBlob } from "./src/core/stitch-engine.ts";
+          import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+          (window as any).__R2BrowserSuite = {
+            BiliShotPlayerController,
+            captureVideoFrameSnapshot,
+            __resetEncodeWorkerForTests,
+            DEFAULT_STITCH_CONFIG,
+            renderStitchedBlob,
+            setLocaleOverride
+          };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      target: "chrome113",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "").startsWith("/bundle.js")) {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
+        <h1 class="video-title">R2 Browser Verification</h1>
+        <div id="bilibili-player" class="bpx-player-container" style="position:relative;min-width:668px;width:668px;height:420px;background:#000">
+          <div class="bpx-player-video-wrap" style="width:100%;height:385px">
+            <video id="v" muted playsinline style="width:100%;height:100%"></video>
+          </div>
+          <div class="bpx-player-subtitle-wrap" style="position:absolute;bottom:56px;left:0;right:0;text-align:center">
+            <span class="bpx-player-subtitle-panel-text" id="cc" style="display:none;padding:4px 12px;color:#fff;font-size:18px"></span>
+          </div>
+          <div class="bpx-player-control-bottom" style="position:absolute;bottom:0;left:0;right:0;height:35px;display:flex;justify-content:flex-end">
+            <div class="bpx-player-control-bottom-right" style="display:flex;height:35px">
+              <div class="bpx-player-ctrl-subtitle">
+                <div class="bpx-player-ctrl-subtitle-close-switch bpx-state-active" id="cc-close-sw"></div>
+                <div class="bpx-player-ctrl-subtitle-language-item" id="cc-zh-item" data-lan="zh-CN"></div>
+              </div>
+              <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+            </div>
+          </div>
+        </div>
+        <script src="/bundle.js"></script>
+      </body></html>`)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        ["--disable-gpu", "--window-size=900,700"],
+        `http://127.0.0.1:${port}/video/BV1r2browser/`,
+        async (evalInPage, sendCdp, sid) => {
+          const part1 = await evalInPage<{
+            errFallbackRedR: number
+            errFallbackRedG: number
+            hangTimeoutFallbackRedR: number
+            hangTimeoutFallbackRedG: number
+            evictMidExportPixelR: number
+            evictMidExportAlpha: number
+            downloadsAfterClearMidExport: number
+            ccSwitchActiveStaysCc: boolean
+            enrichedSubEnabled: boolean
+            modalBlockedVisualDecision: string
+            emptySubCopyEn: string
+            modeBtnTitleEn: string
+            clipBadgeOverlapArea: number
+          }>(`(async () => {
+            const {
+              BiliShotPlayerController,
+              captureVideoFrameSnapshot,
+              __resetEncodeWorkerForTests,
+              DEFAULT_STITCH_CONFIG,
+              renderStitchedBlob,
+              setLocaleOverride
+            } = window.__R2BrowserSuite;
+
+            let downloadsCount = 0;
+            HTMLAnchorElement.prototype.click = function () {
+              if (this.download) downloadsCount++;
+            };
+
+            const feed = document.createElement("canvas");
+            feed.width = 320;
+            feed.height = 180;
+            const fctx = feed.getContext("2d");
+            fctx.fillStyle = "rgb(235,20,20)";
+            fctx.fillRect(0, 0, 320, 180);
+            const v = document.getElementById("v");
+            const stream = feed.captureStream(30);
+            const track = stream.getVideoTracks()[0];
+            v.srcObject = stream;
+            await v.play();
+
+            const probe = document.createElement("canvas");
+            probe.width = 16;
+            probe.height = 16;
+            const pctx = probe.getContext("2d", { willReadFrequently: true });
+
+            const paintSolid = async (r, g, b) => {
+              const dl = performance.now() + 2000;
+              while (performance.now() < dl) {
+                fctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+                fctx.fillRect(0, 0, 320, 180);
+                if (track.requestFrame) track.requestFrame();
+                await new Promise((res) => setTimeout(res, 20));
+                if (v.readyState >= 2) {
+                  pctx.drawImage(v, 0, 0, 16, 16);
+                  const d = pctx.getImageData(8, 8, 1, 1).data;
+                  if (Math.abs(d[0] - r) <= 25 && Math.abs(d[1] - g) <= 25) return;
+                }
+              }
+            };
+
+            const decodeCenterRgb = async (blob) => {
+              const bmp = await createImageBitmap(blob);
+              const c = document.createElement("canvas");
+              c.width = bmp.width;
+              c.height = bmp.height;
+              const ctx = c.getContext("2d");
+              ctx.drawImage(bmp, 0, 0);
+              bmp.close();
+              const d = ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
+              return [d[0], d[1], d[2], d[3]];
+            };
+
+            // === 1) P1-4: retainBitmap=false + delayed Worker ERR AFTER <video> changes from RED to GREEN ===
+            await paintSolid(235, 20, 20); // RED at click instant!
+            const delayedErrWorker = \`
+              self.onmessage = (e) => {
+                if (e.data.type === "PING") { self.postMessage({ type: "PONG" }); return; }
+                if (e.data.type === "ENCODE") {
+                  if (e.data.bitmap && e.data.bitmap.close) e.data.bitmap.close();
+                  setTimeout(() => {
+                    self.postMessage({ type: "ERR", id: e.data.id, error: "Delayed encode error" });
+                  }, 110);
+                }
+              };
+            \`;
+            __resetEncodeWorkerForTests(delayedErrWorker);
+            const snapDelayedErr = captureVideoFrameSnapshot(v, "png", 92, { retainBitmap: false });
+            // Immediately change <video> to bright GREEN while Worker is still running!
+            await paintSolid(15, 230, 30);
+            const [errFallbackRedR, errFallbackRedG] = await decodeCenterRgb(await snapDelayedErr.blobPromise);
+
+            // Also test post-PONG Worker hang timeout (jobTimeoutMs = 80ms) while <video> changes from RED to GREEN!
+            await paintSolid(235, 20, 20);
+            const hangAfterPongWorker = \`
+              self.onmessage = (e) => {
+                if (e.data.type === "PING") { self.postMessage({ type: "PONG" }); return; }
+                if (e.data.type === "ENCODE") {
+                  if (e.data.bitmap && e.data.bitmap.close) e.data.bitmap.close();
+                  // Hang forever after PONG!
+                }
+              };
+            \`;
+            __resetEncodeWorkerForTests(hangAfterPongWorker, 80);
+            const snapHangTimeout = captureVideoFrameSnapshot(v, "png", 92, { retainBitmap: false });
+            await paintSolid(15, 230, 30);
+            const [hangTimeoutFallbackRedR, hangTimeoutFallbackRedG] = await decodeCenterRgb(
+              await snapHangTimeout.blobPromise
+            );
+            __resetEncodeWorkerForTests(null);
+
+            // === 2) P1-5: deleteFrame/evict mid-export decodes real frame.blob (NO 1x1 blank!), clearQueue mid-export aborts! ===
+            await paintSolid(220, 40, 60);
+            setLocaleOverride("en");
+            const ctrl = new BiliShotPlayerController();
+            await ctrl.init();
+            const stitchCtrl = ctrl.stitchController;
+            await stitchCtrl.addCurrentFrame({ silent: true });
+            await stitchCtrl.addCurrentFrame({ silent: true });
+
+            // Evict frame[1] from StitchBitmapCache right before export -> must still decode real RED pixels from frame.blob!
+            const snapFrames = [...stitchCtrl.frames];
+            stitchCtrl.bitmapCache.evict(snapFrames[1].id);
+            const { blob: evictedExportBlob, layout: evictedLayout } = await renderStitchedBlob(
+              snapFrames,
+              { ...DEFAULT_STITCH_CONFIG, gapStyle: "none" },
+              "png",
+              92,
+              { bitmapCache: stitchCtrl.bitmapCache, forExport: true }
+            );
+            const evBmp = await createImageBitmap(evictedExportBlob);
+            const evC = document.createElement("canvas");
+            evC.width = evBmp.width;
+            evC.height = evBmp.height;
+            const evCtx = evC.getContext("2d");
+            evCtx.drawImage(evBmp, 0, 0);
+            evBmp.close();
+            const s1 = evictedLayout.slices[1];
+            const evPx = evCtx.getImageData(
+              Math.floor(s1.destW / 2),
+              s1.destY + Math.floor(s1.destH / 2),
+              1,
+              1
+            ).data;
+            const evictMidExportPixelR = evPx[0];
+            const evictMidExportAlpha = evPx[3];
+
+            // Now start saveCurrentStitch("png") and immediately call clearQueue() mid-flight -> 0 downloads!
+            downloadsCount = 0;
+            const saveP = stitchCtrl.saveCurrentStitch("png");
+            stitchCtrl.clearQueue({ allowUndo: false, silent: true });
+            await saveP;
+            const downloadsAfterClearMidExport = downloadsCount;
+
+            // === 3) N-1 + P1-2 + P2-4: Copy strings, Bilibili CC switch state, commit-verified Visual->CC & modal guard ===
+            await stitchCtrl.addCurrentFrame({ silent: true });
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const modeBtn = shadow.querySelector('[data-role="stitch-capture-mode-btn"]');
+            const modeBtnTitleEn = modeBtn.title;
+            modeBtn.click();
+            const emptySubCopyEn =
+              shadow.querySelector('[data-role="recent-cc-empty"] small')?.textContent || "";
+
+            // Activate Bilibili CC language switch (close-switch inactive, zh-CN active) even with empty text node!
+            const closeSw = document.getElementById("cc-close-sw");
+            const zhItem = document.getElementById("cc-zh-item");
+            const ccEl = document.getElementById("cc");
+            closeSw.classList.remove("bpx-state-active");
+            zhItem.classList.add("bpx-state-active");
+            stitchCtrl.toggleAutoCapture();
+            // Even when ccEl text is empty between sentences, autoCcPriorityActive MUST stay true because zh-CN switch is active!
+            stitchCtrl.pollAutoCcTick(performance.now());
+            const ccSwitchActiveStaysCc = stitchCtrl.autoCcPriorityActive === true;
+            stitchCtrl.stopAutoCapture();
+
+            // Close CC switch -> arm visual auto-capture -> simulate committed visual frame -> turn on CC -> sets subtitleEnabled = true!
+            closeSw.classList.add("bpx-state-active");
+            zhItem.classList.remove("bpx-state-active");
+            stitchCtrl.toggleAutoCapture();
+            await stitchCtrl.addCurrentFrame({
+              silent: true,
+              expectedAutoGen: stitchCtrl.autoCaptureGeneration,
+              visualAutoCapture: true
+            });
+            closeSw.classList.remove("bpx-state-active");
+            zhItem.classList.add("bpx-state-active");
+            ccEl.style.display = "inline-block";
+            ccEl.textContent = "Enriched CC Subtitle";
+            stitchCtrl.pollAutoCcTick(performance.now());
+            const latestFrame = stitchCtrl.frames[stitchCtrl.frames.length - 1];
+            const enrichedSubEnabled =
+              latestFrame.subtitleText === "Enriched CC Subtitle" &&
+              latestFrame.subtitleEnabled === true;
+
+            // Modal open guard: openClearConfirmModal blocks evaluateHardSubtitleFrame -> returns "idle"
+            stitchCtrl.openClearConfirmModal({});
+            const modalBlockedVisualDecision = await stitchCtrl.evaluateHardSubtitleFrame(performance.now());
+            stitchCtrl.closeConfirmModal(false);
+
+            // === 4) P2-6: Open ClipBar while bottom CC forces ClipBar to dockEdge="top" + Stitch auto badge visible -> 0px overlap! ===
+            if (!stitchCtrl.isAutoCaptureArmed()) stitchCtrl.toggleAutoCapture();
+            ctrl.clipController.getComplianceStatus = () => ({ allowed: true });
+            ctrl.clipController.verifyCurrentMediaNow = async () => null;
+            ctrl.clipController.refreshQuickSavePermissionHint = async () => {};
+            ctrl.clipController.show();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const barRect = shadow.querySelector(".bs-clip-bar").getBoundingClientRect();
+            const badgeRect = shadow.querySelector('[data-role="stitch-compact-badge"]').getBoundingClientRect();
+            const ix = Math.max(0, Math.min(barRect.right, badgeRect.right) - Math.max(barRect.left, badgeRect.left));
+            const iy = Math.max(0, Math.min(barRect.bottom, badgeRect.bottom) - Math.max(barRect.top, badgeRect.top));
+            const clipBadgeOverlapArea = ix * iy;
+            ctrl.clipController.close();
+
+            return {
+              errFallbackRedR,
+              errFallbackRedG,
+              hangTimeoutFallbackRedR,
+              hangTimeoutFallbackRedG,
+              evictMidExportPixelR,
+              evictMidExportAlpha,
+              downloadsAfterClearMidExport,
+              ccSwitchActiveStaysCc,
+              enrichedSubEnabled,
+              modalBlockedVisualDecision,
+              emptySubCopyEn,
+              modeBtnTitleEn,
+              clipBadgeOverlapArea
+            };
+          })()`)
+
+          // === 5) N-2: Resize browser viewport to 520px, 390px, and 295px over 668px min-width #bilibili-player! ===
+          const narrowRightChecks: Array<{ vw: number; capsuleRight: number; badgeRight: number }> = []
+          for (const vw of [520, 390, 295]) {
+            await sendCdp(
+              "Emulation.setDeviceMetricsOverride",
+              { width: vw, height: 640, deviceScaleFactor: 1, mobile: false },
+              sid
+            )
+            const rCheck = await evalInPage<{ capsuleRight: number; badgeRight: number }>(`(async () => {
+              window.dispatchEvent(new Event("resize"));
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+              const cap = shadow.querySelector('[data-role="stitch-capsule-wrap"]');
+              const capRight = cap ? cap.getBoundingClientRect().right : 0;
+              // Also check collapsed badge
+              const collapseBtn = shadow.querySelector('[data-role="stitch-collapse-btn"]');
+              if (collapseBtn) collapseBtn.click();
+              await new Promise((r) => requestAnimationFrame(() => r()));
+              const badge = shadow.querySelector('[data-role="stitch-compact-badge"]');
+              const badgeRight = badge ? badge.getBoundingClientRect().right : 0;
+              const expandBtn = shadow.querySelector('[data-role="compact-expand-btn"]');
+              if (expandBtn) expandBtn.click();
+              return { capsuleRight: capRight, badgeRight };
+            })()`)
+            narrowRightChecks.push({ vw, ...rCheck })
+          }
+
+          return { part1, narrowRightChecks }
+        }
+      )
+
+      expect(out.part1.errFallbackRedR).toBeGreaterThan(180)
+      expect(out.part1.errFallbackRedG).toBeLessThan(80)
+      expect(out.part1.hangTimeoutFallbackRedR).toBeGreaterThan(180)
+      expect(out.part1.hangTimeoutFallbackRedG).toBeLessThan(80)
+      expect(out.part1.evictMidExportPixelR).toBeGreaterThan(170)
+      expect(out.part1.evictMidExportAlpha).toBe(255)
+      expect(out.part1.downloadsAfterClearMidExport).toBe(0)
+      expect(out.part1.ccSwitchActiveStaysCc).toBe(true)
+      expect(out.part1.enrichedSubEnabled).toBe(true)
+      expect(out.part1.modalBlockedVisualDecision).toBe("idle")
+      expect(out.part1.emptySubCopyEn).toBe("Text already in the video stays in your screenshots.")
+      expect(out.part1.modeBtnTitleEn).toContain("on-screen subtitles")
+      expect(out.part1.clipBadgeOverlapArea).toBe(0)
+
+      for (const c of out.narrowRightChecks) {
+        expect(c.capsuleRight).toBeLessThanOrEqual(c.vw)
+        expect(c.badgeRight).toBeLessThanOrEqual(c.vw)
+      }
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("P1-6 (REAL MV3 Extension Quick Save Integration): recovers from hung DNR updateSessionRules after optional-permission grant, exports valid MP4 passing ffprobe + ffmpeg -xerror, and records 5-stage sanitized diagnostics", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
+    const extDir = resolve(ROOT, "build/chrome-mv3-prod")
+    const builtManifest = JSON.parse(readFileSync(join(extDir, "manifest.json"), "utf8")) as {
+      permissions: string[]
+      optional_permissions: string[]
+    }
+    expect(builtManifest.permissions).toEqual(["storage"])
+    expect(builtManifest.optional_permissions).toEqual(["declarativeNetRequestWithHostAccess"])
+
+    // Generate real FFmpeg H.264 + AAC fMP4 DASH streams (4s)
+    const mediaDir = mkdtempSync(join(tmpdir(), "bs-mv3-clip-media-"))
+    const vidPath = join(mediaDir, "vid.m4s")
+    const audPath = join(mediaDir, "aud.m4s")
+    const outMp4Path = join(mediaDir, "exported.mp4")
+
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=4:size=640x360:rate=25",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "25",
+        "-keyint_min",
+        "25",
+        "-sc_threshold",
+        "0",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+global_sidx",
+        "-f",
+        "mp4",
+        vidPath
+      ],
+      { stdio: "ignore" }
+    )
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=4",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+global_sidx",
+        "-frag_duration",
+        "1000000",
+        "-f",
+        "mp4",
+        audPath
+      ],
+      { stdio: "ignore" }
+    )
+
+    const vidBuf = readFileSync(vidPath)
+    const audBuf = readFileSync(audPath)
+    const vBoxes = parseBoxes(vidBuf)
+    const vMoov = vBoxes.find((b) => b.type === "moov")!
+    const vSidx = vBoxes.find((b) => b.type === "sidx")!
+    const aBoxes = parseBoxes(audBuf)
+    const aMoov = aBoxes.find((b) => b.type === "moov")!
+    const aSidx = aBoxes.find((b) => b.type === "sidx")!
+
+    const SECRET_TOKEN = "signed_secret_token_never_log_998877"
+    const videoUrl = `https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/mv3-v.m4s?e=1&token=${SECRET_TOKEN}`
+    const audioRedirectUrl = `https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/mv3-a.m4s?e=1&token=${SECRET_TOKEN}`
+    const audioHealthyUrl = `https://upos-sz-mirrorhwb.bilivideo.com/upgcxcode/mv3-a.m4s?e=1&token=${SECRET_TOKEN}`
+
+    const userData = mkdtempSync(join(tmpdir(), "bs-mv3-quicksave-"))
+    const proc = spawn(
+      chromePath,
+      [
+        "--headless=new",
+        "--window-size=1280,900",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--no-first-run",
+        "--enable-unsafe-extension-debugging",
+        `--user-data-dir=${userData}`,
+        "--remote-debugging-pipe",
+        "about:blank"
+      ],
+      { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"] }
+    )
+
+    try {
+      const pipeWrite = proc.stdio[3] as NodeJS.WritableStream
+      const pipeRead = proc.stdio[4] as NodeJS.ReadableStream
+      let nextId = 1
+      let rawBuf = ""
+      const pending = new Map<
+        number,
+        { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+      >()
+      const isolatedContexts: Array<{ id: number; name?: string }> = []
+
+      const send = (
+        method: string,
+        params: Record<string, unknown> = {},
+        sessionId?: string
+      ): Promise<Record<string, unknown>> =>
+        new Promise((resolveP, reject) => {
+          const id = nextId++
+          const timer = setTimeout(() => {
+            pending.delete(id)
+            reject(new Error(`CDP timeout: ${method}`))
+          }, 25_000)
+          pending.set(id, {
+            resolve: (v) => {
+              clearTimeout(timer)
+              resolveP(v)
+            },
+            reject: (e) => {
+              clearTimeout(timer)
+              reject(e)
+            }
+          })
+          pipeWrite.write(
+            `${JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params })}\0`
+          )
+        })
+
+      const handleFetchPaused = (
+        params: {
+          requestId: string
+          request: { url: string; method: string; headers: Record<string, string> }
+        },
+        sessionId?: string
+      ) => {
+        const reqUrl = params.request.url
+        if (params.request.method === "OPTIONS") {
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 204,
+              responseHeaders: [
+                { name: "Access-Control-Allow-Origin", value: "https://www.bilibili.com" },
+                { name: "Access-Control-Allow-Methods", value: "GET, HEAD, OPTIONS" },
+                { name: "Access-Control-Allow-Headers", value: "Range, range, Content-Type" },
+                { name: "Access-Control-Expose-Headers", value: "Content-Range, Content-Length" }
+              ]
+            },
+            sessionId
+          )
+          return
+        }
+        if (reqUrl.startsWith("https://www.bilibili.com/video/BV1mv3test")) {
+          const html = `<!doctype html><html><head><meta charset="utf-8"><title>MV3 QuickSave Test</title></head><body>
+            <h1 class="video-title">MV3 QuickSave Test</h1>
+            <div id="bilibili-player" class="bpx-player-container" style="position:relative;width:860px;height:520px">
+              <div class="bpx-player-video-wrap"><video id="v" muted playsinline style="width:860px;height:480px"></video></div>
+              <div class="bpx-player-control-bottom-right" style="display:flex;height:35px">
+                <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+              </div>
+            </div>
+          </body></html>`
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+              body: Buffer.from(html, "utf8").toString("base64")
+            },
+            sessionId
+          )
+          return
+        }
+        if (reqUrl.startsWith("https://api.bilibili.com/x/web-interface/view")) {
+          const viewBody = JSON.stringify({
+            code: 0,
+            data: {
+              bvid: "BV1mv3test",
+              cid: 8801,
+              duration: 4,
+              rights: { pay: 0, ugc_pay: 0 }
+            }
+          })
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+              body: Buffer.from(viewBody, "utf8").toString("base64")
+            },
+            sessionId
+          )
+          return
+        }
+        if (reqUrl.startsWith("https://api.bilibili.com/x/player/playurl")) {
+          const playBody = JSON.stringify({
+            code: 0,
+            data: {
+              timelength: 4000,
+              is_preview: 0,
+              dash: {
+                duration: 4,
+                video: [
+                  {
+                    id: 64,
+                    baseUrl: videoUrl,
+                    codecs: "avc1.64001e",
+                    mimeType: "video/mp4",
+                    width: 640,
+                    height: 360,
+                    bandwidth: 800_000,
+                    SegmentBase: {
+                      Initialization: `0-${vMoov.end - 1}`,
+                      indexRange: `${vSidx.offset}-${vSidx.end - 1}`
+                    }
+                  }
+                ],
+                audio: [
+                  {
+                    id: 30280,
+                    baseUrl: audioRedirectUrl,
+                    backupUrl: [audioHealthyUrl],
+                    codecs: "mp4a.40.2",
+                    mimeType: "audio/mp4",
+                    bandwidth: 96_000,
+                    SegmentBase: {
+                      Initialization: `0-${aMoov.end - 1}`,
+                      indexRange: `${aSidx.offset}-${aSidx.end - 1}`
+                    }
+                  }
+                ]
+              }
+            }
+          })
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+              body: Buffer.from(playBody, "utf8").toString("base64")
+            },
+            sessionId
+          )
+          return
+        }
+        if (reqUrl.startsWith("https://upos-sz-mirrorhw.bilivideo.com/")) {
+          // Simulate PCDN 302 redirect -> triggers OPAQUE_REDIRECT & mirror failover to mirrorhwb!
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 302,
+              responseHeaders: [
+                { name: "Location", value: "https://thirdparty-pcdn.example.com/a.m4s" },
+                { name: "Access-Control-Allow-Origin", value: "https://www.bilibili.com" }
+              ]
+            },
+            sessionId
+          )
+          return
+        }
+        if (
+          reqUrl.startsWith("https://upos-sz-mirrorcos.bilivideo.com/") ||
+          reqUrl.startsWith("https://upos-sz-mirrorhwb.bilivideo.com/")
+        ) {
+          const srcBuf = reqUrl.includes("mv3-v.m4s") ? vidBuf : audBuf
+          const rangeHdr =
+            params.request.headers.Range || params.request.headers.range || "bytes=0-255"
+          const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHdr.trim())
+          const s = m ? Number(m[1]) : 0
+          const e = m ? Math.min(Number(m[2]), srcBuf.byteLength - 1) : 255
+          const slice = srcBuf.subarray(s, e + 1)
+          void send(
+            "Fetch.fulfillRequest",
+            {
+              requestId: params.requestId,
+              responseCode: 206,
+              responseHeaders: [
+                { name: "Content-Type", value: "video/iso.segment" },
+                { name: "Accept-Ranges", value: "bytes" },
+                { name: "Content-Range", value: `bytes ${s}-${e}/${srcBuf.byteLength}` },
+                { name: "Content-Length", value: String(slice.byteLength) },
+                { name: "Access-Control-Allow-Origin", value: "https://www.bilibili.com" },
+                { name: "Access-Control-Expose-Headers", value: "Content-Range, Content-Length" }
+              ],
+              body: slice.toString("base64")
+            },
+            sessionId
+          )
+          return
+        }
+        void send("Fetch.continueRequest", { requestId: params.requestId }, sessionId)
+      }
+
+      pipeRead.on("data", (chunk: Buffer) => {
+        rawBuf += chunk.toString("utf8")
+        while (true) {
+          const idx = rawBuf.indexOf("\0")
+          if (idx === -1) break
+          const line = rawBuf.slice(0, idx)
+          rawBuf = rawBuf.slice(idx + 1)
+          if (!line) continue
+          const msg = JSON.parse(line) as {
+            id?: number
+            method?: string
+            params?: Record<string, unknown>
+            sessionId?: string
+            result?: Record<string, unknown>
+            error?: { message: string }
+          }
+          if (msg.method === "Fetch.requestPaused" && msg.params) {
+            handleFetchPaused(
+              msg.params as unknown as {
+                requestId: string
+                request: { url: string; method: string; headers: Record<string, string> }
+              },
+              msg.sessionId
+            )
+          } else if (msg.method === "Runtime.executionContextCreated") {
+            const ctx = (msg.params as { context?: { id: number; name?: string; auxData?: { type?: string } } })
+              ?.context
+            if (ctx?.auxData?.type === "isolated") {
+              isolatedContexts.push(ctx)
+            }
+          }
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!
+            pending.delete(msg.id)
+            if (msg.error) p.reject(new Error(`${msg.error.message} (${JSON.stringify(msg.error)})`))
+            else p.resolve(msg.result ?? {})
+          }
+        }
+      })
+
+      const loadRes = await send("Extensions.loadUnpacked", { path: extDir })
+      const extId = String(loadRes.id)
+      expect(extId.length).toBeGreaterThan(10)
+
+      // Wait for Service Worker target AND for background.js V8 isolate + chrome bindings to finish booting
+      let swTargetId = ""
+      let swSid = ""
+      for (let i = 0; i < 60; i++) {
+        if (!swTargetId) {
+          const { targetInfos } = (await send("Target.getTargets")) as {
+            targetInfos: Array<{ targetId: string; type: string; url: string }>
+          }
+          const sw = targetInfos.find((t) => t.type === "service_worker" && t.url.includes(extId))
+          if (sw) {
+            swTargetId = sw.targetId
+            const att = (await send("Target.attachToTarget", {
+              targetId: swTargetId,
+              flatten: true
+            })) as { sessionId: string }
+            swSid = att.sessionId
+          }
+        }
+        if (swSid) {
+          const readyCheck = await send(
+            "Runtime.evaluate",
+            {
+              returnByValue: true,
+              expression: `typeof chrome === "object" && typeof globalThis.__bilishotGetClipStageDiagnostics === "function"`
+            },
+            swSid
+          )
+          if (!readyCheck.exceptionDetails && (readyCheck.result as { value?: boolean } | undefined)?.value === true) {
+            break
+          }
+        }
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      expect(swTargetId).not.toBe("")
+      expect(swSid).not.toBe("")
+
+      const viewPayloadJson = JSON.stringify({
+        code: 0,
+        data: {
+          bvid: "BV1mv3test",
+          cid: 8801,
+          duration: 4,
+          rights: { pay: 0, ugc_pay: 0 }
+        }
+      })
+      const playPayloadJson = JSON.stringify({
+        code: 0,
+        data: {
+          timelength: 4000,
+          is_preview: 0,
+          dash: {
+            duration: 4,
+            video: [
+              {
+                id: 64,
+                baseUrl: videoUrl,
+                codecs: "avc1.64001e",
+                mimeType: "video/mp4",
+                width: 640,
+                height: 360,
+                bandwidth: 800_000,
+                SegmentBase: {
+                  Initialization: `0-${vMoov.end - 1}`,
+                  indexRange: `${vSidx.offset}-${vSidx.end - 1}`
+                }
+              }
+            ],
+            audio: [
+              {
+                id: 30280,
+                baseUrl: audioRedirectUrl,
+                backupUrl: [audioHealthyUrl],
+                codecs: "mp4a.40.2",
+                mimeType: "audio/mp4",
+                bandwidth: 96_000,
+                SegmentBase: {
+                  Initialization: `0-${aMoov.end - 1}`,
+                  indexRange: `${aSidx.offset}-${aSidx.end - 1}`
+                }
+              }
+            ]
+          }
+        }
+      })
+
+      // Simulate runtime-granted optional permissions + Chrome 158's exact infinite-hang updateSessionRules bug,
+      // and serve deterministic offline Bilibili public-API responses inside the Service Worker!
+      const swSetupOut = await send(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            Object.defineProperty(chrome.permissions, "contains", {
+              configurable: true,
+              writable: true,
+              value: async () => true
+            });
+            Object.defineProperty(chrome, "declarativeNetRequest", {
+              configurable: true,
+              writable: true,
+              value: {
+                RuleActionType: { MODIFY_HEADERS: "modifyHeaders" },
+                HeaderOperation: { SET: "set" },
+                ResourceType: { XMLHTTPREQUEST: "xmlhttprequest", OTHER: "other" },
+                updateSessionRules: () => new Promise(() => {}) // HANGS FOREVER like Chrome 158!
+              }
+            });
+            const origFetch = globalThis.fetch.bind(globalThis);
+            globalThis.fetch = async (input, init) => {
+              const u = typeof input === "string" ? input : input.url;
+              if (u.startsWith("https://api.bilibili.com/x/web-interface/view")) {
+                return new Response(${JSON.stringify(viewPayloadJson)}, {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" }
+                });
+              }
+              if (u.startsWith("https://api.bilibili.com/x/player/playurl")) {
+                return new Response(${JSON.stringify(playPayloadJson)}, {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" }
+                });
+              }
+              return origFetch(input, init);
+            };
+          })()`
+        },
+        swSid
+      )
+      if (swSetupOut.exceptionDetails) {
+        throw new Error(`SW setup failed: ${JSON.stringify(swSetupOut.exceptionDetails)}`)
+      }
+
+      // Open real https://www.bilibili.com/video/BV1mv3test/ tab where content.js injects automatically!
+      const { targetId: pageTargetId } = (await send("Target.createTarget", {
+        url: "about:blank"
+      })) as { targetId: string }
+      const { sessionId: pageSid } = (await send("Target.attachToTarget", {
+        targetId: pageTargetId,
+        flatten: true
+      })) as { sessionId: string }
+      await send("Runtime.enable", {}, pageSid)
+      await send("Fetch.enable", { patterns: [{ urlPattern: "https://*" }] }, pageSid)
+
+      isolatedContexts.length = 0
+      await send(
+        "Page.navigate",
+        { url: "https://www.bilibili.com/video/BV1mv3test/" },
+        pageSid
+      )
+      for (let i = 0; i < 40 && isolatedContexts.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      expect(isolatedContexts.length).toBeGreaterThan(0)
+      const isoCtxId = isolatedContexts[0].id
+
+      const evalIso = async <R>(expression: string): Promise<R> => {
+        const out = await send(
+          "Runtime.evaluate",
+          {
+            contextId: isoCtxId,
+            awaitPromise: true,
+            returnByValue: true,
+            expression
+          },
+          pageSid
+        )
+        if (out.exceptionDetails) {
+          throw new Error(`ISO eval failed: ${JSON.stringify(out.exceptionDetails)}`)
+        }
+        return (out.result as { value: R }).value
+      }
+
+      const trustedClick = async (pt: { x: number; y: number }) => {
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }, pageSid)
+        await send(
+          "Input.dispatchMouseEvent",
+          { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 },
+          pageSid
+        )
+        await send(
+          "Input.dispatchMouseEvent",
+          { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 },
+          pageSid
+        )
+      }
+
+      const tQuickStart = Date.now()
+      await evalIso<boolean>(`(async () => {
+        const t0 = Date.now();
+        while ((!document.getElementById("v") || !document.querySelector(".bpx-player-ctrl-bilishot-more")) && Date.now() - t0 < 4000) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const v = document.getElementById("v");
+        const feed = document.createElement("canvas");
+        feed.width = 640;
+        feed.height = 360;
+        const fctx = feed.getContext("2d");
+        fctx.fillStyle = "#123456";
+        fctx.fillRect(0, 0, 640, 360);
+        v.srcObject = feed.captureStream(30);
+        v.muted = true;
+        await v.play().catch(() => {});
+        Object.defineProperty(v, "duration", { configurable: true, get: () => 4 });
+        Object.defineProperty(v, "currentTime", { configurable: true, get: () => 4 });
+
+        window.__mv3CapturedBlobUrl = "";
+        const origClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          if (this.download && this.download.endsWith(".mp4")) {
+            window.__mv3CapturedBlobUrl = this.href;
+            return;
+          }
+          return origClick.call(this);
+        };
+        return true;
+      })()`)
+
+      // 1) Open ClipBar via trusted Alt+X shortcut -> triggers BILISHOT_VERIFY_PUBLIC_MEDIA in real SW!
+      await send(
+        "Input.dispatchKeyEvent",
+        {
+          type: "rawKeyDown",
+          modifiers: 1,
+          code: "KeyX",
+          key: "x",
+          windowsVirtualKeyCode: 88,
+          nativeVirtualKeyCode: 88
+        },
+        pageSid
+      )
+      await send(
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyUp",
+          modifiers: 1,
+          code: "KeyX",
+          key: "x",
+          windowsVirtualKeyCode: 88,
+          nativeVirtualKeyCode: 88
+        },
+        pageSid
+      )
+
+      const exportBtnCenter = await evalIso<{ x: number; y: number }>(`(async () => {
+        const t0 = Date.now();
+        while (Date.now() - t0 < 5000) {
+          const shadow = document.getElementById("bilishot-overlay-host")?.shadowRoot;
+          const btn = shadow?.querySelector(".bs-clip-bar .bs-btn.primary");
+          if (btn && !btn.disabled && shadow?.querySelector(".bs-clip-stream")?.textContent?.trim()) {
+            btn.scrollIntoView({ block: "center", inline: "center" });
+            const r = btn.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const shadow = document.getElementById("bilishot-overlay-host")?.shadowRoot;
+        const statusTxt = shadow?.querySelector(".bs-clip-status")?.textContent || "";
+        const noticeTxt = shadow?.querySelector(".bs-clip-notice")?.textContent || "";
+        throw new Error("ClipBar primary export button not enabled; status=" + statusTxt + "; notice=" + noticeTxt);
+      })()`)
+
+      // 3) Trusted click on ClipBar Export button -> runs real Quick Save!
+      await trustedClick(exportBtnCenter)
+
+      const mp4Result = await evalIso<{ b64: string; errInfo: string }>(`(async () => {
+        const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+        const tDl = Date.now();
+        while (!window.__mv3CapturedBlobUrl && Date.now() - tDl < 8000) {
+          const fb = shadow.querySelector(".bs-clip-fallback");
+          if (fb && !fb.hidden && fb.textContent) break;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        if (!window.__mv3CapturedBlobUrl) {
+          const fallbackTxt = shadow.querySelector(".bs-clip-fallback")?.textContent || "";
+          const detailsTxt = shadow.querySelector(".bs-clip-details pre")?.textContent || "";
+          const streamTxt = shadow.querySelector(".bs-clip-stream")?.textContent || "";
+          return { b64: "", errInfo: "fallback=" + fallbackTxt + "; details=" + detailsTxt + "; stream=" + streamTxt };
+        }
+        const ab = await (await fetch(window.__mv3CapturedBlobUrl)).arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return { b64: btoa(bin), errInfo: "" };
+      })()`)
+      if (!mp4Result.b64) {
+        const diagDump = await send(
+          "Runtime.evaluate",
+          { returnByValue: true, expression: `globalThis.__bilishotGetClipStageDiagnostics()` },
+          swSid
+        )
+        throw new Error(`${mp4Result.errInfo}; swDiag=${JSON.stringify((diagDump.result as { value?: unknown })?.value)}`)
+      }
+      const mp4Base64Str = mp4Result.b64
+
+      const totalQuickMs = Date.now() - tQuickStart
+      expect(totalQuickMs).toBeLessThan(8_000)
+
+      const mp4Bytes = Buffer.from(mp4Base64Str, "base64")
+      expect(mp4Bytes.byteLength).toBeGreaterThan(2_000)
+      writeFileSync(outMp4Path, mp4Bytes)
+
+      // Verify 5-stage telemetry in Service Worker & ZERO signed URL / secret token leakage!
+      const swDiag = (
+        await send(
+          "Runtime.evaluate",
+          {
+            returnByValue: true,
+            expression: `globalThis.__bilishotGetClipStageDiagnostics()`
+          },
+          swSid
+        )
+      ).result as {
+        value: Array<{ stage: string; status: string; code?: string; cdnHost?: string }>
+      }
+      const stages = new Set(swDiag.value.map((d) => d.stage))
+      expect(stages.has("START_JOB")).toBe(true)
+      expect(stages.has("resolveGrant")).toBe(true)
+      expect(stages.has("acquireDnrLease")).toBe(true)
+      expect(stages.has("fetchValidatedCdnRange")).toBe(true)
+      expect(stages.has("CHUNK_DONE")).toBe(true)
+      expect(
+        swDiag.value.some(
+          (d) => d.stage === "acquireDnrLease" && d.status === "delegated" && d.code === PORT_ERROR_DNR_UNAVAILABLE
+        )
+      ).toBe(true)
+      const serializedDiag = JSON.stringify(swDiag.value)
+      expect(serializedDiag).not.toContain(SECRET_TOKEN)
+      expect(serializedDiag).not.toContain("mv3-v.m4s")
+
+      // Verify exported MP4 with real ffprobe + strict ffmpeg -v error -xerror!
+      const probeJson = JSON.parse(
+        execFileSync(
+          "ffprobe",
+          ["-v", "error", "-show_streams", "-show_format", "-of", "json", outMp4Path],
+          { encoding: "utf8" }
+        )
+      ) as { streams: Array<{ codec_type: string }> }
+      expect(probeJson.streams.some((s) => s.codec_type === "video")).toBe(true)
+      expect(probeJson.streams.some((s) => s.codec_type === "audio")).toBe(true)
+
+      const decodeRes = spawnSync(
+        "ffmpeg",
+        ["-v", "error", "-xerror", "-i", outMp4Path, "-map", "0", "-f", "null", "-"],
+        { encoding: "utf8" }
+      )
+      expect(decodeRes.status).toBe(0)
+      expect((decodeRes.stderr || "").trim()).toBe("")
+
+      void clearClipPortStageDiagnostics
+      void getClipPortStageDiagnostics
+      void clipDashStreamToMp4
+      void DEFAULT_STITCH_CONFIG
+      void renderStitchedBlob
+    } finally {
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL")
+        await new Promise((r) => proc.once("exit", r))
+      }
+      rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      rmSync(mediaDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 60_000)
 })

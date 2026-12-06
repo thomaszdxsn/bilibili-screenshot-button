@@ -288,6 +288,9 @@ export class BiliShotPlayerController {
           this.stitchController.closeWorkbenchForOtherPanel()
         }
         this.stitchController.setCompactMode(isOpen)
+      },
+      onDockLayoutChange: (info) => {
+        this.stitchController.onClipBarDockLayoutChanged(info)
       }
     })
   }
@@ -420,10 +423,17 @@ export class BiliShotPlayerController {
 
     if (hadPreviousVideo) {
       this.drmDetectedOnCurrentMedia = false
-      this.stitchController.onVideoSourceInvalidated()
+      const liveKey = getVideoKeyFromUrl(window.location.href)
+      if (liveKey && liveKey !== this.currentVideoKey) {
+        this.checkRouteChange()
+      } else {
+        this.stitchController.onSameRouteVideoReplaced(video)
+      }
       this.clipController.onDrmOrMediaInvalidated(
         t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
       )
+    } else if (video) {
+      this.stitchController.onSameRouteVideoReplaced(video)
     }
 
     if (video) {
@@ -453,7 +463,12 @@ export class BiliShotPlayerController {
       this.boundVideoEl &&
         (this.boundVideoEl as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
     )
-    this.stitchController.onVideoSourceInvalidated()
+    const liveKey = getVideoKeyFromUrl(window.location.href)
+    if (liveKey && liveKey !== this.currentVideoKey) {
+      this.checkRouteChange()
+      return
+    }
+    this.stitchController.onSameRouteVideoReplaced(this.findVideo())
     this.clipController.onDrmOrMediaInvalidated(
       t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
     )

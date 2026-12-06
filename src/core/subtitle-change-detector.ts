@@ -1,7 +1,7 @@
 export const SUBTITLE_SAMPLE_WIDTH = 64
 export const SUBTITLE_SAMPLE_HEIGHT = 16
 export const SUBTITLE_SAMPLE_COUNT = SUBTITLE_SAMPLE_WIDTH * SUBTITLE_SAMPLE_HEIGHT
-export const WEBGPU_STATS_BYTE_LENGTH = 16
+export const WEBGPU_STATS_BYTE_LENGTH = 32
 
 export interface LumaDiffMetrics {
   /** Mean Absolute Difference across pixels (0..255) */
@@ -10,6 +10,18 @@ export interface LumaDiffMetrics {
   mse: number
   /** Ratio of pixels whose intensity changed by more than `pixelDeltaThreshold` (0..1) */
   changedRatio: number
+}
+
+export interface SubtitleGeometryMetrics {
+  edgeEnergy: number
+  maxRowEdge: number
+  topBorderEdge: number
+  bottomBorderEdge: number
+  activeStrokeRows: number
+  totalPosSharp: number
+  totalNegSharp: number
+  brightRatio: number
+  isSubtitleLike: boolean
 }
 
 export interface SubtitleChangeDetectorOptions {
@@ -41,11 +53,40 @@ export function rgbaToGrayscaleLuma(
   const out = new Uint8Array(count)
   for (let i = 0; i < count; i++) {
     const off = i * 4
-    // Fast integer Rec.709 approximation: (54*R + 183*G + 19*B + 128) >> 8 === round(0.2109*R + 0.7148*G + 0.0742*B)
-    // Keep exact Math.round(0.2126*R + 0.7152*G + 0.0722*B) for 100% parity with existing tests
     out[i] = Math.round(
       0.2126 * rgba[off] + 0.7152 * rgba[off + 1] + 0.0722 * rgba[off + 2]
     )
+  }
+  return out
+}
+
+/**
+ * Downsamples a 2x-oversampled `(width*2) x (height*2)` RGBA buffer using the exact same
+ * 4-tap box average + Rec.709 luma rounding as the WebGPU compute shader.
+ */
+export function rgba2xBoxToGrayscaleLuma(
+  rgba2x: Uint8ClampedArray | Uint8Array,
+  outWidth: number,
+  outHeight: number,
+  srcRowOffset = 0
+): Uint8Array {
+  const srcStride = outWidth * 2
+  const out = new Uint8Array(outWidth * outHeight)
+  for (let gy = 0; gy < outHeight; gy++) {
+    const sy0 = srcRowOffset + gy * 2
+    const sy1 = sy0 + 1
+    for (let gx = 0; gx < outWidth; gx++) {
+      const sx0 = gx * 2
+      const sx1 = sx0 + 1
+      const o00 = (sy0 * srcStride + sx0) * 4
+      const o10 = (sy0 * srcStride + sx1) * 4
+      const o01 = (sy1 * srcStride + sx0) * 4
+      const o11 = (sy1 * srcStride + sx1) * 4
+      const r = (rgba2x[o00] + rgba2x[o10] + rgba2x[o01] + rgba2x[o11]) * 0.25
+      const g = (rgba2x[o00 + 1] + rgba2x[o10 + 1] + rgba2x[o01 + 1] + rgba2x[o11 + 1]) * 0.25
+      const b = (rgba2x[o00 + 2] + rgba2x[o10 + 2] + rgba2x[o01 + 2] + rgba2x[o11 + 2]) * 0.25
+      out[gy * outWidth + gx] = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    }
   }
   return out
 }
@@ -101,6 +142,100 @@ export function computeHorizontalEdgeEnergy(
   return count > 0 ? edgeSum / count : 0
 }
 
+/**
+ * Evaluates subtitle-specific stroke & horizontal row-band localization metrics on a `64x16`
+ * luminance grid (mirrored identically in WGSL):
+ * - Requires balanced positive/negative sharp glyph stroke transitions (`|d| >= 26`)
+ * - Requires strokes concentrated inside `1..13` horizontal text rows with quieter margin rows
+ *   (rejecting hands, knives, cutting boards, vertical scene edges, and full-frame bright flashes).
+ */
+export function analyzeSubtitleStripGeometry(
+  luma: Uint8Array,
+  width = SUBTITLE_SAMPLE_WIDTH,
+  height = SUBTITLE_SAMPLE_HEIGHT
+): SubtitleGeometryMetrics {
+  const totalPixels = width * height
+  if (width < 16 || height < 8 || luma.length < totalPixels) {
+    const e = computeHorizontalEdgeEnergy(luma, width, height)
+    return {
+      edgeEnergy: e,
+      maxRowEdge: e,
+      topBorderEdge: 0,
+      bottomBorderEdge: 0,
+      activeStrokeRows: e > 0 ? 1 : 0,
+      totalPosSharp: e > 0 ? 8 : 0,
+      totalNegSharp: e > 0 ? 8 : 0,
+      brightRatio: 0,
+      isSubtitleLike: true
+    }
+  }
+
+  let totalEdgeSum = 0
+  let maxRowEdge = 0
+  let activeStrokeRows = 0
+  let totalPosSharp = 0
+  let totalNegSharp = 0
+  let brightCount = 0
+  const rowEdges = new Float32Array(height)
+
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * width
+    let rowAbs = 0
+    let rowPos = 0
+    let rowNeg = 0
+    if (luma[rowStart] >= 200) brightCount++
+    for (let x = 1; x < width; x++) {
+      const cur = luma[rowStart + x]
+      if (cur >= 200) brightCount++
+      const d = cur - luma[rowStart + x - 1]
+      const ad = d < 0 ? -d : d
+      rowAbs += ad
+      if (d >= 26) rowPos++
+      else if (d <= -26) rowNeg++
+    }
+    totalEdgeSum += rowAbs
+    const re = rowAbs / (width - 1)
+    rowEdges[y] = re
+    if (re > maxRowEdge) maxRowEdge = re
+    if (re >= 8.0 && rowPos >= 2 && rowNeg >= 2) {
+      activeStrokeRows++
+      totalPosSharp += rowPos
+      totalNegSharp += rowNeg
+    }
+  }
+
+  const edgeEnergy = totalEdgeSum / ((width - 1) * height)
+  const topBorderEdge = Math.min(rowEdges[0], rowEdges[1])
+  const bottomBorderEdge = Math.min(rowEdges[height - 2], rowEdges[height - 1])
+  const minBorderEdge = Math.min(topBorderEdge, bottomBorderEdge)
+  const brightRatio = brightCount / totalPixels
+  const minSharp = Math.min(totalPosSharp, totalNegSharp)
+  const maxSharp = Math.max(totalPosSharp, totalNegSharp)
+
+  const isSubtitleLike =
+    activeStrokeRows >= 1 &&
+    activeStrokeRows <= 13 &&
+    totalPosSharp >= 6 &&
+    totalNegSharp >= 6 &&
+    minSharp >= maxSharp * 0.45 &&
+    maxRowEdge >= 10.0 &&
+    minBorderEdge <= maxRowEdge * 0.55 &&
+    topBorderEdge <= maxRowEdge * 0.72 &&
+    brightRatio <= 0.62
+
+  return {
+    edgeEnergy,
+    maxRowEdge,
+    topBorderEdge,
+    bottomBorderEdge,
+    activeStrokeRows,
+    totalPosSharp,
+    totalNegSharp,
+    brightRatio,
+    isSubtitleLike
+  }
+}
+
 export type AutoCaptureDecision = "capture" | "pending" | "idle"
 
 export interface SubtitleStripBounds {
@@ -126,12 +261,101 @@ export function computeSubtitleStripBounds(
   return { sx, sy, sw, sh }
 }
 
+interface CombinedCaptureBounds {
+  /** Combined texture copy region covering upper reference band + bottom subtitle strip */
+  texBounds: SubtitleStripBounds
+  /** Y offset inside `texBounds` where the bottom subtitle strip starts */
+  subYOffset: number
+  /** Height of the bottom subtitle strip inside `texBounds` */
+  subHeight: number
+  /** Height of the upper scene reference band `[0 .. upperHeight]` inside `texBounds` (0 if disabled) */
+  upperHeight: number
+}
+
+function computeCombinedCaptureBounds(
+  sourceWidth: number,
+  sourceHeight: number
+): CombinedCaptureBounds | null {
+  const sub = computeSubtitleStripBounds(sourceWidth, sourceHeight)
+  if (!sub) return null
+  const h = Math.floor(sourceHeight)
+  if (h < 64) {
+    return {
+      texBounds: sub,
+      subYOffset: 0,
+      subHeight: sub.sh,
+      upperHeight: 0
+    }
+  }
+  const upperSy = Math.min(sub.sy, Math.max(0, Math.round(h * 0.46)))
+  const upperSh = Math.max(1, Math.min(sub.sy - upperSy, Math.round(h * 0.22)))
+  const totalEnd = sub.sy + sub.sh
+  return {
+    texBounds: {
+      sx: sub.sx,
+      sy: upperSy,
+      sw: sub.sw,
+      sh: Math.max(1, totalEnd - upperSy)
+    },
+    subYOffset: sub.sy - upperSy,
+    subHeight: sub.sh,
+    upperHeight: upperSh
+  }
+}
+
+export interface SampledVideoBands {
+  subtitleLuma: Uint8Array
+  upperLuma: Uint8Array | null
+}
+
+/**
+ * Evaluates global scene-cut / active camera-or-hand motion suppression using the upper scene band:
+ * - Returns `"motion"` when the upper scene is actively moving during the stability window (`upperMadFromPending` high)
+ * - Returns `"scene-cut"` when `hasLast` is true and the whole frame changed globally (`upperMadFromLast >= 9`)
+ *   without localized high-contrast subtitle strokes dominating the change
+ * - Returns `"ok"` otherwise.
+ */
+function classifyUpperSceneMotion(params: {
+  hasLast: boolean
+  hasPending: boolean
+  madFromLast: number
+  upperMadFromLast: number
+  upperMadFromPending: number
+  maxRowEdge: number
+  settleMadThreshold: number
+}): "ok" | "motion" | "scene-cut" {
+  const {
+    hasLast,
+    hasPending,
+    madFromLast,
+    upperMadFromLast,
+    upperMadFromPending,
+    maxRowEdge,
+    settleMadThreshold
+  } = params
+
+  if (hasPending && upperMadFromPending > settleMadThreshold * 1.2) {
+    return "motion"
+  }
+
+  if (
+    hasLast &&
+    upperMadFromLast >= 9.0 &&
+    madFromLast < upperMadFromLast * 1.35 &&
+    maxRowEdge < 28.0
+  ) {
+    return "scene-cut"
+  }
+
+  return "ok"
+}
+
 /**
  * Lightweight hard-subtitle change detector & deduplicator:
- * - Evaluates downsampled bottom subtitle strip
- * - Detects significant visual changes vs the last captured frame (MAD + changedRatio)
+ * - Evaluates downsampled bottom subtitle strip + optional upper scene reference band
+ * - Enforces subtitle stroke pair & horizontal row-band geometry (eliminating false triggers on
+ *   hands, fruit-cutting, camera cuts, and subtitle-less intros)
  * - Waits for ~300ms visual stability so fade-in transitions are never captured mid-fade
- * - Ignores blank / uniform frames with insufficient text stroke contrast
  */
 export class SubtitleChangeDetector {
   private readonly changeMadThreshold: number
@@ -143,8 +367,10 @@ export class SubtitleChangeDetector {
   private readonly pixelDeltaThreshold: number
 
   private lastCapturedLuma: Uint8Array | null = null
+  private lastCapturedUpperLuma: Uint8Array | null = null
   private lastCaptureTimeMs = -Infinity
   private pendingLuma: Uint8Array | null = null
+  private pendingUpperLuma: Uint8Array | null = null
   private pendingSinceMs = 0
 
   constructor(options: SubtitleChangeDetectorOptions = {}) {
@@ -159,15 +385,29 @@ export class SubtitleChangeDetector {
 
   public reset(): void {
     this.lastCapturedLuma = null
+    this.lastCapturedUpperLuma = null
     this.lastCaptureTimeMs = -Infinity
     this.pendingLuma = null
+    this.pendingUpperLuma = null
     this.pendingSinceMs = 0
   }
 
-  public seedCapturedFrame(luma: Uint8Array, nowMs: number): void {
+  public clearPending(): void {
+    this.pendingLuma = null
+    this.pendingUpperLuma = null
+    this.pendingSinceMs = 0
+  }
+
+  public seedCapturedFrame(
+    luma: Uint8Array,
+    nowMs: number,
+    upperLuma: Uint8Array | null = null
+  ): void {
     this.lastCapturedLuma = new Uint8Array(luma)
+    this.lastCapturedUpperLuma = upperLuma ? new Uint8Array(upperLuma) : null
     this.lastCaptureTimeMs = nowMs
     this.pendingLuma = null
+    this.pendingUpperLuma = null
     this.pendingSinceMs = 0
   }
 
@@ -175,35 +415,65 @@ export class SubtitleChangeDetector {
     currentLuma: Uint8Array,
     nowMs: number,
     width = SUBTITLE_SAMPLE_WIDTH,
-    height = SUBTITLE_SAMPLE_HEIGHT
+    height = SUBTITLE_SAMPLE_HEIGHT,
+    currentUpperLuma: Uint8Array | null = null
   ): AutoCaptureDecision {
-    const edgeEnergy = computeHorizontalEdgeEnergy(currentLuma, width, height)
-    if (edgeEnergy < this.minTextEdgeEnergy) {
+    const geom = analyzeSubtitleStripGeometry(currentLuma, width, height)
+    if (geom.edgeEnergy < this.minTextEdgeEnergy || !geom.isSubtitleLike) {
       this.pendingLuma = null
+      this.pendingUpperLuma = null
       this.pendingSinceMs = 0
       return "idle"
     }
 
-    // Deduplicate against the last captured subtitle region
+    let madFromLast = 0
     if (this.lastCapturedLuma) {
       const diffFromLast = computeLumaDiff(
         currentLuma,
         this.lastCapturedLuma,
         this.pixelDeltaThreshold
       )
+      madFromLast = diffFromLast.mad
       const isDistinct =
         diffFromLast.mad >= this.changeMadThreshold &&
         diffFromLast.changedRatio >= this.changeRatioThreshold
       if (!isDistinct) {
         this.pendingLuma = null
+        this.pendingUpperLuma = null
         this.pendingSinceMs = 0
         return "idle"
       }
     }
 
-    // Enforce stability window (~300ms) so fade/scroll transitions settle first
-    if (!this.pendingLuma) {
+    const upperMadFromLast =
+      currentUpperLuma && this.lastCapturedUpperLuma
+        ? computeLumaDiff(currentUpperLuma, this.lastCapturedUpperLuma, this.pixelDeltaThreshold).mad
+        : 0
+    const upperMadFromPending =
+      currentUpperLuma && this.pendingUpperLuma
+        ? computeLumaDiff(currentUpperLuma, this.pendingUpperLuma, this.pixelDeltaThreshold).mad
+        : 0
+
+    const sceneClass = classifyUpperSceneMotion({
+      hasLast: Boolean(this.lastCapturedLuma),
+      hasPending: Boolean(this.pendingLuma),
+      madFromLast,
+      upperMadFromLast,
+      upperMadFromPending,
+      maxRowEdge: geom.maxRowEdge,
+      settleMadThreshold: this.settleMadThreshold
+    })
+
+    if (sceneClass === "scene-cut") {
+      this.pendingLuma = null
+      this.pendingUpperLuma = null
+      this.pendingSinceMs = 0
+      return "idle"
+    }
+
+    if (!this.pendingLuma || sceneClass === "motion") {
       this.pendingLuma = new Uint8Array(currentLuma)
+      this.pendingUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
       this.pendingSinceMs = nowMs
       return "pending"
     }
@@ -214,8 +484,8 @@ export class SubtitleChangeDetector {
       this.pixelDeltaThreshold
     )
     if (diffFromPending.mad > this.settleMadThreshold) {
-      // Subtitle region is still changing -> restart stability window
       this.pendingLuma = new Uint8Array(currentLuma)
+      this.pendingUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
       this.pendingSinceMs = nowMs
       return "pending"
     }
@@ -225,8 +495,10 @@ export class SubtitleChangeDetector {
       nowMs - this.lastCaptureTimeMs >= this.minCaptureIntervalMs
     ) {
       this.lastCapturedLuma = new Uint8Array(currentLuma)
+      this.lastCapturedUpperLuma = currentUpperLuma ? new Uint8Array(currentUpperLuma) : null
       this.lastCaptureTimeMs = nowMs
       this.pendingLuma = null
+      this.pendingUpperLuma = null
       this.pendingSinceMs = 0
       return "capture"
     }
@@ -333,12 +605,12 @@ const SUBTITLE_DIFF_WGSL = /* wgsl */ `
 struct Params {
   texWidth: u32,
   texHeight: u32,
+  subYOffset: u32,
+  subHeight: u32,
+  upperHeight: u32,
   pixelDeltaThreshold: f32,
   hasLast: u32,
   hasPending: u32,
-  _pad0: u32,
-  _pad1: u32,
-  _pad2: u32,
 };
 
 struct StatsOut {
@@ -346,90 +618,136 @@ struct StatsOut {
   madFromLast: f32,
   changedRatioFromLast: f32,
   madFromPending: f32,
+  upperMadFromLast: f32,
+  upperMadFromPending: f32,
+  nonSubtitlePenalty: f32,
+  maxRowEdge: f32,
 };
 
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> params: Params;
-@group(0) @binding(2) var<storage, read_write> curLuma: array<f32, 1024>;
-@group(0) @binding(3) var<storage, read> lastLuma: array<f32, 1024>;
-@group(0) @binding(4) var<storage, read> pendingLuma: array<f32, 1024>;
+@group(0) @binding(2) var<storage, read_write> curPacked: array<u32, 1024>;
+@group(0) @binding(3) var<storage, read> lastPacked: array<u32, 1024>;
+@group(0) @binding(4) var<storage, read> pendingPacked: array<u32, 1024>;
 @group(0) @binding(5) var<storage, read_write> statsOut: StatsOut;
 
-var<workgroup> sharedLuma: array<f32, 1024>;
-var<workgroup> wgEdge: array<f32, 256>;
+var<workgroup> sharedSub: array<f32, 1024>;
 var<workgroup> wgAbsLast: array<f32, 256>;
 var<workgroup> wgChgLast: array<f32, 256>;
 var<workgroup> wgAbsPend: array<f32, 256>;
+var<workgroup> wgUpLast: array<f32, 256>;
+var<workgroup> wgUpPend: array<f32, 256>;
+var<workgroup> wgBright: array<f32, 256>;
+var<workgroup> wgRowEdge: array<f32, 16>;
+var<workgroup> wgRowPos: array<u32, 16>;
+var<workgroup> wgRowNeg: array<u32, 16>;
+
+fn sampleBoxLuma(tw: u32, th: u32, gx: u32, gy: u32, yBase: u32, bandH: u32) -> f32 {
+  let sx0 = min(tw - 1u, ((gx * 2u) * tw + tw / 2u) / 128u);
+  let sx1 = min(tw - 1u, ((gx * 2u + 1u) * tw + tw / 2u) / 128u);
+  let sy0 = min(th - 1u, yBase + min(bandH - 1u, ((gy * 2u) * bandH + bandH / 2u) / 32u));
+  let sy1 = min(th - 1u, yBase + min(bandH - 1u, ((gy * 2u + 1u) * bandH + bandH / 2u) / 32u));
+
+  let c00 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy0)), 0);
+  let c10 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy0)), 0);
+  let c01 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy1)), 0);
+  let c11 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy1)), 0);
+  let avg = (c00 + c10 + c01 + c11) * 0.25;
+  return clamp(round((0.2126 * avg.r + 0.7152 * avg.g + 0.0722 * avg.b) * 255.0), 0.0, 255.0);
+}
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(local_invocation_index) tid: u32) {
   let tw = max(1u, params.texWidth);
   let th = max(1u, params.texHeight);
+  let subH = max(1u, params.subHeight);
 
-  // Step 1: 4x box-filtered downsample into 64x16 Rec.709 luminance grid
+  var aLast: f32 = 0.0;
+  var cLast: f32 = 0.0;
+  var aPend: f32 = 0.0;
+  var uLast: f32 = 0.0;
+  var uPend: f32 = 0.0;
+  var bCnt: f32 = 0.0;
+
   for (var k: u32 = 0u; k < 4u; k = k + 1u) {
     let idx = tid + k * 256u;
     let gx = idx % 64u;
     let gy = idx / 64u;
-    let x0 = (gx * tw) / 64u;
-    let x1 = max(x0 + 1u, ((gx + 1u) * tw) / 64u);
-    let y0 = (gy * th) / 16u;
-    let y1 = max(y0 + 1u, ((gy + 1u) * th) / 16u);
-    let sx0 = min(tw - 1u, x0 + (x1 - x0) / 4u);
-    let sx1 = min(tw - 1u, x0 + ((x1 - x0) * 3u) / 4u);
-    let sy0 = min(th - 1u, y0 + (y1 - y0) / 4u);
-    let sy1 = min(th - 1u, y0 + ((y1 - y0) * 3u) / 4u);
 
-    let c00 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy0)), 0);
-    let c10 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy0)), 0);
-    let c01 = textureLoad(srcTex, vec2<i32>(i32(sx0), i32(sy1)), 0);
-    let c11 = textureLoad(srcTex, vec2<i32>(i32(sx1), i32(sy1)), 0);
-    let avg = (c00 + c10 + c01 + c11) * 0.25;
-    let luma = round((0.2126 * avg.r + 0.7152 * avg.g + 0.0722 * avg.b) * 255.0);
-    sharedLuma[idx] = luma;
-    curLuma[idx] = luma;
-  }
-  workgroupBarrier();
-
-  // Step 2: Per-thread horizontal edge energy + MAD / changedRatio accumulators
-  var eSum: f32 = 0.0;
-  var aLast: f32 = 0.0;
-  var cLast: f32 = 0.0;
-  var aPend: f32 = 0.0;
-
-  for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-    let idx = tid + k * 256u;
-    let gx = idx % 64u;
-    let cur = sharedLuma[idx];
-    if (gx > 0u) {
-      eSum = eSum + abs(cur - sharedLuma[idx - 1u]);
+    let subLuma = sampleBoxLuma(tw, th, gx, gy, params.subYOffset, subH);
+    var upLuma: f32 = 0.0;
+    if (params.upperHeight > 0u) {
+      upLuma = sampleBoxLuma(tw, th, gx, gy, 0u, params.upperHeight);
     }
+
+    sharedSub[idx] = subLuma;
+    curPacked[idx] = (u32(subLuma) & 255u) | ((u32(upLuma) & 255u) << 8u);
+
+    if (subLuma >= 200.0) {
+      bCnt = bCnt + 1.0;
+    }
+
     if (params.hasLast != 0u) {
-      let dl = abs(cur - lastLuma[idx]);
+      let lp = lastPacked[idx];
+      let lastSub = f32(lp & 255u);
+      let lastUp = f32((lp >> 8u) & 255u);
+      let dl = abs(subLuma - lastSub);
       aLast = aLast + dl;
       if (dl >= params.pixelDeltaThreshold) {
         cLast = cLast + 1.0;
       }
+      if (params.upperHeight > 0u) {
+        uLast = uLast + abs(upLuma - lastUp);
+      }
     }
+
     if (params.hasPending != 0u) {
-      aPend = aPend + abs(cur - pendingLuma[idx]);
+      let pp = pendingPacked[idx];
+      let pendSub = f32(pp & 255u);
+      let pendUp = f32((pp >> 8u) & 255u);
+      aPend = aPend + abs(subLuma - pendSub);
+      if (params.upperHeight > 0u) {
+        uPend = uPend + abs(upLuma - pendUp);
+      }
     }
   }
 
-  wgEdge[tid] = eSum;
   wgAbsLast[tid] = aLast;
   wgChgLast[tid] = cLast;
   wgAbsPend[tid] = aPend;
+  wgUpLast[tid] = uLast;
+  wgUpPend[tid] = uPend;
+  wgBright[tid] = bCnt;
   workgroupBarrier();
 
-  // Step 3: Shared-memory tree reduction down to 16-byte StatsOut
+  if (tid < 16u) {
+    let rowBase = tid * 64u;
+    var rAbs: f32 = 0.0;
+    var rPos: u32 = 0u;
+    var rNeg: u32 = 0u;
+    for (var x: u32 = 1u; x < 64u; x = x + 1u) {
+      let d = sharedSub[rowBase + x] - sharedSub[rowBase + x - 1u];
+      rAbs = rAbs + abs(d);
+      if (d >= 26.0) {
+        rPos = rPos + 1u;
+      } else if (d <= -26.0) {
+        rNeg = rNeg + 1u;
+      }
+    }
+    wgRowEdge[tid] = rAbs / 63.0;
+    wgRowPos[tid] = rPos;
+    wgRowNeg[tid] = rNeg;
+  }
+
   var stride: u32 = 128u;
   loop {
     if (tid < stride) {
-      wgEdge[tid] = wgEdge[tid] + wgEdge[tid + stride];
       wgAbsLast[tid] = wgAbsLast[tid] + wgAbsLast[tid + stride];
       wgChgLast[tid] = wgChgLast[tid] + wgChgLast[tid + stride];
       wgAbsPend[tid] = wgAbsPend[tid] + wgAbsPend[tid + stride];
+      wgUpLast[tid] = wgUpLast[tid] + wgUpLast[tid + stride];
+      wgUpPend[tid] = wgUpPend[tid] + wgUpPend[tid + stride];
+      wgBright[tid] = wgBright[tid] + wgBright[tid + stride];
     }
     workgroupBarrier();
     if (stride == 1u) {
@@ -439,10 +757,56 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   }
 
   if (tid == 0u) {
-    statsOut.edgeEnergy = wgEdge[0] / 1008.0;
+    var edgeSum: f32 = 0.0;
+    var maxRow: f32 = 0.0;
+    var activeRows: u32 = 0u;
+    var totPos: u32 = 0u;
+    var totNeg: u32 = 0u;
+    for (var ry: u32 = 0u; ry < 16u; ry = ry + 1u) {
+      let re = wgRowEdge[ry];
+      edgeSum = edgeSum + re * 63.0;
+      if (re > maxRow) {
+        maxRow = re;
+      }
+      if (re >= 8.0 && wgRowPos[ry] >= 2u && wgRowNeg[ry] >= 2u) {
+        activeRows = activeRows + 1u;
+        totPos = totPos + wgRowPos[ry];
+        totNeg = totNeg + wgRowNeg[ry];
+      }
+    }
+    let edgeEnergy = edgeSum / 1008.0;
+    let topBorder = min(wgRowEdge[0], wgRowEdge[1]);
+    let botBorder = min(wgRowEdge[14], wgRowEdge[15]);
+    let minBorder = min(topBorder, botBorder);
+    let brightRatio = wgBright[0] / 1024.0;
+    let minSharp = f32(min(totPos, totNeg));
+    let maxSharp = f32(max(totPos, totNeg));
+
+    var penalty: f32 = 0.0;
+    if (tw >= 16u && subH >= 8u) {
+      let validGeom =
+        activeRows >= 1u &&
+        activeRows <= 13u &&
+        totPos >= 6u &&
+        totNeg >= 6u &&
+        minSharp >= maxSharp * 0.45 &&
+        maxRow >= 10.0 &&
+        minBorder <= maxRow * 0.55 &&
+        topBorder <= maxRow * 0.72 &&
+        brightRatio <= 0.62;
+      if (!validGeom) {
+        penalty = 1.0;
+      }
+    }
+
+    statsOut.edgeEnergy = edgeEnergy;
     statsOut.madFromLast = wgAbsLast[0] / 1024.0;
     statsOut.changedRatioFromLast = wgChgLast[0] / 1024.0;
     statsOut.madFromPending = wgAbsPend[0] / 1024.0;
+    statsOut.upperMadFromLast = wgUpLast[0] / 1024.0;
+    statsOut.upperMadFromPending = wgUpPend[0] / 1024.0;
+    statsOut.nonSubtitlePenalty = penalty;
+    statsOut.maxRowEdge = max(edgeEnergy, maxRow);
   }
 }
 `
@@ -479,16 +843,19 @@ export interface WebGpuFrameStats {
   madFromLast: number
   changedRatioFromLast: number
   madFromPending: number
+  upperMadFromLast: number
+  upperMadFromPending: number
+  nonSubtitlePenalty: number
+  maxRowEdge: number
 }
 
 /**
  * Hardware-accelerated WebGPU hard-subtitle change detector (Zero Wasm, Zero host CSP conflict):
  * - Lazily initializes a single `GPUDevice` + WGSL Compute Pipeline per player lifecycle.
- * - Uses `queue.copyExternalImageToTexture` to blit ONLY the subtitle strip into VRAM,
- *   computes Rec.709 luma, horizontal edge energy, MAD, and changed-pixel ratio on GPU,
- *   and reads back ONLY a **16-byte** `GPUBuffer` staging struct (`mapAsync`) — completely
- *   eliminating synchronous `canvas2d.getImageData` main-thread stalls!
- * - Listens to `device.lost` and provides deterministic `destroy()` cleanup.
+ * - Uses `queue.copyExternalImageToTexture` to blit the lower scene + subtitle band into VRAM,
+ *   computes Rec.709 luma, stroke geometry, scene-cut suppression, MAD, and changed-pixel ratio on GPU,
+ *   and reads back ONLY a **32-byte** `GPUBuffer` staging struct (`mapAsync`).
+ * - Strictly owns and destroys `GPUDevice` / `GPUTexture` / `GPUBuffer` handles on all failure & mid-init paths.
  */
 export class WebGpuSubtitleDetector {
   private readonly changeMadThreshold: number
@@ -560,12 +927,39 @@ export class WebGpuSubtitleDetector {
     this.pendingSinceMs = 0
   }
 
+  public clearPending(): void {
+    this.hasPending = false
+    this.pendingSinceMs = 0
+  }
+
   public init(): Promise<boolean> {
     if (this.destroyed || this.deviceLost) return Promise.resolve(false)
     if (this.isReady()) return Promise.resolve(true)
     if (this.initPromise) return this.initPromise
 
     this.initPromise = (async () => {
+      let localDevice: MinimalGpuDevice | null = null
+      let localLost = false
+      const localBuffers: MinimalGpuBuffer[] = []
+      const cleanupLocalFailure = (destroyDev: boolean) => {
+        for (const b of localBuffers) {
+          try {
+            b.destroy()
+          } catch {
+            // ignore
+          }
+        }
+        localBuffers.length = 0
+        if (destroyDev && localDevice && !localLost) {
+          try {
+            localDevice.destroy()
+          } catch {
+            // ignore
+          }
+        }
+        localDevice = null
+      }
+
       try {
         const gpu =
           this.gpuProvider ??
@@ -584,30 +978,37 @@ export class WebGpuSubtitleDetector {
         }
 
         const device = await adapter.requestDevice()
+        localDevice = device
         if (this.destroyed) {
-          device.destroy()
+          cleanupLocalFailure(true)
           return false
         }
 
         void device.lost
           .then(() => {
+            localLost = true
             this.deviceLost = true
-            this.releaseResources(false)
+            if (this.device === device) {
+              this.releaseResources(false)
+            }
           })
           .catch(() => {
+            localLost = true
             this.deviceLost = true
-            this.releaseResources(false)
+            if (this.device === device) {
+              this.releaseResources(false)
+            }
           })
 
         const shaderModule = device.createShaderModule({ code: SUBTITLE_DIFF_WGSL })
         if (typeof shaderModule.getCompilationInfo === "function") {
           const info = await shaderModule.getCompilationInfo()
-          if (this.destroyed) {
-            device.destroy()
+          if (this.destroyed || localLost) {
+            cleanupLocalFailure(!localLost)
             return false
           }
           if (info.messages.some((m) => m.type === "error")) {
-            device.destroy()
+            cleanupLocalFailure(true)
             this.deviceLost = true
             return false
           }
@@ -617,41 +1018,62 @@ export class WebGpuSubtitleDetector {
           layout: "auto",
           compute: { module: shaderModule, entryPoint: "main" }
         })
-        if (this.destroyed) {
-          device.destroy()
+        if (this.destroyed || localLost) {
+          cleanupLocalFailure(!localLost)
           return false
         }
 
         const lumaByteSize = SUBTITLE_SAMPLE_COUNT * 4
-        this.device = device
-        this.pipeline = pipeline
-        this.uniformBuf = device.createBuffer({
+        const uniformBuf = device.createBuffer({
           size: 32,
           usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST
         })
-        this.curLumaBuf = device.createBuffer({
+        localBuffers.push(uniformBuf)
+        const curLumaBuf = device.createBuffer({
           size: lumaByteSize,
           usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC
         })
-        this.lastLumaBuf = device.createBuffer({
+        localBuffers.push(curLumaBuf)
+        const lastLumaBuf = device.createBuffer({
           size: lumaByteSize,
           usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST
         })
-        this.pendingLumaBuf = device.createBuffer({
+        localBuffers.push(lastLumaBuf)
+        const pendingLumaBuf = device.createBuffer({
           size: lumaByteSize,
           usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST
         })
-        this.statsOutBuf = device.createBuffer({
+        localBuffers.push(pendingLumaBuf)
+        const statsOutBuf = device.createBuffer({
           size: WEBGPU_STATS_BYTE_LENGTH,
           usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC
         })
-        this.stagingBuf = device.createBuffer({
+        localBuffers.push(statsOutBuf)
+        const stagingBuf = device.createBuffer({
           size: WEBGPU_STATS_BYTE_LENGTH,
           usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST
         })
+        localBuffers.push(stagingBuf)
+
+        if (this.destroyed || localLost) {
+          cleanupLocalFailure(!localLost)
+          return false
+        }
+
+        this.device = device
+        this.pipeline = pipeline
+        this.uniformBuf = uniformBuf
+        this.curLumaBuf = curLumaBuf
+        this.lastLumaBuf = lastLumaBuf
+        this.pendingLumaBuf = pendingLumaBuf
+        this.statsOutBuf = statsOutBuf
+        this.stagingBuf = stagingBuf
+        localDevice = null
+        localBuffers.length = 0
         return true
       } catch {
         this.deviceLost = true
+        cleanupLocalFailure(true)
         this.releaseResources(true)
         return false
       } finally {
@@ -680,6 +1102,8 @@ export class WebGpuSubtitleDetector {
       }
       this.stripTex = null
       this.bindGroup = null
+      this.stripTexW = 0
+      this.stripTexH = 0
     }
 
     const tex = this.device.createTexture({
@@ -690,22 +1114,31 @@ export class WebGpuSubtitleDetector {
         GPU_TEXTURE_USAGE_COPY_DST |
         GPU_TEXTURE_USAGE_RENDER_ATTACHMENT
     })
-    const bg = this.device.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: tex.createView() },
-        { binding: 1, resource: { buffer: this.uniformBuf! } },
-        { binding: 2, resource: { buffer: this.curLumaBuf! } },
-        { binding: 3, resource: { buffer: this.lastLumaBuf! } },
-        { binding: 4, resource: { buffer: this.pendingLumaBuf! } },
-        { binding: 5, resource: { buffer: this.statsOutBuf! } }
-      ]
-    })
-    this.stripTex = tex
-    this.bindGroup = bg
-    this.stripTexW = sw
-    this.stripTexH = sh
-    return true
+    try {
+      const bg = this.device.createBindGroup({
+        layout: this.pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: tex.createView() },
+          { binding: 1, resource: { buffer: this.uniformBuf! } },
+          { binding: 2, resource: { buffer: this.curLumaBuf! } },
+          { binding: 3, resource: { buffer: this.lastLumaBuf! } },
+          { binding: 4, resource: { buffer: this.pendingLumaBuf! } },
+          { binding: 5, resource: { buffer: this.statsOutBuf! } }
+        ]
+      })
+      this.stripTex = tex
+      this.bindGroup = bg
+      this.stripTexW = sw
+      this.stripTexH = sh
+      return true
+    } catch (err) {
+      try {
+        tex.destroy()
+      } catch {
+        // ignore
+      }
+      throw err
+    }
   }
 
   private copyStripToGpuTexture(
@@ -721,7 +1154,6 @@ export class WebGpuSubtitleDetector {
       )
       return true
     } catch {
-      // Fallback via WebCodecs VideoFrame if older Chrome requires VideoFrame wrapper for <video>
       if (
         typeof VideoFrame === "function" &&
         typeof HTMLVideoElement !== "undefined" &&
@@ -746,12 +1178,22 @@ export class WebGpuSubtitleDetector {
     }
   }
 
-  /**
-   * Computes the 16-byte GPU statistics (`edgeEnergy`, `madFromLast`, `changedRatioFromLast`,
-   * `madFromPending`) and updates the stability/deduplication state machine purely via VRAM copies.
-   * Returns `null` if WebGPU is unavailable, busy, or unable to import `source` so callers can
-   * seamlessly fall back to CPU without dropping detection.
-   */
+  private writeUniformParams(
+    combined: CombinedCaptureBounds,
+    hasLast: boolean,
+    hasPending: boolean
+  ): void {
+    this.uniformView.setUint32(0, combined.texBounds.sw, true)
+    this.uniformView.setUint32(4, combined.texBounds.sh, true)
+    this.uniformView.setUint32(8, combined.subYOffset, true)
+    this.uniformView.setUint32(12, combined.subHeight, true)
+    this.uniformView.setUint32(16, combined.upperHeight, true)
+    this.uniformView.setFloat32(20, this.pixelDeltaThreshold, true)
+    this.uniformView.setUint32(24, hasLast ? 1 : 0, true)
+    this.uniformView.setUint32(28, hasPending ? 1 : 0, true)
+    this.device!.queue.writeBuffer(this.uniformBuf!, 0, this.uniformScratch)
+  }
+
   public async evaluateFrame(
     source: ExternalFrameSource,
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
@@ -773,18 +1215,13 @@ export class WebGpuSubtitleDetector {
       }
       const dims = getExternalSourceDimensions(source)
       if (!dims) return false
-      const bounds = computeSubtitleStripBounds(dims.width, dims.height)
-      if (!bounds) return false
-      if (!this.ensureStripTexture(bounds.sw, bounds.sh)) return false
-      if (!this.copyStripToGpuTexture(source, bounds)) return false
+      const combined = computeCombinedCaptureBounds(dims.width, dims.height)
+      if (!combined) return false
+      if (!this.ensureStripTexture(combined.texBounds.sw, combined.texBounds.sh)) return false
+      if (!this.copyStripToGpuTexture(source, combined.texBounds)) return false
 
       const device = this.device!
-      this.uniformView.setUint32(0, bounds.sw, true)
-      this.uniformView.setUint32(4, bounds.sh, true)
-      this.uniformView.setFloat32(8, this.pixelDeltaThreshold, true)
-      this.uniformView.setUint32(12, 0, true)
-      this.uniformView.setUint32(16, 0, true)
-      device.queue.writeBuffer(this.uniformBuf!, 0, this.uniformScratch)
+      this.writeUniformParams(combined, false, false)
 
       const encoder = device.createCommandEncoder()
       const pass = encoder.beginComputePass()
@@ -829,21 +1266,16 @@ export class WebGpuSubtitleDetector {
 
       const dims = getExternalSourceDimensions(source)
       if (!dims) return null
-      const bounds = computeSubtitleStripBounds(dims.width, dims.height)
-      if (!bounds) return null
+      const combined = computeCombinedCaptureBounds(dims.width, dims.height)
+      if (!combined) return null
 
-      if (!this.ensureStripTexture(bounds.sw, bounds.sh)) return null
-      if (!this.copyStripToGpuTexture(source, bounds)) return null
+      if (!this.ensureStripTexture(combined.texBounds.sw, combined.texBounds.sh)) return null
+      if (!this.copyStripToGpuTexture(source, combined.texBounds)) return null
 
       const device = this.device!
       const staging = this.stagingBuf!
 
-      this.uniformView.setUint32(0, bounds.sw, true)
-      this.uniformView.setUint32(4, bounds.sh, true)
-      this.uniformView.setFloat32(8, this.pixelDeltaThreshold, true)
-      this.uniformView.setUint32(12, this.hasLast ? 1 : 0, true)
-      this.uniformView.setUint32(16, this.hasPending ? 1 : 0, true)
-      device.queue.writeBuffer(this.uniformBuf!, 0, this.uniformScratch)
+      this.writeUniformParams(combined, this.hasLast, this.hasPending)
 
       const encoder = device.createCommandEncoder()
       const pass = encoder.beginComputePass()
@@ -874,6 +1306,11 @@ export class WebGpuSubtitleDetector {
       let madFromLast = 0
       let changedRatioFromLast = 0
       let madFromPending = 0
+      let upperMadFromLast = 0
+      let upperMadFromPending = 0
+      let nonSubtitlePenalty = 0
+      let maxRowEdge = 0
+
       try {
         const mapped = staging.getMappedRange(0, WEBGPU_STATS_BYTE_LENGTH)
         const view = new DataView(mapped)
@@ -881,6 +1318,19 @@ export class WebGpuSubtitleDetector {
         madFromLast = view.getFloat32(4, true)
         changedRatioFromLast = view.getFloat32(8, true)
         madFromPending = view.getFloat32(12, true)
+        if (mapped.byteLength >= 32) {
+          const rawMaxRow = view.getFloat32(28, true)
+          if (rawMaxRow > 0 || edgeEnergy === 0) {
+            upperMadFromLast = view.getFloat32(16, true)
+            upperMadFromPending = view.getFloat32(20, true)
+            nonSubtitlePenalty = view.getFloat32(24, true)
+            maxRowEdge = rawMaxRow
+          } else {
+            maxRowEdge = edgeEnergy * 2
+          }
+        } else {
+          maxRowEdge = edgeEnergy * 2
+        }
       } finally {
         staging.unmap()
       }
@@ -889,10 +1339,14 @@ export class WebGpuSubtitleDetector {
         edgeEnergy,
         madFromLast,
         changedRatioFromLast,
-        madFromPending
+        madFromPending,
+        upperMadFromLast,
+        upperMadFromPending,
+        nonSubtitlePenalty,
+        maxRowEdge
       }
 
-      if (edgeEnergy < this.minTextEdgeEnergy) {
+      if (edgeEnergy < this.minTextEdgeEnergy || nonSubtitlePenalty > 0) {
         this.hasPending = false
         this.pendingSinceMs = 0
         return { decision: "idle", stats }
@@ -909,8 +1363,24 @@ export class WebGpuSubtitleDetector {
         }
       }
 
+      const sceneClass = classifyUpperSceneMotion({
+        hasLast: this.hasLast,
+        hasPending: this.hasPending,
+        madFromLast,
+        upperMadFromLast,
+        upperMadFromPending,
+        maxRowEdge,
+        settleMadThreshold: this.settleMadThreshold
+      })
+
+      if (sceneClass === "scene-cut") {
+        this.hasPending = false
+        this.pendingSinceMs = 0
+        return { decision: "idle", stats }
+      }
+
       const lumaByteSize = SUBTITLE_SAMPLE_COUNT * 4
-      if (!this.hasPending) {
+      if (!this.hasPending || sceneClass === "motion") {
         this.copyLumaBufferInVram(this.curLumaBuf!, this.pendingLumaBuf!, lumaByteSize)
         this.hasPending = true
         this.pendingSinceMs = nowMs
@@ -1020,9 +1490,10 @@ export class WebGpuSubtitleDetector {
 }
 
 /**
- * Reusable 64x16 offscreen canvas sampler (P1-7): allocates the canvas and 2D context ONCE
- * instead of resetting width/height on every tick, preferring `OffscreenCanvas` when native
- * `drawImage` is unpatched, and supporting explicit `dispose()`.
+ * Reusable 2x-box-filtered offscreen canvas sampler:
+ * - Samples at `128x32` per band (`128x64` total when upper scene band is active) and applies
+ *   the exact same 4-tap `2x2` box filter + Rec.709 rounding as `SUBTITLE_DIFF_WGSL`, ensuring
+ *   decision parity between CPU and WebGPU backends on identical inputs (`P2-3`).
  */
 export class VideoSubtitleSampler {
   private offscreen: OffscreenCanvas | null = null
@@ -1043,17 +1514,78 @@ export class VideoSubtitleSampler {
     return true
   }
 
-  public sample(video: HTMLVideoElement): Uint8Array | null {
-    if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
-      return null
+  public sampleBands(source: ExternalFrameSource): SampledVideoBands | null {
+    const dims = getExternalSourceDimensions(source)
+    if (!dims) return null
+    const combined = computeCombinedCaptureBounds(dims.width, dims.height)
+    if (!combined) return null
+
+    const w2 = SUBTITLE_SAMPLE_WIDTH * 2 // 128
+    const hBand2 = SUBTITLE_SAMPLE_HEIGHT * 2 // 32
+    const hasUpper = combined.upperHeight > 0
+    const totalH2 = hasUpper ? hBand2 * 2 : hBand2
+
+    const drawBands = (
+      ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D
+    ): SampledVideoBands => {
+      const imgSrc = source as CanvasImageSource
+      if (hasUpper) {
+        ctx.drawImage(
+          imgSrc,
+          combined.texBounds.sx,
+          combined.texBounds.sy,
+          combined.texBounds.sw,
+          combined.upperHeight,
+          0,
+          0,
+          w2,
+          hBand2
+        )
+        ctx.drawImage(
+          imgSrc,
+          combined.texBounds.sx,
+          combined.texBounds.sy + combined.subYOffset,
+          combined.texBounds.sw,
+          combined.subHeight,
+          0,
+          hBand2,
+          w2,
+          hBand2
+        )
+        const rgba = ctx.getImageData(0, 0, w2, totalH2).data
+        return {
+          upperLuma: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0),
+          subtitleLuma: rgba2xBoxToGrayscaleLuma(
+            rgba,
+            SUBTITLE_SAMPLE_WIDTH,
+            SUBTITLE_SAMPLE_HEIGHT,
+            hBand2
+          )
+        }
+      }
+
+      ctx.drawImage(
+        imgSrc,
+        combined.texBounds.sx,
+        combined.texBounds.sy + combined.subYOffset,
+        combined.texBounds.sw,
+        combined.subHeight,
+        0,
+        0,
+        w2,
+        hBand2
+      )
+      const rgba = ctx.getImageData(0, 0, w2, hBand2).data
+      return {
+        upperLuma: null,
+        subtitleLuma: rgba2xBoxToGrayscaleLuma(rgba, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
+      }
     }
-    const bounds = computeSubtitleStripBounds(video.videoWidth, video.videoHeight)
-    if (!bounds) return null
 
     if (this.canUseOffscreen()) {
       try {
-        if (!this.offscreen || !this.offCtx) {
-          const oc = new OffscreenCanvas(SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT)
+        if (!this.offscreen || !this.offCtx || this.offscreen.height !== totalH2) {
+          const oc = new OffscreenCanvas(w2, totalH2)
           const octx = oc.getContext("2d", { willReadFrequently: true })
           if (octx) {
             this.offscreen = oc
@@ -1061,67 +1593,30 @@ export class VideoSubtitleSampler {
           }
         }
         if (this.offCtx) {
-          this.offCtx.drawImage(
-            video,
-            bounds.sx,
-            bounds.sy,
-            bounds.sw,
-            bounds.sh,
-            0,
-            0,
-            SUBTITLE_SAMPLE_WIDTH,
-            SUBTITLE_SAMPLE_HEIGHT
-          )
-          const imgData = this.offCtx.getImageData(
-            0,
-            0,
-            SUBTITLE_SAMPLE_WIDTH,
-            SUBTITLE_SAMPLE_HEIGHT
-          )
-          return rgbaToGrayscaleLuma(
-            imgData.data,
-            SUBTITLE_SAMPLE_WIDTH,
-            SUBTITLE_SAMPLE_HEIGHT
-          )
+          return drawBands(this.offCtx)
         }
       } catch {
-        // Fall through to HTMLCanvasElement 2D path (e.g. synthetic test video element)
+        // Fall through to HTMLCanvasElement 2D path
       }
     }
 
-    if (!this.canvas || !this.ctx) {
+    if (!this.canvas || !this.ctx || this.canvas.height !== totalH2) {
       if (typeof document === "undefined") return null
       const c = document.createElement("canvas")
-      c.width = SUBTITLE_SAMPLE_WIDTH
-      c.height = SUBTITLE_SAMPLE_HEIGHT
+      c.width = w2
+      c.height = totalH2
       const ctx = c.getContext("2d", { willReadFrequently: true })
       if (!ctx) return null
       this.canvas = c
       this.ctx = ctx
     }
 
-    this.ctx.drawImage(
-      video,
-      bounds.sx,
-      bounds.sy,
-      bounds.sw,
-      bounds.sh,
-      0,
-      0,
-      SUBTITLE_SAMPLE_WIDTH,
-      SUBTITLE_SAMPLE_HEIGHT
-    )
-    const imgData = this.ctx.getImageData(
-      0,
-      0,
-      SUBTITLE_SAMPLE_WIDTH,
-      SUBTITLE_SAMPLE_HEIGHT
-    )
-    return rgbaToGrayscaleLuma(
-      imgData.data,
-      SUBTITLE_SAMPLE_WIDTH,
-      SUBTITLE_SAMPLE_HEIGHT
-    )
+    return drawBands(this.ctx)
+  }
+
+  public sample(video: HTMLVideoElement): Uint8Array | null {
+    const bands = this.sampleBands(video)
+    return bands ? bands.subtitleLuma : null
   }
 
   public dispose(): void {
@@ -1150,40 +1645,33 @@ export function sampleVideoSubtitleRegion(
   const bounds = computeSubtitleStripBounds(video.videoWidth, video.videoHeight)
   if (!bounds) return null
 
-  if (
-    scratchCanvas.width !== SUBTITLE_SAMPLE_WIDTH ||
-    scratchCanvas.height !== SUBTITLE_SAMPLE_HEIGHT
-  ) {
-    scratchCanvas.width = SUBTITLE_SAMPLE_WIDTH
-    scratchCanvas.height = SUBTITLE_SAMPLE_HEIGHT
+  const w2 = SUBTITLE_SAMPLE_WIDTH * 2
+  const h2 = SUBTITLE_SAMPLE_HEIGHT * 2
+  if (scratchCanvas.width !== w2 || scratchCanvas.height !== h2) {
+    scratchCanvas.width = w2
+    scratchCanvas.height = h2
   }
   const ctx = scratchCanvas.getContext("2d", { willReadFrequently: true })
   if (!ctx) return null
 
-  ctx.drawImage(
-    video,
-    bounds.sx,
-    bounds.sy,
-    bounds.sw,
-    bounds.sh,
-    0,
-    0,
-    SUBTITLE_SAMPLE_WIDTH,
-    SUBTITLE_SAMPLE_HEIGHT
-  )
-  const imgData = ctx.getImageData(0, 0, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT)
-  return rgbaToGrayscaleLuma(imgData.data, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT)
+  ctx.drawImage(video, bounds.sx, bounds.sy, bounds.sw, bounds.sh, 0, 0, w2, h2)
+  const imgData = ctx.getImageData(0, 0, w2, h2)
+  return rgba2xBoxToGrayscaleLuma(imgData.data, SUBTITLE_SAMPLE_WIDTH, SUBTITLE_SAMPLE_HEIGHT, 0)
 }
 
 /**
  * Unified WebGPU-first subtitle detector with seamless zero-error CPU fallback
- * (for Chrome 111–112, headless CI without GPU, `requestAdapter() -> null`, or `device.lost`).
+ * (for Chrome 111–112, headless CI without GPU, `requestAdapter() -> null`, or `device.lost`),
+ * including automatic CPU baseline seeding on `device.lost` so the currently displayed subtitle
+ * is never double-captured (`P2-3`), and strict post-await destroy guards (`P2-2`).
  */
 export class AdaptiveSubtitleChangeDetector {
   private readonly gpuDetector: WebGpuSubtitleDetector
   private readonly cpuSampler: VideoSubtitleSampler
   private readonly cpuDetector: SubtitleChangeDetector
   private activeBackend: "uninitialized" | "webgpu" | "cpu" = "uninitialized"
+  private gpuHadCapturedBaseline = false
+  private lastGpuCaptureAtMs = -Infinity
   private destroyed = false
 
   constructor(
@@ -1203,47 +1691,89 @@ export class AdaptiveSubtitleChangeDetector {
   public reset(): void {
     this.gpuDetector.reset()
     this.cpuDetector.reset()
+    this.gpuHadCapturedBaseline = false
+    this.lastGpuCaptureAtMs = -Infinity
+  }
+
+  public clearPending(): void {
+    this.gpuDetector.clearPending()
+    this.cpuDetector.clearPending()
   }
 
   public async seedCapturedVideo(
-    video: HTMLVideoElement,
+    video: ExpandedFrameSource,
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
   ): Promise<void> {
     if (this.destroyed) return
-    const luma = this.cpuSampler.sample(video)
-    if (luma) {
-      this.cpuDetector.seedCapturedFrame(luma, nowMs)
+    const bands = this.cpuSampler.sampleBands(video)
+    if (bands) {
+      this.cpuDetector.seedCapturedFrame(bands.subtitleLuma, nowMs, bands.upperLuma)
     }
     if (!this.gpuDetector.isUnavailableOrLost() && !this.gpuDetector.isBusy()) {
-      await this.gpuDetector.seedCapturedFrame(video, nowMs)
+      const seeded = await this.gpuDetector.seedCapturedFrame(video, nowMs)
+      if (this.destroyed) return
+      if (seeded) {
+        this.gpuHadCapturedBaseline = true
+        this.lastGpuCaptureAtMs = nowMs
+      }
     }
   }
 
   public async evaluateVideo(
-    video: HTMLVideoElement,
+    video: ExpandedFrameSource,
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
   ): Promise<AutoCaptureDecision> {
     if (this.destroyed) return "idle"
 
+    const wasOnWebGpu = this.activeBackend === "webgpu"
     if (!this.gpuDetector.isUnavailableOrLost()) {
       if (this.gpuDetector.isBusy()) {
         return "idle"
       }
       const gpuDecision = await this.gpuDetector.evaluateFrame(video, nowMs)
+      if (this.destroyed) return "idle"
       if (gpuDecision !== null) {
         this.activeBackend = "webgpu"
+        if (gpuDecision === "capture") {
+          this.gpuHadCapturedBaseline = true
+          this.lastGpuCaptureAtMs = nowMs
+        }
         return gpuDecision
       }
-      // If source simply isn't ready yet (`readyState < 2` / `0x0`), stay idle without downgrading backend
       if (!getExternalSourceDimensions(video)) {
         return "idle"
       }
     }
 
-    const luma = this.cpuSampler.sample(video)
-    if (!luma) return "idle"
+    if (this.destroyed) return "idle"
+    const bands = this.cpuSampler.sampleBands(video)
+    if (!bands) return "idle"
+
+    // P2-3: When transitioning from active WebGPU to CPU (e.g. device.lost) AFTER WebGPU already
+    // captured/seeded the current subtitle, seed CPU baseline from the current frame so we never
+    // recapture the already-displayed subtitle line a second time!
+    if (
+      (wasOnWebGpu || this.gpuDetector.isUnavailableOrLost()) &&
+      this.gpuHadCapturedBaseline
+    ) {
+      this.gpuHadCapturedBaseline = false
+      this.activeBackend = "cpu"
+      this.cpuDetector.seedCapturedFrame(
+        bands.subtitleLuma,
+        Number.isFinite(this.lastGpuCaptureAtMs) ? this.lastGpuCaptureAtMs : nowMs,
+        bands.upperLuma
+      )
+      return "idle"
+    }
+
     this.activeBackend = "cpu"
-    return this.cpuDetector.evaluate(luma, nowMs)
+    return this.cpuDetector.evaluate(
+      bands.subtitleLuma,
+      nowMs,
+      SUBTITLE_SAMPLE_WIDTH,
+      SUBTITLE_SAMPLE_HEIGHT,
+      bands.upperLuma
+    )
   }
 
   public destroy(): void {
@@ -1254,6 +1784,8 @@ export class AdaptiveSubtitleChangeDetector {
     this.cpuDetector.reset()
   }
 }
+
+type ExpandedFrameSource = ExternalFrameSource
 
 export interface VideoFrameDriverHandle {
   readonly video: HTMLVideoElement

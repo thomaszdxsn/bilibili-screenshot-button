@@ -53,6 +53,13 @@ export interface MediaIdentitySnapshot {
   routeGeneration: number
 }
 
+export interface ClipBarDockLayoutInfo {
+  open: boolean
+  dockEdge: "top" | "bottom" | "external"
+  topPx: number
+  bottomPx: number
+}
+
 export interface ClipControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getMediaSnapshot: () => MediaIdentitySnapshot
@@ -64,6 +71,7 @@ export interface ClipControllerDeps {
     options?: ToastOptions
   ) => void
   onOpenStateChange?: (isOpen: boolean) => void
+  onDockLayoutChange?: (info: ClipBarDockLayoutInfo) => void
   /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
@@ -759,6 +767,10 @@ export class ClipBarController {
       ? Math.floor(bottomLimit - subRect.bottom - 6)
       : Math.floor(bottomLimit - topBarTop - 6)
     const canDockInternally = cRect.height >= 300 && cRect.width >= 260
+    const rightOverflowPx =
+      typeof window.innerWidth === "number" && window.innerWidth > 0
+        ? Math.max(0, Math.ceil(cRect.right - window.innerWidth))
+        : 0
 
     // Measure natural bar height after applying/removing compact styling when docking internally
     if (canDockInternally) {
@@ -770,6 +782,7 @@ export class ClipBarController {
       }
       this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
       this.barEl.style.left = ""
+      this.barEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 10}px` : ""
       this.barEl.style.maxHeight = ""
 
       const measuredH = Math.max(
@@ -821,6 +834,7 @@ export class ClipBarController {
       }
       this.syncDockToggleLabel()
       this.syncThumbSplay()
+      this.emitDockLayoutInfo(cRect, false)
       return
     }
 
@@ -838,6 +852,7 @@ export class ClipBarController {
         this.barEl.classList.remove("bs-clip-compact")
         this.barEl.classList.remove("bs-clip-micro")
         this.barEl.classList.add("bs-clip-external")
+        this.barEl.style.right = ""
         const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
         const left = clampNumber(
           cRect.left + (cRect.width - barW) / 2,
@@ -858,6 +873,7 @@ export class ClipBarController {
           this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
         }
         this.syncThumbSplay()
+        this.emitDockLayoutInfo(cRect, true)
         return
       }
     }
@@ -867,6 +883,7 @@ export class ClipBarController {
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.style.left = ""
+    this.barEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
 
     let useBottomBand: boolean
     let strictMaxH: number
@@ -913,6 +930,29 @@ export class ClipBarController {
     }
     this.syncDockToggleLabel()
     this.syncThumbSplay()
+    this.emitDockLayoutInfo(cRect, false)
+  }
+
+  private emitDockLayoutInfo(cRect: DOMRect, isExternal: boolean): void {
+    if (!this.deps.onDockLayoutChange || !this.barEl) return
+    if (isExternal) {
+      this.deps.onDockLayoutChange({
+        open: true,
+        dockEdge: "external",
+        topPx: 0,
+        bottomPx: 0
+      })
+      return
+    }
+    const r = this.barEl.getBoundingClientRect()
+    const topPx = Math.max(0, Math.round(r.top - cRect.top))
+    const bottomPx = Math.max(topPx, Math.round(r.bottom - cRect.top))
+    this.deps.onDockLayoutChange({
+      open: true,
+      dockEdge: this.currentDockEdge,
+      topPx,
+      bottomPx
+    })
   }
 
   /**
@@ -1161,6 +1201,12 @@ export class ClipBarController {
       this.refs = null
     }
     if (wasOpen) {
+      this.deps.onDockLayoutChange?.({
+        open: false,
+        dockEdge: "bottom",
+        topPx: 0,
+        bottomPx: 0
+      })
       this.deps.onOpenStateChange?.(false)
     }
   }

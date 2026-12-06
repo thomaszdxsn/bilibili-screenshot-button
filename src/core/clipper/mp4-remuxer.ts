@@ -330,6 +330,7 @@ interface ParsedTrun {
   trunVersion: number
   hasPerSampleFlags: boolean
   hasPerSampleCts: boolean
+  defaultSampleFlags: number
   offsetInMdatPayload: number
   totalByteLen: number
   sampleTable: PackedSampleTable | null
@@ -627,6 +628,7 @@ function extractParsedFragments(
           trunVersion,
           hasPerSampleFlags: preserveFlags,
           hasPerSampleCts: hasCts,
+          defaultSampleFlags,
           offsetInMdatPayload: sourceRunStart - mdatPayloadStart,
           totalByteLen,
           sampleTable
@@ -715,6 +717,12 @@ function trimAudioFragmentsAtSampleLevel(
       if (t.hasPerSampleCts) anyCts = true
       totalSamples += t.sampleTable?.count ?? 0
     }
+    if (!anyFlags && frag.truns.length > 1) {
+      const firstDefFlags = frag.truns[0].defaultSampleFlags
+      if (frag.truns.some((t) => t.defaultSampleFlags !== firstDefFlags)) {
+        anyFlags = true
+      }
+    }
     if (totalSamples === 0) continue
 
     const fragStart = frag.baseDecodeTime
@@ -779,7 +787,7 @@ function trimAudioFragmentsAtSampleLevel(
         keptDurations[keptCount] = dur
         keptSizes[keptCount] = sz
         keptOffsets[keptCount] = st.offsets[i]
-        if (keptFlags) keptFlags[keptCount] = st.flags ? st.flags[i] : 0
+        if (keptFlags) keptFlags[keptCount] = st.flags ? st.flags[i] : t.defaultSampleFlags
         if (keptCts) keptCts[keptCount] = ctsVal
         keptCount++
         totalKeptDuration += dur
@@ -850,6 +858,7 @@ function trimAudioFragmentsAtSampleLevel(
           trunVersion: anyCts ? 1 : 0,
           hasPerSampleFlags: anyFlags,
           hasPerSampleCts: anyCts,
+          defaultSampleFlags: frag.truns[0]?.defaultSampleFlags ?? 0,
           offsetInMdatPayload: 0,
           totalByteLen: totalKeptBytes,
           sampleTable: null

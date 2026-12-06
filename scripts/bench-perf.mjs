@@ -1101,6 +1101,7 @@ async function main() {
 
           let webgpuBench = {
             supported: false,
+            nonNullEvals: 0,
             initCompileMs: null,
             mainThreadDispatchMs: null,
             totalFrameEvalMs: null
@@ -1111,18 +1112,30 @@ async function main() {
             const ready = await gpuDet.init();
             const initCompileMs = performance.now() - tInit0;
             if (ready) {
-              await gpuDet.evaluateFrame(video4k, 0); // warmup
+              // Ensure real 4K frame source produces non-null GPU evaluations even in headless mode
+              let gpuSource = video4k;
+              const warmDec = await gpuDet.evaluateFrame(gpuSource, 0);
+              if (warmDec === null) {
+                const oc4k = new OffscreenCanvas(3840, 2160);
+                const octx4k = oc4k.getContext("2d");
+                octx4k.drawImage(video4k, 0, 0, 3840, 2160);
+                gpuSource = oc4k;
+                await gpuDet.evaluateFrame(gpuSource, 0);
+              }
               const syncRuns = [];
               const asyncRuns = [];
+              let nonNullEvals = 0;
               for (let i = 1; i <= 40; i++) {
                 const t0 = performance.now();
-                const p = gpuDet.evaluateFrame(video4k, i * 220);
+                const p = gpuDet.evaluateFrame(gpuSource, i * 220);
                 syncRuns.push(performance.now() - t0);
-                await p;
+                const dec = await p;
+                if (dec !== null) nonNullEvals++;
                 asyncRuns.push(performance.now() - t0);
               }
               webgpuBench = {
-                supported: true,
+                supported: nonNullEvals > 0,
+                nonNullEvals,
                 initCompileMs,
                 mainThreadDispatchMs: median(syncRuns),
                 totalFrameEvalMs: median(asyncRuns)
@@ -1248,6 +1261,7 @@ async function main() {
             subtitleDetect: {
               cpu4kSampleEvalMedianMs: Math.round(median(cpu4kSampleRuns) * 100) / 100,
               webgpuSupported: webgpuBench.supported,
+              webgpuNonNullEvals: webgpuBench.nonNullEvals,
               webgpuInitCompileMs:
                 webgpuBench.initCompileMs !== null ? Math.round(webgpuBench.initCompileMs * 100) / 100 : null,
               webgpuMainThreadSyncMs:
@@ -1269,18 +1283,53 @@ async function main() {
       }
     )
 
-    // Verify exported MP4 via real ffprobe + ffmpeg -xerror
+    // Verify exported MP4 via real ffprobe + ffmpeg -xerror (fail-closed with non-zero exit!)
     let ffmpegVerified = false
+    let ffprobeStreams = []
     if (remuxVerifyBlobBuf && remuxVerifyBlobBuf.byteLength > 0) {
       const verifyPath = join(tempDir, "bench-exported.mp4")
       writeFileSync(verifyPath, remuxVerifyBlobBuf)
+      const probeCheck = spawnSync(
+        "ffprobe",
+        ["-v", "error", "-show_streams", "-show_format", "-of", "json", verifyPath],
+        { encoding: "utf8" }
+      )
+      const probeOk =
+        probeCheck.status === 0 &&
+        (() => {
+          try {
+            const pj = JSON.parse(probeCheck.stdout || "{}")
+            ffprobeStreams = Array.isArray(pj.streams)
+              ? pj.streams.map((s) => `${s.codec_type}:${s.codec_name}`)
+              : []
+            return (
+              ffprobeStreams.some((s) => s.startsWith("video:")) &&
+              ffprobeStreams.some((s) => s.startsWith("audio:"))
+            )
+          } catch {
+            return false
+          }
+        })()
       const decodeCheck = spawnSync(
         "ffmpeg",
         ["-v", "error", "-xerror", "-i", verifyPath, "-map", "0", "-f", "null", "-"],
         { encoding: "utf8" }
       )
       ffmpegVerified =
-        decodeCheck.status === 0 && (decodeCheck.stderr || "").trim() === ""
+        probeOk && decodeCheck.status === 0 && (decodeCheck.stderr || "").trim() === ""
+    }
+    if (!ffmpegVerified) {
+      throw new Error(
+        `[bench] Exported MP4 failed strict ffprobe + ffmpeg -xerror verification (streams=${JSON.stringify(ffprobeStreams)})`
+      )
+    }
+    if (
+      pageMetrics.subtitleDetect.webgpuSupported &&
+      pageMetrics.subtitleDetect.webgpuNonNullEvals !== 40
+    ) {
+      throw new Error(
+        `[bench] WebGPU evaluation regression: expected 40 non-null evaluations, got ${pageMetrics.subtitleDetect.webgpuNonNullEvals}`
+      )
     }
 
     const report = {

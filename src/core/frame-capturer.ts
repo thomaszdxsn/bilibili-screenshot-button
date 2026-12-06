@@ -113,10 +113,11 @@ self.onmessage = async (ev) => {
   }
   if (d.type === "ENCODE") {
     const { id, bitmap, mimeType, quality, subtitleText, subtitleStyle } = d;
+    let oc = null;
     try {
       const w = bitmap.width;
       const h = bitmap.height;
-      const oc = new OffscreenCanvas(w, h);
+      oc = new OffscreenCanvas(w, h);
       const ctx = oc.getContext("2d");
       if (!ctx) throw new Error("No worker 2d context");
       ctx.drawImage(bitmap, 0, 0, w, h);
@@ -180,12 +181,15 @@ self.onmessage = async (ev) => {
         ctx.restore();
       }
       const blob = await oc.convertToBlob({ type: mimeType, quality });
-      oc.width = 0;
-      oc.height = 0;
       self.postMessage({ type: "DONE", id, blob });
     } catch (err) {
-      try { bitmap.close(); } catch {}
       self.postMessage({ type: "ERR", id, error: err && err.message ? err.message : "Worker encode failed" });
+    } finally {
+      try { bitmap.close(); } catch {}
+      if (oc) {
+        oc.width = 0;
+        oc.height = 0;
+      }
     }
   }
 };
@@ -204,15 +208,21 @@ interface WorkerEncodeHandle {
 let cachedWorkerPromise: Promise<WorkerEncodeHandle | null> | null = null
 let workerPermanentlyDisabled = false
 let workerSourceOverrideForTests: string | null = null
+let workerJobTimeoutOverrideMs: number | null = null
+const DEFAULT_WORKER_JOB_TIMEOUT_MS = 5_000
 
 /**
  * Test-only hook to reset cached encode worker state or inject custom worker script behavior
- * (e.g., PING timeout, post-PONG ENCODE error, or mid-encode runtime crash).
+ * (e.g., PING timeout, post-PONG ENCODE error, post-PONG hang timeout, or mid-encode runtime crash).
  */
-export function __resetEncodeWorkerForTests(customWorkerSource: string | null = null): void {
+export function __resetEncodeWorkerForTests(
+  customWorkerSource: string | null = null,
+  customJobTimeoutMs: number | null = null
+): void {
   cachedWorkerPromise = null
   workerPermanentlyDisabled = false
   workerSourceOverrideForTests = customWorkerSource
+  workerJobTimeoutOverrideMs = customJobTimeoutMs
 }
 
 function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
@@ -236,10 +246,14 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
     let nextJobId = 1
     const pendingJobs = new Map<
       number,
-      { resolve: (b: Blob) => void; reject: (e: Error) => void }
+      {
+        resolve: (b: Blob) => void
+        reject: (e: Error) => void
+        jobTimer: ReturnType<typeof setTimeout>
+      }
     >()
 
-    const failAndDisable = () => {
+    const failAndDisable = (reason = "Encode worker unavailable") => {
       workerPermanentlyDisabled = true
       cachedWorkerPromise = Promise.resolve(null)
       if (blobUrl) {
@@ -259,7 +273,8 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
         worker = null
       }
       for (const job of pendingJobs.values()) {
-        job.reject(new Error("Encode worker unavailable"))
+        globalThis.clearTimeout(job.jobTimer)
+        job.reject(new Error(reason))
       }
       pendingJobs.clear()
       if (!handshakeDone) {
@@ -289,7 +304,12 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
     worker.onerror = (ev) => {
       ev.preventDefault?.()
       globalThis.clearTimeout(timer)
-      failAndDisable()
+      failAndDisable("Encode worker crashed")
+    }
+
+    worker.onmessageerror = () => {
+      globalThis.clearTimeout(timer)
+      failAndDisable("Encode worker message deserialization failed")
     }
 
     worker.onmessage = (ev) => {
@@ -313,7 +333,14 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
           ) {
             return new Promise<Blob>((res, rej) => {
               const id = nextJobId++
-              pendingJobs.set(id, { resolve: res, reject: rej })
+              const timeoutMs =
+                workerJobTimeoutOverrideMs ?? DEFAULT_WORKER_JOB_TIMEOUT_MS
+              const jobTimer = globalThis.setTimeout(() => {
+                if (pendingJobs.has(id)) {
+                  failAndDisable("Encode worker job timed out")
+                }
+              }, timeoutMs)
+              pendingJobs.set(id, { resolve: res, reject: rej, jobTimer })
               try {
                 liveWorker.postMessage(
                   {
@@ -328,6 +355,7 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
                   [bitmap]
                 )
               } catch (postErr) {
+                globalThis.clearTimeout(jobTimer)
                 pendingJobs.delete(id)
                 rej(
                   postErr instanceof Error
@@ -344,12 +372,14 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
       if (msg.type === "DONE" && typeof msg.id === "number") {
         const job = pendingJobs.get(msg.id)
         if (job) {
+          globalThis.clearTimeout(job.jobTimer)
           pendingJobs.delete(msg.id)
           job.resolve(msg.blob as Blob)
         }
       } else if (msg.type === "ERR" && typeof msg.id === "number") {
         const job = pendingJobs.get(msg.id)
         if (job) {
+          globalThis.clearTimeout(job.jobTimer)
           pendingJobs.delete(msg.id)
           job.reject(new Error(String(msg.error || "Worker encode error")))
         }
@@ -502,113 +532,69 @@ export function captureVideoFrameSnapshot(
           }
         }
 
-        // Fast path A: Verified CSP-safe Worker thread encoding (0ms main-thread canvas/zlib work!)
+        // Fast path A: Verified CSP-safe Worker thread encoding (0ms main-thread canvas/zlib work!).
+        // CRITICAL (P1-4): Always transfer a cloned `workerBmp` handle while keeping `bmp` (the exact
+        // click-instant GPU frame!) alive & undetached until Worker succeeds, so any post-PONG Worker
+        // error/crash/timeout encodes the EXACT same `bmp` frame on main-thread OffscreenCanvas — NEVER
+        // re-reading a later `<video>` frame mismatched with `currentTimeSec` / `detectedSubtitle`!
         const workerHandle = await getVerifiedEncodeWorker()
         if (workerHandle) {
-          if (options.retainBitmap && !disposed) {
-            // Clone a second ImageBitmap handle in GPU memory for StitchBitmapCache before transferring bmp
-            try {
-              resolvedRetainedBitmap = await createImageBitmap(bmp)
-            } catch {
-              resolvedRetainedBitmap = null
-            }
-          }
+          let workerBmp: ImageBitmap | null = null
           try {
-            const blob = await workerHandle.encodeTransferredBitmap(
-              bmp,
-              mimeType,
-              quality,
-              subtitleToBurn,
-              subtitleStyle
-            )
-            if (disposed && resolvedRetainedBitmap) {
-              try {
-                resolvedRetainedBitmap.close()
-              } catch {
-                // ignore
-              }
-              resolvedRetainedBitmap = null
-            }
-            return blob
+            workerBmp = await createImageBitmap(bmp)
           } catch {
-            // `bmp` may have been transferred/detached by `postMessage(..., [bmp])` when
-            // `retainBitmap` is false, OR may still be live if `postMessage` threw synchronously.
+            workerBmp = null
+          }
+          if (workerBmp) {
             try {
-              bmp.close()
+              const blob = await workerHandle.encodeTransferredBitmap(
+                workerBmp,
+                mimeType,
+                quality,
+                subtitleToBurn,
+                subtitleStyle
+              )
+              if (options.retainBitmap && !disposed) {
+                resolvedRetainedBitmap = bmp
+              } else {
+                try {
+                  bmp.close()
+                } catch {
+                  // ignore
+                }
+              }
+              return blob
             } catch {
-              // ignore detached ImageBitmap
-            }
-
-            if (resolvedRetainedBitmap) {
-              const oc = new OffscreenCanvas(width, height)
-              const octx = oc.getContext("2d")
+              // Ensure `workerBmp` is closed if `postMessage` threw before detaching it;
+              // `bmp` itself remains live & undetached and falls straight through to Fast path B!
               try {
-                if (octx) {
-                  octx.drawImage(resolvedRetainedBitmap, 0, 0, width, height)
-                  if (subtitleToBurn) {
-                    drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
-                  }
-                  const blob = await canvasToBlob(oc, format, jpegQualityPct)
-                  if (disposed && resolvedRetainedBitmap) {
-                    try {
-                      resolvedRetainedBitmap.close()
-                    } catch {
-                      // ignore
-                    }
-                    resolvedRetainedBitmap = null
-                  }
-                  return blob
-                }
-              } finally {
-                oc.width = 0
-                oc.height = 0
+                workerBmp.close()
+              } catch {
+                // ignore detached ImageBitmap
               }
-            }
-
-            // `bmp` is detached (`retainBitmap: false` or clone unavailable): safely recapture
-            // directly from `video` on a fresh canvas and release backing memory in `finally`.
-            const fallback = captureVideoFrame(video, {
-              overlaySubtitle: Boolean(subtitleToBurn),
-              subtitleStyle,
-              subtitleRoot
-            })
-            try {
-              if (options.retainBitmap && !disposed && !resolvedRetainedBitmap) {
-                const cloned = await createImageBitmap(fallback.canvas).catch(() => null)
-                if (disposed && cloned) {
-                  try {
-                    cloned.close()
-                  } catch {
-                    // ignore
-                  }
-                } else {
-                  resolvedRetainedBitmap = cloned
-                }
-              }
-              return await canvasToBlob(fallback.canvas, format, jpegQualityPct)
-            } finally {
-              fallback.canvas.width = 0
-              fallback.canvas.height = 0
             }
           }
         }
 
-        // Fast path B: Main-thread OffscreenCanvas + background convertToBlob (when CSP blocks Blob Worker)
+        // Fast path B: Main-thread OffscreenCanvas + background convertToBlob
+        // (used when CSP blocks Blob Worker OR when Worker fails after PONG — draws exact `bmp`!)
         const offscreen = new OffscreenCanvas(width, height)
-        const octx = offscreen.getContext("2d")
-        if (!octx) {
-          bmp.close()
-          throw new Error("无法创建离屏绘图上下文")
-        }
+        let retainedOwnershipTransferred = false
         try {
+          const octx = offscreen.getContext("2d")
+          if (!octx) {
+            throw new Error("无法创建离屏绘图上下文")
+          }
           octx.drawImage(bmp, 0, 0, width, height)
           if (subtitleToBurn) {
             drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
           }
           if (options.retainBitmap && !disposed) {
             resolvedRetainedBitmap = bmp
+            retainedOwnershipTransferred = true
           } else {
             bmp.close()
+            retainedOwnershipTransferred = true
           }
           const blob = await canvasToBlob(offscreen, format, jpegQualityPct)
           if (disposed && resolvedRetainedBitmap) {
@@ -623,6 +609,13 @@ export function captureVideoFrameSnapshot(
         } finally {
           offscreen.width = 0
           offscreen.height = 0
+          if (!retainedOwnershipTransferred) {
+            try {
+              bmp.close()
+            } catch {
+              // ignore
+            }
+          }
         }
       })()
 
