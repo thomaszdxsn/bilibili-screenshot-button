@@ -1,14 +1,14 @@
 import {
   buildStitchFilename,
-  canvasToBlob,
   copyPngPromiseToClipboard,
   downloadBlob,
   formatDisplayTime
 } from "../../core/exporter"
 import {
-  captureVideoFrame,
+  captureVideoFrameSnapshot,
   getVideoMetadata,
-  resolvePlayerSubtitleRoot
+  resolvePlayerSubtitleRoot,
+  type CapturedFrameBlobSnapshot
 } from "../../core/frame-capturer"
 import {
   computeStitchLayout,
@@ -16,14 +16,23 @@ import {
   MAX_STITCH_FRAMES,
   MIN_SUBTITLE_SLICE_PCT,
   renderSingleFrameSliceToCanvas,
-  renderStitchedCanvas,
+  renderStitchedBlob,
+  renderStitchedPreviewIntoCanvas,
   resolveFrameCropRange,
+  StitchBitmapCache,
   type ExportWidthMode,
   type GapStyle,
   type StitchConfig,
-  type StitchFrame
+  type StitchFrame,
+  type StitchLayoutResult
 } from "../../core/stitch-engine"
 import { extractVisibleSubtitle } from "../../core/subtitle-adapter"
+import {
+  AdaptiveSubtitleChangeDetector,
+  startVideoFrameCadence,
+  type AutoCaptureDecision,
+  type VideoFrameDriverHandle
+} from "../../core/subtitle-change-detector"
 import {
   getPlatformKeys,
   getUiLocale,
@@ -300,18 +309,28 @@ export class StitchWorkbenchController {
   private hasObservedCcThisVideo = false
   private currentVisibleCcText = ""
   private ccPollTimer: number | null = null
+  private ccMutationObserver: MutationObserver | null = null
+  private ccMutationObservedNode: Node | null = null
+  private ccMutationScheduled = false
+  private ccVideoDriver: VideoFrameDriverHandle | null = null
   private ccBoundVideoEl: HTMLVideoElement | null = null
   private ccBoundVideoKey = ""
 
-  // Real readable CC auto-capture (replaces luma-diff in v1.1!)
+  // Real readable CC auto-capture + rVFC cadence & lazy WebGPU/CPU subtitle frame detector
   private autoCaptureArmed = false
   private autoCaptureGeneration = 0
   private autoCaptureTimer: number | null = null
+  private autoFrameDriver: VideoFrameDriverHandle | null = null
   private autoCaptureInFlight = false
   private autoCaptureBoundVideo: HTMLVideoElement | null = null
   private lastAutoCcText = ""
   private readonly onAutoVideoPlayPauseBound = () => this.handleAutoVideoPlaybackState()
   private readonly onAutoVideoResetBound = () => this.stopAutoCapture()
+  private hardSubtitleDetector: AdaptiveSubtitleChangeDetector | null = null
+
+  // Bounded RGBA ImageBitmap cache (strict .close() on delete/recapture/clear/destroy)
+  private readonly bitmapCache = new StitchBitmapCache()
+  private sliceRefreshRafId: number | null = null
 
   // Single-flight mini-preview & responsive narrow check
   private capsuleEl: HTMLDivElement | null = null
@@ -372,6 +391,22 @@ export class StitchWorkbenchController {
 
   public getFrameCount(): number {
     return this.frames.length
+  }
+
+  public getBitmapCacheStats(): { count: number; bytes: number } {
+    return {
+      count: this.bitmapCache.getCachedCount(),
+      bytes: this.bitmapCache.getTotalBytes()
+    }
+  }
+
+  public async evaluateHardSubtitleFrame(nowMs?: number): Promise<AutoCaptureDecision> {
+    const video = this.deps.getVideo()
+    if (this.destroyed || !video) return "idle"
+    if (!this.hardSubtitleDetector) {
+      this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+    }
+    return this.hardSubtitleDetector.evaluateVideo(video, nowMs)
   }
 
   public getEditRevision(): number {
@@ -551,6 +586,7 @@ export class StitchWorkbenchController {
     }
     this.ccBoundVideoEl = video
     this.ccBoundVideoKey = currentVideoKey
+    this.ensureCcMutationScope(video)
 
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
     const txt = extractVisibleSubtitle(subtitleRoot).trim()
@@ -578,12 +614,81 @@ export class StitchWorkbenchController {
     }
   }
 
+  private resolveNarrowSubtitleObserveNode(video: HTMLVideoElement): Node | null {
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const narrow =
+      subtitleRoot instanceof Element
+        ? subtitleRoot.querySelector(
+            ".bpx-player-subtitle-wrap, .bili-subtitle-x-subtitle-panel"
+          )
+        : typeof document !== "undefined"
+          ? document.querySelector(
+              ".bpx-player-subtitle-wrap, .bili-subtitle-x-subtitle-panel"
+            )
+          : null
+    if (narrow) return narrow
+    return subtitleRoot instanceof Element ? subtitleRoot : null
+  }
+
+  private ensureCcMutationScope(video: HTMLVideoElement): void {
+    if (typeof MutationObserver !== "function") return
+    const targetNode = this.resolveNarrowSubtitleObserveNode(video)
+    if (!targetNode) return
+    if (this.ccMutationObserver && this.ccMutationObservedNode === targetNode) {
+      return
+    }
+    this.ccMutationObserver?.disconnect()
+    this.ccMutationObservedNode = targetNode
+    this.ccMutationObserver = new MutationObserver(() => {
+      if (this.destroyed || this.ccMutationScheduled) return
+      this.ccMutationScheduled = true
+      queueMicrotask(() => {
+        this.ccMutationScheduled = false
+        if (this.destroyed) return
+        this.pollVisibleCcSubtitle()
+        if (this.autoCaptureArmed) {
+          this.pollAutoCcTick()
+        }
+      })
+    })
+    this.ccMutationObserver.observe(targetNode, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden"]
+    })
+  }
+
   private startCcObserver(): void {
     this.pollVisibleCcSubtitle()
-    if (this.ccPollTimer !== null) return
-    this.ccPollTimer = window.setInterval(() => {
-      this.pollVisibleCcSubtitle()
-    }, 350)
+    const video = this.deps.getVideo()
+    if (!video) return
+
+    this.ensureCcMutationScope(video)
+
+    // Bind rVFC cadence (0 wakeups/sec when paused!) instead of blind 350ms setInterval
+    if (!this.ccVideoDriver || !this.ccVideoDriver.isActive()) {
+      this.ccVideoDriver?.stop()
+      this.ccVideoDriver = startVideoFrameCadence(
+        video,
+        () => {
+          this.pollVisibleCcSubtitle()
+        },
+        { minIntervalMs: 320 }
+      )
+    }
+
+    // Fallback interval ONLY when neither MutationObserver nor rVFC exists in the environment
+    const hasRvfc =
+      typeof (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
+        .requestVideoFrameCallback === "function"
+    if (!this.ccMutationObserver && !hasRvfc && this.ccPollTimer === null && !video.paused) {
+      this.ccPollTimer = window.setInterval(() => {
+        if (video.paused || video.ended) return
+        this.pollVisibleCcSubtitle()
+      }, 350)
+    }
   }
 
   private stopCcObserver(): void {
@@ -591,6 +696,16 @@ export class StitchWorkbenchController {
       window.clearInterval(this.ccPollTimer)
       this.ccPollTimer = null
     }
+    if (this.ccVideoDriver) {
+      this.ccVideoDriver.stop()
+      this.ccVideoDriver = null
+    }
+    if (this.ccMutationObserver) {
+      this.ccMutationObserver.disconnect()
+      this.ccMutationObserver = null
+    }
+    this.ccMutationObservedNode = null
+    this.ccMutationScheduled = false
   }
 
   private disposeUndoClearedSnapshot(): void {
@@ -735,10 +850,15 @@ export class StitchWorkbenchController {
     const preSrc = video.currentSrc || video.src || ""
     this.reservedSlots++
     let createdUrl: string | null = null
+    let snap: CapturedFrameBlobSnapshot | null = null
+    let bitmapCommitted = false
 
     try {
-      const captured = captureVideoFrame(video, { overlaySubtitle: false })
-      const blob = await canvasToBlob(captured.canvas, "png")
+      snap = captureVideoFrameSnapshot(video, "png", 92, {
+        overlaySubtitle: false,
+        retainBitmap: true
+      })
+      const blob = await snap.blobPromise
 
       // P1-A: Atomic commit validation after async PNG encoding — drop late frame if cancelled, destroyed, or source changed!
       if (this.destroyed) return false
@@ -764,7 +884,7 @@ export class StitchWorkbenchController {
       }
       if (this.frames.length >= MAX_STITCH_FRAMES) return false
 
-      if (captured.detectedSubtitle.trim()) {
+      if (snap.detectedSubtitle.trim()) {
         this.hasObservedCcThisVideo = true
       }
 
@@ -777,18 +897,18 @@ export class StitchWorkbenchController {
         this.sourceVideoKey = meta.videoKey
         this.sourceTitle = meta.title
         this.sourceUpName = meta.upName
-        this.updateAttributionDefault(captured.currentTimeSec)
+        this.updateAttributionDefault(snap.currentTimeSec)
       }
 
       const frame: StitchFrame = {
         id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         blob,
         objectUrl: createdUrl,
-        width: captured.width,
-        height: captured.height,
-        timestampSec: captured.currentTimeSec,
-        subtitleText: captured.detectedSubtitle,
-        subtitleEnabled: captured.detectedSubtitle.length > 0,
+        width: snap.width,
+        height: snap.height,
+        timestampSec: snap.currentTimeSec,
+        subtitleText: snap.detectedSubtitle,
+        subtitleEnabled: snap.detectedSubtitle.length > 0,
         isMain: this.frames.length === 0,
         hidden: false,
         customCrop: null
@@ -813,6 +933,12 @@ export class StitchWorkbenchController {
         this.frames.push(frame)
       }
       createdUrl = null
+
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
+      if (retainedBmp) {
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height)
+      }
 
       this.disposeUndoClearedSnapshot()
       // P1-2: Queue structure changed -> invalidate any stale pre-capture workbench edit undo snapshot!
@@ -862,7 +988,7 @@ export class StitchWorkbenchController {
             "success"
           )
         } else {
-          const subHint = captured.detectedSubtitle
+          const subHint = snap.detectedSubtitle
             ? t(" · 已带上播放器字幕", " · player subtitle included", locale)
             : ""
           this.deps.showToast(
@@ -884,6 +1010,9 @@ export class StitchWorkbenchController {
       }
       return false
     } finally {
+      if (!bitmapCommitted && snap) {
+        snap.disposeBitmap()
+      }
       this.reservedSlots = Math.max(0, this.reservedSlots - 1)
     }
   }
@@ -1430,9 +1559,11 @@ export class StitchWorkbenchController {
     this.stopAutoCapture()
     this.stopCcObserver()
     this.cancelMiniPreviewTimer()
+    this.cancelScheduledSliceRefresh()
     this.cancelWysiwygRender()
     this.cleanupActivePointer()
     this.detachModalKeydownGuard()
+    this.bitmapCache.clear()
     this.failedReturnTimeSec = null
     this.capturePanelOpen = false
     this.exportMenuOpen = false
@@ -1515,12 +1646,20 @@ export class StitchWorkbenchController {
     const framesSnapshot = [...this.frames]
     const configSnapshot = { ...this.config }
 
+    let resolvedLayout: StitchLayoutResult | null = null
     const pngBlobPromise = (async () => {
-      const { canvas, layout } = await renderStitchedCanvas(framesSnapshot, configSnapshot)
+      const { blob, layout } = await renderStitchedBlob(
+        framesSnapshot,
+        configSnapshot,
+        "png",
+        92,
+        { bitmapCache: this.bitmapCache }
+      )
+      resolvedLayout = layout
       if (layout.slices.length === 0) {
         throw new Error(t("至少保留一张画面", "Keep at least one visible frame.", locale))
       }
-      return canvasToBlob(canvas, "png")
+      return blob
     })()
 
     const saveFallback = () => {
@@ -1542,7 +1681,7 @@ export class StitchWorkbenchController {
     const doCopy = () => {
       void copyPngPromiseToClipboard(pngBlobPromise)
         .then(() => {
-          const layout = computeStitchLayout(framesSnapshot, configSnapshot)
+          const layout = resolvedLayout ?? computeStitchLayout(framesSnapshot, configSnapshot)
           const limitNote = layout.wasScaledForLimit
             ? t("（已等比例缩小至安全高度）", " (scaled proportionally to safe height)", locale)
             : ""
@@ -1590,12 +1729,17 @@ export class StitchWorkbenchController {
     const configSnapshot = { ...this.config }
 
     try {
-      const { canvas, layout } = await renderStitchedCanvas(framesSnapshot, configSnapshot)
+      const { blob, layout } = await renderStitchedBlob(
+        framesSnapshot,
+        configSnapshot,
+        format,
+        92,
+        { bitmapCache: this.bitmapCache }
+      )
       if (layout.slices.length === 0) {
         this.deps.showToast(t("至少保留一张画面", "Keep at least one visible frame.", locale), "error")
         return
       }
-      const blob = await canvasToBlob(canvas, format, 92)
       const filename = buildStitchFilename(
         this.sourceTitle || getVideoMetadata().title,
         format
@@ -1715,6 +1859,8 @@ export class StitchWorkbenchController {
       window.clearTimeout(this.persistTimer)
       this.persistTimer = null
     }
+    this.hardSubtitleDetector?.destroy()
+    this.hardSubtitleDetector = null
     this.clearQueue({ allowUndo: false, silent: true })
   }
 
@@ -1758,13 +1904,33 @@ export class StitchWorkbenchController {
         window.clearInterval(this.autoCaptureTimer)
         this.autoCaptureTimer = null
       }
-    } else if (this.autoCaptureTimer === null) {
-      this.autoCaptureTimer = window.setInterval(() => {
-        this.pollAutoCcTick()
-      }, 220)
+    } else {
+      this.ensureAutoFrameDriver(video)
     }
     if (!this.confirmModalEl) {
       this.refreshCapsuleOrBadge()
+    }
+  }
+
+  private ensureAutoFrameDriver(video: HTMLVideoElement): void {
+    this.ensureCcMutationScope(video)
+    if (!this.autoFrameDriver || !this.autoFrameDriver.isActive()) {
+      this.autoFrameDriver?.stop()
+      this.autoFrameDriver = startVideoFrameCadence(
+        video,
+        () => {
+          this.pollAutoCcTick()
+        },
+        { minIntervalMs: 200 }
+      )
+    }
+    const hasRvfc =
+      typeof (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
+        .requestVideoFrameCallback === "function"
+    if (!this.ccMutationObserver && !hasRvfc && this.autoCaptureTimer === null && !video.paused) {
+      this.autoCaptureTimer = window.setInterval(() => {
+        this.pollAutoCcTick()
+      }, 220)
     }
   }
 
@@ -1832,10 +1998,8 @@ export class StitchWorkbenchController {
     }
 
     this.startCcObserver()
+    this.ensureAutoFrameDriver(video)
     if (!video.paused && !video.ended) {
-      this.autoCaptureTimer = window.setInterval(() => {
-        this.pollAutoCcTick()
-      }, 220)
       // Immediate evaluation so a fresh visible CC sentence captures right away
       this.pollAutoCcTick()
     }
@@ -1851,6 +2015,10 @@ export class StitchWorkbenchController {
     if (this.autoCaptureTimer !== null) {
       window.clearInterval(this.autoCaptureTimer)
       this.autoCaptureTimer = null
+    }
+    if (this.autoFrameDriver) {
+      this.autoFrameDriver.stop()
+      this.autoFrameDriver = null
     }
     this.detachAutoCaptureVideoListeners()
     this.lastAutoCcText = ""
@@ -2109,21 +2277,15 @@ export class StitchWorkbenchController {
     try {
       const framesSnapshot = [...this.frames]
       const configSnapshot = { ...this.config }
-      const { canvas } = await renderStitchedCanvas(framesSnapshot, configSnapshot, {
-        maxWidthOverride: 160
-      })
-
       if (this.persistentMiniCanvas && this.persistentMiniCanvas.isConnected) {
-        this.persistentMiniCanvas.width = canvas.width
-        this.persistentMiniCanvas.height = canvas.height
-        const ctx = this.persistentMiniCanvas.getContext("2d")
-        if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height)
-          ctx.drawImage(canvas, 0, 0)
-        }
+        await renderStitchedPreviewIntoCanvas(
+          framesSnapshot,
+          configSnapshot,
+          this.persistentMiniCanvas,
+          160,
+          { bitmapCache: this.bitmapCache }
+        )
       }
-      canvas.width = 0
-      canvas.height = 0
     } catch {
       // ignore transient preview errors
     } finally {
@@ -3033,6 +3195,27 @@ export class StitchWorkbenchController {
     }
   }
 
+  private cancelScheduledSliceRefresh(): void {
+    if (this.sliceRefreshRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.sliceRefreshRafId)
+      this.sliceRefreshRafId = null
+    }
+  }
+
+  private scheduleSliceCanvasesRefresh(): void {
+    if (!this.modalOpen || !this.modalEl) return
+    if (typeof window.requestAnimationFrame !== "function") {
+      this.refreshSliceCanvasesInPlace()
+      return
+    }
+    if (this.sliceRefreshRafId !== null) return
+    this.sliceRefreshRafId = window.requestAnimationFrame(() => {
+      this.sliceRefreshRafId = null
+      if (!this.modalOpen || !this.modalEl) return
+      this.refreshSliceCanvasesInPlace()
+    })
+  }
+
   private computeSliceHeightPx(frame: StitchFrame): number {
     const range = resolveFrameCropRange(frame, this.config)
     const srcH = Math.max(1, Math.round((frame.height * (range.bottomPct - range.topPct)) / 100))
@@ -3301,7 +3484,7 @@ export class StitchWorkbenchController {
       this.editRevision++
       this.persistCropDefaultsDebounced()
       this.syncToolbarControls()
-      this.refreshSliceCanvasesInPlace()
+      this.scheduleSliceCanvasesRefresh()
     })
     hWrap.append(hLabel, hInput, hVal)
 
@@ -3325,7 +3508,7 @@ export class StitchWorkbenchController {
       this.editRevision++
       this.persistCropDefaultsDebounced()
       this.syncToolbarControls()
-      this.refreshSliceCanvasesInPlace()
+      this.scheduleSliceCanvasesRefresh()
     })
     oWrap.append(oLabel, oInput, oVal)
 
@@ -3504,13 +3687,13 @@ export class StitchWorkbenchController {
     this.syncToolbarControls()
   }
 
-  private updateHeaderBadges(): void {
+  private updateHeaderBadges(precomputedLayout?: StitchLayoutResult): void {
     if (!this.modalEl) return
     const locale = getUiLocale()
     const metaBadge = this.modalEl.querySelector<HTMLElement>('[data-role="workbench-meta-badge"]')
     const warnBadge = this.modalEl.querySelector<HTMLElement>('[data-role="warn-badge"]')
     const undoBtn = this.modalEl.querySelector<HTMLButtonElement>('[data-role="undo-edit-btn"]')
-    const layout = computeStitchLayout(this.frames, this.config)
+    const layout = precomputedLayout ?? computeStitchLayout(this.frames, this.config)
 
     if (metaBadge) {
       metaBadge.textContent =
@@ -3558,9 +3741,10 @@ export class StitchWorkbenchController {
    */
   public refreshSliceCanvasesInPlace(): void {
     if (!this.modalEl) return
-    this.updateHeaderBadges()
-    const sheet = this.modalEl.querySelector<HTMLElement>(".bs-wysiwyg-sheet")
+    this.cancelScheduledSliceRefresh()
     const layout = computeStitchLayout(this.frames, this.config)
+    this.updateHeaderBadges(layout)
+    const sheet = this.modalEl.querySelector<HTMLElement>(".bs-wysiwyg-sheet")
     if (sheet) {
       sheet.style.gap = `${layout.gapPx}px`
       sheet.style.background = this.config.gapStyle === "card" ? "#0d0b0e" : "#18151b"
@@ -3586,7 +3770,14 @@ export class StitchWorkbenchController {
       }
       if (canvas) {
         tasks.push(() =>
-          renderSingleFrameSliceToCanvas(frame, this.config, canvas, 680, renderCtrl.signal)
+          renderSingleFrameSliceToCanvas(
+            frame,
+            this.config,
+            canvas,
+            680,
+            renderCtrl.signal,
+            this.bitmapCache
+          )
         )
       }
     })
@@ -3727,7 +3918,8 @@ export class StitchWorkbenchController {
           this.config,
           sliceCanvas,
           680,
-          renderCtrl.signal
+          renderCtrl.signal,
+          this.bitmapCache
         )
       )
 
@@ -3956,10 +4148,9 @@ export class StitchWorkbenchController {
               // ignore
             }
 
-            const onMove = (moveEvent: PointerEvent) => {
-              if (moveEvent.pointerId !== pointerId) return
-              didMove = true
-              const deltaPct = ((moveEvent.clientY - startY) / fullImageHeightPx) * 100
+            let latestClientY = startY
+            const applyLatestDragState = () => {
+              const deltaPct = ((latestClientY - startY) / fullImageHeightPx) * 100
               let nextTop = initialRange.topPct
               let nextBottom = initialRange.bottomPct
               if (edge === "top") {
@@ -3985,18 +4176,26 @@ export class StitchWorkbenchController {
                 this.syncSeamAria(pair.bottom, frame, "bottom")
                 pair.pxLabel.textContent = `${this.computeSliceHeightPx(frame)} px`
               }
-              this.updateHeaderBadges()
+            }
+
+            const onMove = (moveEvent: PointerEvent) => {
+              if (moveEvent.pointerId !== pointerId) return
+              didMove = true
+              latestClientY = moveEvent.clientY
+              applyLatestDragState()
               if (!redrawScheduled) {
                 redrawScheduled = true
                 window.requestAnimationFrame(() => {
                   redrawScheduled = false
                   if (dragRenderCtrl.signal.aborted) return
+                  this.updateHeaderBadges()
                   void renderSingleFrameSliceToCanvas(
                     frame,
                     this.config,
                     sliceCanvas,
                     680,
-                    dragRenderCtrl.signal
+                    dragRenderCtrl.signal,
+                    this.bitmapCache
                   )
                 })
               }
@@ -4006,8 +4205,18 @@ export class StitchWorkbenchController {
               this.cleanupActivePointer()
               sliceEl.draggable = true
               if (didMove) {
+                applyLatestDragState()
                 this.editRevision++
-                this.refreshSliceCanvasesInPlace()
+                this.updateHeaderBadges()
+                void renderSingleFrameSliceToCanvas(
+                  frame,
+                  this.config,
+                  sliceCanvas,
+                  680,
+                  undefined,
+                  this.bitmapCache
+                )
+                this.requestMiniPreviewRender()
               }
             }
 
@@ -4291,6 +4500,7 @@ export class StitchWorkbenchController {
     }
 
     const [removed] = this.frames.splice(idx, 1)
+    this.bitmapCache.evict(removed.id)
     this.lastEditUndo = null
     this.editRevision++
 
@@ -4361,14 +4571,19 @@ export class StitchWorkbenchController {
     const expectedVideoKey = this.sourceVideoKey
     const prevTime = video.currentTime
     let newUrl: string | null = null
+    let snap: CapturedFrameBlobSnapshot | null = null
+    let bitmapCommitted = false
 
     try {
       await seekVideoAndWait(video, frame.timestampSec)
       if (gen !== this.queueGeneration || getVideoMetadata().videoKey !== expectedVideoKey) {
         return
       }
-      const captured = captureVideoFrame(video, { overlaySubtitle: false })
-      const blob = await canvasToBlob(captured.canvas, "png")
+      snap = captureVideoFrameSnapshot(video, "png", 92, {
+        overlaySubtitle: false,
+        retainBitmap: true
+      })
+      const blob = await snap.blobPromise
 
       if (
         gen !== this.queueGeneration ||
@@ -4378,18 +4593,26 @@ export class StitchWorkbenchController {
         return
       }
 
+      this.bitmapCache.evict(frame.id)
       newUrl = URL.createObjectURL(blob)
       URL.revokeObjectURL(frame.objectUrl)
       frame.blob = blob
       frame.objectUrl = newUrl
       newUrl = null
-      frame.width = captured.width
-      frame.height = captured.height
-      frame.timestampSec = captured.currentTimeSec
-      if (!frame.subtitleText && captured.detectedSubtitle) {
-        frame.subtitleText = captured.detectedSubtitle
+      frame.width = snap.width
+      frame.height = snap.height
+      frame.timestampSec = snap.currentTimeSec
+      if (!frame.subtitleText && snap.detectedSubtitle) {
+        frame.subtitleText = snap.detectedSubtitle
         frame.subtitleEnabled = true
       }
+
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
+      if (retainedBmp) {
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height)
+      }
+
       this.editRevision++
 
       void seekVideoAndWait(video, prevTime).catch(() => {})
@@ -4406,6 +4629,10 @@ export class StitchWorkbenchController {
       if (newUrl) URL.revokeObjectURL(newUrl)
       const f = toFriendlyImageError(err, "capture", locale)
       this.deps.showToast(f.summary, "error", { detail: f.detail })
+    } finally {
+      if (!bitmapCommitted && snap) {
+        snap.disposeBitmap()
+      }
     }
   }
 }

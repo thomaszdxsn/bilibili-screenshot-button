@@ -13,6 +13,7 @@
     "dev": "node scripts/build.mjs --watch",
     "build": "node scripts/build.mjs",
     "package": "node scripts/build.mjs && node scripts/package.mjs",
+    "bench": "node scripts/bench-perf.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

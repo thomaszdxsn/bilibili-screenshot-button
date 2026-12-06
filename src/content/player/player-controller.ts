@@ -1,12 +1,11 @@
 import {
   buildScreenshotFilename,
-  canvasToBlob,
   copyPngPromiseToClipboard,
   downloadBlob,
   isEditableEvent
 } from "../../core/exporter"
 import {
-  captureVideoFrame,
+  captureVideoFrameSnapshot,
   extractBvidFromUrl,
   getVideoKeyFromUrl,
   getVideoMetadata
@@ -235,6 +234,7 @@ export class BiliShotPlayerController {
 
   private destroyed = false
   private observer: MutationObserver | null = null
+  private observedRootEl: HTMLElement | null = null
   private domObserverRafId: number | null = null
   private unsubscribeSettings: (() => void) | null = null
   private unwatchSystemTheme: (() => void) | null = null
@@ -650,40 +650,94 @@ export class BiliShotPlayerController {
     }
   }
 
+  private resolvePreferredObserveRoot(): HTMLElement | null {
+    return (
+      document.querySelector<HTMLElement>("#bilibili-player") ||
+      document.querySelector<HTMLElement>(".bpx-player-container") ||
+      document.body
+    )
+  }
+
+  private maybeNarrowObserverScope(): void {
+    if (!this.observer || this.destroyed) return
+    const preferred = this.resolvePreferredObserveRoot()
+    if (!preferred || preferred === this.observedRootEl) return
+    if (this.observedRootEl && this.observedRootEl !== document.body && this.observedRootEl.isConnected) {
+      return
+    }
+    this.observer.disconnect()
+    this.observedRootEl = preferred
+    this.observer.observe(preferred, { childList: true, subtree: true })
+  }
+
+  private hasRelevantDomMutation(records: readonly MutationRecord[]): boolean {
+    if (
+      !this.splitWrapEl ||
+      !this.splitWrapEl.isConnected ||
+      !this.boundVideoEl ||
+      !this.boundVideoEl.isConnected
+    ) {
+      return true
+    }
+    if (this.overlayHost && !this.overlayHost.isConnected) {
+      return true
+    }
+    const controlRight = this.splitWrapEl.parentElement
+    const videoParent = this.boundVideoEl.parentElement
+    for (let i = 0; i < records.length; i++) {
+      const target = records[i].target
+      if (target === controlRight || target === videoParent) {
+        return true
+      }
+    }
+    return false
+  }
+
   private startDomObserver(): void {
     if (this.destroyed) return
-    const scheduleCheck = () => {
+    const runScheduledCheck = () => {
+      if (this.destroyed) return
+      this.maybeNarrowObserverScope()
+      this.ensureInjected()
+      this.checkRouteChange()
+      if (this.onboardTipEl) {
+        this.positionOnboardingTip()
+      }
+    }
+
+    const scheduleCheck = (records?: MutationRecord[]) => {
       if (this.destroyed || this.domObserverRafId !== null) return
+      // Re-scope immediately from document.body down to #bilibili-player once player mounts
+      if (this.observedRootEl === document.body) {
+        this.maybeNarrowObserverScope()
+      }
+      if (records && records.length > 0 && !this.hasRelevantDomMutation(records)) {
+        return
+      }
       if (typeof window.requestAnimationFrame !== "function") {
-        this.ensureInjected()
-        this.checkRouteChange()
-        if (this.onboardTipEl) {
-          this.positionOnboardingTip()
-        }
+        runScheduledCheck()
         return
       }
       this.domObserverRafId = window.requestAnimationFrame(() => {
         this.domObserverRafId = null
-        if (this.destroyed) return
-        this.ensureInjected()
-        this.checkRouteChange()
-        if (this.onboardTipEl) {
-          this.positionOnboardingTip()
-        }
+        runScheduledCheck()
       })
     }
 
     this.observer = new MutationObserver(scheduleCheck)
-    const observeRoot =
-      document.querySelector<HTMLElement>("#bilibili-player") || document.body
+    const observeRoot = this.resolvePreferredObserveRoot()
     if (observeRoot) {
+      this.observedRootEl = observeRoot
       this.observer.observe(observeRoot, { childList: true, subtree: true })
     }
 
     this.routePollTimer = window.setInterval(() => {
       if (this.destroyed) return
+      this.maybeNarrowObserverScope()
       this.checkRouteChange()
-      this.ensureInjected()
+      if (!this.splitWrapEl?.isConnected || !this.boundVideoEl?.isConnected) {
+        this.ensureInjected()
+      }
     }, 1500)
   }
 
@@ -975,30 +1029,34 @@ export class BiliShotPlayerController {
       ".bpx-player-ctrl-setting",
       `.bpx-player-ctrl-btn:not([${CONTROL_BTN_ATTR}="1"])`
     ]
-    const siblings: HTMLElement[] = []
+    let refSibling: HTMLElement | null = null
+    let measuredHeight = 0
     for (const sel of preferredSelectors) {
+      if (refSibling) break
       const found = parent.querySelectorAll<HTMLElement>(sel)
-      for (const el of Array.from(found)) {
-        if (el !== wrap && !el.hasAttribute(CONTROL_BTN_ATTR) && !siblings.includes(el)) {
-          siblings.push(el)
+      for (let i = 0; i < found.length; i++) {
+        const sib = found[i]
+        if (sib === wrap || sib.isConnected === false || sib.hasAttribute(CONTROL_BTN_ATTR)) {
+          continue
+        }
+        const rectH =
+          typeof sib.getBoundingClientRect === "function"
+            ? sib.getBoundingClientRect().height
+            : 0
+        let h = rectH
+        if (!(h >= 16 && h <= 48) && typeof window.getComputedStyle === "function") {
+          const cssH = Number.parseFloat(window.getComputedStyle(sib).height)
+          if (Number.isFinite(cssH)) h = cssH
+        }
+        if (Number.isFinite(h) && h >= 16 && h <= 48) {
+          refSibling = sib
+          measuredHeight = h
+          break
         }
       }
     }
 
-    const heights: number[] = []
-    let refSibling: HTMLElement | null = null
-    for (const sib of siblings) {
-      const rectH = typeof sib.getBoundingClientRect === "function" ? sib.getBoundingClientRect().height : 0
-      const cs = typeof window.getComputedStyle === "function" ? window.getComputedStyle(sib) : null
-      const cssH = cs ? Number.parseFloat(cs.height) : 0
-      const h = rectH > 0 ? rectH : cssH
-      if (Number.isFinite(h) && h >= 16 && h <= 48) {
-        heights.push(h)
-        if (!refSibling) refSibling = sib
-      }
-    }
-
-    const targetH = resolveControlButtonHeight(heights, 22)
+    const targetH = resolveControlButtonHeight(measuredHeight > 0 ? [measuredHeight] : [], 22)
     wrap.style.height = `${targetH}px`
     wrap.style.lineHeight = `${targetH}px`
     wrap.style.width = "auto"
@@ -1997,17 +2055,22 @@ export class BiliShotPlayerController {
       return
     }
     try {
-      const captured = captureVideoFrame(video, {
-        overlaySubtitle: this.settings.includeExternalSubtitle,
-        subtitleStyle: this.settings.subtitleRenderStyle
-      })
-      const blob = await canvasToBlob(captured.canvas, format, this.settings.jpegQuality)
+      const snap = captureVideoFrameSnapshot(
+        video,
+        format,
+        this.settings.jpegQuality,
+        {
+          overlaySubtitle: this.settings.includeExternalSubtitle,
+          subtitleStyle: this.settings.subtitleRenderStyle
+        }
+      )
+      const blob = await snap.blobPromise
       const meta = getVideoMetadata()
       const filename = buildScreenshotFilename({
         template: this.settings.filenameTemplate,
         title: meta.title,
         bvid: meta.bvid,
-        currentTimeSec: captured.currentTimeSec,
+        currentTimeSec: snap.currentTimeSec,
         format
       })
       downloadBlob(blob, filename)
@@ -2015,7 +2078,7 @@ export class BiliShotPlayerController {
         t(`截图已交给浏览器保存：${filename}`, `Sent screenshot to browser downloads: ${filename}`, locale),
         "success",
         {
-          detail: `${captured.width}×${captured.height} · ${format.toUpperCase()}`
+          detail: `${snap.width}×${snap.height} · ${format.toUpperCase()}`
         }
       )
     } catch (err) {
@@ -2033,12 +2096,12 @@ export class BiliShotPlayerController {
       return
     }
     try {
-      const captured = captureVideoFrame(video, {
+      const snap = captureVideoFrameSnapshot(video, "png", 92, {
         overlaySubtitle: this.settings.includeExternalSubtitle,
         subtitleStyle: this.settings.subtitleRenderStyle
       })
       const meta = getVideoMetadata()
-      const pngBlobPromise = canvasToBlob(captured.canvas, "png")
+      const pngBlobPromise = snap.blobPromise
 
       const saveCapturedFrame = () => {
         void pngBlobPromise
@@ -2047,7 +2110,7 @@ export class BiliShotPlayerController {
               template: this.settings.filenameTemplate,
               title: meta.title,
               bvid: meta.bvid,
-              currentTimeSec: captured.currentTimeSec,
+              currentTimeSec: snap.currentTimeSec,
               format: "png"
             })
             downloadBlob(blob, filename)
@@ -2232,6 +2295,7 @@ export class BiliShotPlayerController {
 
     this.observer?.disconnect()
     this.observer = null
+    this.observedRootEl = null
     this.themeAttrObserver?.disconnect()
     this.themeAttrObserver = null
     this.unwatchSystemTheme?.()

@@ -11,6 +11,7 @@ export type CdnGuardErrorCode =
   | "OPAQUE_REDIRECT"
   | "INVALID_STATUS"
   | "HTTP_FORBIDDEN"
+  | "HTTP_RATE_LIMITED"
   | "HTTP_SERVER_ERROR"
   | "NETWORK_ERROR"
   | "TIMEOUT"
@@ -86,9 +87,11 @@ export function validatePartialContentResponse(
     const code: CdnGuardErrorCode =
       status === 403
         ? "HTTP_FORBIDDEN"
-        : status >= 500
-          ? "HTTP_SERVER_ERROR"
-          : "INVALID_STATUS"
+        : status === 429
+          ? "HTTP_RATE_LIMITED"
+          : status >= 500
+            ? "HTTP_SERVER_ERROR"
+            : "INVALID_STATUS"
     return {
       valid: false,
       expectedLength: 0,
@@ -223,7 +226,7 @@ export async function readBoundedResponseBody(
   }
 
   const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
+  const out = new Uint8Array(Math.max(0, maxBytes))
   let received = 0
 
   try {
@@ -231,8 +234,8 @@ export async function readBoundedResponseBody(
       const { done, value } = await reader.read()
       if (done) break
       if (!value || value.byteLength === 0) continue
-      received += value.byteLength
-      if (received > maxBytes) {
+      const nextReceived = received + value.byteLength
+      if (nextReceived > maxBytes) {
         transportCtrl.abort()
         await reader.cancel().catch(() => {})
         throw new CdnGuardError(
@@ -240,19 +243,14 @@ export async function readBoundedResponseBody(
           `响应流超出安全字节上限 (${maxBytes} bytes)`
         )
       }
-      chunks.push(value)
+      out.set(value, received)
+      received = nextReceived
     }
   } finally {
     reader.releaseLock()
   }
 
-  const out = new Uint8Array(received)
-  let offset = 0
-  for (const c of chunks) {
-    out.set(c, offset)
-    offset += c.byteLength
-  }
-  return out
+  return received === out.byteLength ? out : out.subarray(0, received)
 }
 
 export interface FetchCdnRangeOptions {
@@ -267,6 +265,7 @@ export function isRetryableCdnGuardCode(code?: string): boolean {
     code === "NETWORK_ERROR" ||
     code === "OPAQUE_REDIRECT" ||
     code === "HTTP_FORBIDDEN" ||
+    code === "HTTP_RATE_LIMITED" ||
     code === "HTTP_SERVER_ERROR" ||
     code === "INVALID_STATUS" ||
     code === "LENGTH_MISMATCH"
@@ -327,6 +326,7 @@ export async function fetchValidatedCdnRange(
         headers: {
           Range: `bytes=${start}-${end}`
         },
+        cache: "no-store",
         credentials: "omit",
         redirect: "manual",
         signal: transportCtrl.signal

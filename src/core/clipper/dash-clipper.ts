@@ -1,3 +1,4 @@
+import { decodeBase64Into, decodeBase64ToUint8 } from "../../shared/fast-base64"
 import { validateActualExportDuration } from "./compliance"
 import { remuxDashToMp4 } from "./mp4-remuxer"
 import {
@@ -15,20 +16,14 @@ import type {
   DashStreamInfo
 } from "./types"
 
-const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per chunk (under 4 MiB server cap)
+export const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per Range slice (under 4 MiB server cap)
+export const DEFAULT_RANGE_CONCURRENCY = 4
 const FALLBACK_HEADER_PROBE_END = 65535
 const FETCH_RANGE_TIMEOUT_MS = 45_000
-
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return bytes
-}
+const TRANSIENT_RETRY_BACKOFF_MS = 120
 
 function concatUint8Arrays(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 0) return new Uint8Array(0)
   if (chunks.length === 1) return chunks[0]
   let total = 0
   for (const c of chunks) total += c.byteLength
@@ -83,9 +78,17 @@ export class ClipPortError extends Error {
 }
 
 export function isGrantExpiredError(err: unknown): boolean {
+  return err instanceof ClipPortError && err.code === "GRANT_EXPIRED"
+}
+
+function isTransientRetryablePortError(err: unknown): boolean {
+  if (!(err instanceof ClipPortError)) return false
+  const code = err.code
   return (
-    err instanceof ClipPortError &&
-    err.code === "GRANT_EXPIRED"
+    code === "HTTP_RATE_LIMITED" ||
+    code === "TIMEOUT" ||
+    code === "NETWORK_ERROR" ||
+    code === "HTTP_SERVER_ERROR"
   )
 }
 
@@ -187,21 +190,43 @@ export function cancelPendingClipPermissions(waiterId: string): void {
   }
 }
 
-class ClipFetchSession {
+export interface RangeFetchOptions {
+  allowEofShortening?: boolean
+  fallbackUrls?: readonly string[]
+  targetView?: Uint8Array
+  onChunkBytes?: (writtenBytes: number) => void
+  onUsedUrl?: (usedUrl: string, degraded?: boolean) => void
+}
+
+export interface RangeFetchSessionLike {
+  fetchRange(
+    url: string,
+    start: number,
+    end: number,
+    signal: AbortSignal,
+    options?: RangeFetchOptions
+  ): Promise<Uint8Array>
+}
+
+class ClipFetchSession implements RangeFetchSessionLike {
   private readonly port: chrome.runtime.Port
   private readonly jobId: string
   private readonly pending = new Map<
     string,
     {
       chunks: Uint8Array[]
-      timer: number
-      onUsedUrl?: (url: string) => void
+      targetView: Uint8Array | null
+      writeOffset: number
+      timer: ReturnType<typeof setTimeout>
+      onChunkBytes?: (writtenBytes: number) => void
+      onUsedUrl?: (url: string, degraded?: boolean) => void
       resolve: (data: Uint8Array) => void
       reject: (err: Error) => void
     }
   >()
   private closed = false
   private fatalError: ClipPortError | null = null
+  private seq = 0
 
   constructor(grantId: string) {
     this.jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
@@ -224,7 +249,7 @@ class ClipFetchSession {
         )
         this.fatalError = err
         for (const req of this.pending.values()) {
-          window.clearTimeout(req.timer)
+          globalThis.clearTimeout(req.timer)
           req.reject(err)
         }
         this.pending.clear()
@@ -233,16 +258,55 @@ class ClipFetchSession {
       const req = this.pending.get(reqId)
       if (!req) return
       if (msg.type === "CHUNK" && typeof msg.data === "string") {
-        req.chunks.push(base64ToUint8Array(msg.data))
+        try {
+          if (req.targetView) {
+            const written = decodeBase64Into(msg.data, req.targetView, req.writeOffset)
+            req.writeOffset += written
+            if (written > 0) {
+              req.onChunkBytes?.(written)
+            }
+          } else {
+            const decoded = decodeBase64ToUint8(msg.data)
+            req.chunks.push(decoded)
+            if (decoded.byteLength > 0) {
+              req.onChunkBytes?.(decoded.byteLength)
+            }
+          }
+        } catch (decodeErr) {
+          globalThis.clearTimeout(req.timer)
+          this.pending.delete(reqId)
+          req.reject(
+            new ClipPortError(
+              decodeErr instanceof Error ? decodeErr.message : "分片数据解码异常",
+              "LENGTH_MISMATCH"
+            )
+          )
+        }
       } else if (msg.type === "DONE") {
-        window.clearTimeout(req.timer)
+        globalThis.clearTimeout(req.timer)
         this.pending.delete(reqId)
         if (typeof msg.usedUrl === "string" && msg.usedUrl) {
-          req.onUsedUrl?.(msg.usedUrl)
+          req.onUsedUrl?.(
+            msg.usedUrl,
+            Boolean(msg.failoverOccurred || msg.throttled)
+          )
         }
-        req.resolve(concatUint8Arrays(req.chunks))
+        if (req.targetView) {
+          if (req.writeOffset !== req.targetView.byteLength) {
+            req.reject(
+              new ClipPortError(
+                `分片接收长度 (${req.writeOffset}) 与请求长度 (${req.targetView.byteLength}) 不一致`,
+                "LENGTH_MISMATCH"
+              )
+            )
+            return
+          }
+          req.resolve(req.targetView)
+        } else {
+          req.resolve(concatUint8Arrays(req.chunks))
+        }
       } else if (msg.type === "ERROR") {
-        window.clearTimeout(req.timer)
+        globalThis.clearTimeout(req.timer)
         this.pending.delete(reqId)
         req.reject(
           new ClipPortError(
@@ -259,7 +323,7 @@ class ClipFetchSession {
         this.fatalError ??
         new ClipPortError(chrome.runtime.lastError?.message || "后台拉取通道断开")
       for (const req of this.pending.values()) {
-        window.clearTimeout(req.timer)
+        globalThis.clearTimeout(req.timer)
         req.reject(err)
       }
       this.pending.clear()
@@ -271,11 +335,7 @@ class ClipFetchSession {
     start: number,
     end: number,
     signal: AbortSignal,
-    options: {
-      allowEofShortening?: boolean
-      fallbackUrls?: readonly string[]
-      onUsedUrl?: (usedUrl: string) => void
-    } = {}
+    options: RangeFetchOptions = {}
   ): Promise<Uint8Array> {
     if (signal.aborted) {
       return Promise.reject(new DOMException("已取消片段截取", "AbortError"))
@@ -288,12 +348,12 @@ class ClipFetchSession {
     }
 
     return new Promise((resolve, reject) => {
-      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      const requestId = `req_${++this.seq}_${Date.now().toString(36)}`
 
       const cancelAndReject = (err: Error) => {
         const active = this.pending.get(requestId)
         if (!active) return
-        window.clearTimeout(active.timer)
+        globalThis.clearTimeout(active.timer)
         this.pending.delete(requestId)
         signal.removeEventListener("abort", onAbort)
         if (!this.closed) {
@@ -309,15 +369,20 @@ class ClipFetchSession {
       const onAbort = () =>
         cancelAndReject(new DOMException("已取消片段截取", "AbortError"))
 
-      const timer = window.setTimeout(() => {
-        cancelAndReject(new ClipPortError("分片拉取超时，请重试或切换本地录制模式", "TIMEOUT"))
+      const timer = globalThis.setTimeout(() => {
+        cancelAndReject(
+          new ClipPortError("分片拉取超时，请重试或切换本地录制模式", "TIMEOUT")
+        )
       }, FETCH_RANGE_TIMEOUT_MS)
 
       signal.addEventListener("abort", onAbort, { once: true })
 
       this.pending.set(requestId, {
         chunks: [],
+        targetView: options.targetView ?? null,
+        writeOffset: 0,
         timer,
+        onChunkBytes: options.onChunkBytes,
         onUsedUrl: options.onUsedUrl,
         resolve: (data) => {
           signal.removeEventListener("abort", onAbort)
@@ -348,7 +413,7 @@ class ClipFetchSession {
     if (this.closed) return
     this.closed = true
     for (const req of this.pending.values()) {
-      window.clearTimeout(req.timer)
+      globalThis.clearTimeout(req.timer)
     }
     this.pending.clear()
     try {
@@ -359,7 +424,7 @@ class ClipFetchSession {
   }
 }
 
-class StreamMirrorSelector {
+export class StreamMirrorSelector {
   private readonly urls: string[]
   private healthyIndex = 0
 
@@ -390,42 +455,254 @@ class StreamMirrorSelector {
   }
 }
 
-async function fetchStreamRangeChunked(
-  session: ClipFetchSession,
+export interface StreamRangePrefetchOptions {
+  allowEofShortening?: boolean
+  concurrency?: number
+  chunkSizeBytes?: number
+  retryDelayMs?: number
+}
+
+/**
+ * Fetches `[start, end]` using a controlled sliding concurrency window (default `concurrency = 4`):
+ * - Pre-allocates a single contiguous `Uint8Array(totalBytes)` and decodes every chunk directly
+ *   in-place into its exact `subarray(offset, offset + len)` view — ZERO `concatUint8Arrays` copy
+ *   even when chunks arrive out of order.
+ * - Coordinates with `StreamMirrorSelector` and steps down concurrency automatically when an edge
+ *   triggers mirror failover or HTTP 429 / transient throttling.
+ * - Aborts all sibling in-flight requests immediately upon `signal` cancellation or unrecoverable error.
+ */
+export async function fetchStreamRangeChunked(
+  session: RangeFetchSessionLike,
   mirrorSelector: StreamMirrorSelector,
   start: number,
   end: number,
   signal: AbortSignal,
   onBytes?: (fetchedBytes: number) => void,
-  allowEofShortening = false
+  allowEofShorteningOrOptions: boolean | StreamRangePrefetchOptions = false
 ): Promise<Uint8Array> {
+  const opts: StreamRangePrefetchOptions =
+    typeof allowEofShorteningOrOptions === "boolean"
+      ? { allowEofShortening: allowEofShorteningOrOptions }
+      : allowEofShorteningOrOptions
+  const allowEofShortening = Boolean(opts.allowEofShortening)
+  const chunkSize =
+    opts.chunkSizeBytes && opts.chunkSizeBytes > 0
+      ? opts.chunkSizeBytes
+      : CHUNK_SIZE_BYTES
+  const retryDelayMs = opts.retryDelayMs ?? TRANSIENT_RETRY_BACKOFF_MS
+
   const initial = mirrorSelector.getPrimaryAndFallbacks()
   if (!initial.primary) {
     throw new Error("未找到可用的视频流地址")
   }
+  if (signal.aborted) {
+    throw new DOMException("已取消片段截取", "AbortError")
+  }
 
-  const parts: Uint8Array[] = []
-  let cursor = start
-  while (cursor <= end) {
-    if (signal.aborted) {
-      throw new DOMException("已取消片段截取", "AbortError")
-    }
-    const chunkEnd = Math.min(end, cursor + CHUNK_SIZE_BYTES - 1)
+  // Probe path (0..65535) may legitimately shorten at EOF; always single slice
+  if (allowEofShortening) {
     const { primary, fallbackUrls } = mirrorSelector.getPrimaryAndFallbacks()
-    const buf = await session.fetchRange(primary, cursor, chunkEnd, signal, {
-      allowEofShortening,
+    const buf = await session.fetchRange(primary, start, end, signal, {
+      allowEofShortening: true,
       fallbackUrls,
       onUsedUrl: (usedUrl) => mirrorSelector.markHealthy(usedUrl)
     })
-    parts.push(buf)
     onBytes?.(buf.byteLength)
+    return buf
+  }
+
+  const totalBytes = end - start + 1
+  if (totalBytes <= 0) {
+    return new Uint8Array(0)
+  }
+
+  // Pre-allocate the EXACT contiguous destination buffer once!
+  const out = new Uint8Array(totalBytes)
+  const slices: Array<{ start: number; end: number; offset: number; length: number }> = []
+  for (let cursor = start; cursor <= end; ) {
+    const chunkEnd = Math.min(end, cursor + chunkSize - 1)
+    const length = chunkEnd - cursor + 1
+    slices.push({
+      start: cursor,
+      end: chunkEnd,
+      offset: cursor - start,
+      length
+    })
     cursor = chunkEnd + 1
   }
-  return concatUint8Arrays(parts)
+
+  if (slices.length === 1) {
+    const only = slices[0]
+    const targetView = out.subarray(0, only.length)
+    let highWater = 0
+    const runSingle = async () => {
+      let attemptBytes = 0
+      const { primary, fallbackUrls } = mirrorSelector.getPrimaryAndFallbacks()
+      await session.fetchRange(primary, only.start, only.end, signal, {
+        allowEofShortening: false,
+        fallbackUrls,
+        targetView,
+        onChunkBytes: (written) => {
+          attemptBytes += written
+          if (attemptBytes > highWater) {
+            const delta = attemptBytes - highWater
+            highWater = attemptBytes
+            onBytes?.(delta)
+          }
+        },
+        onUsedUrl: (usedUrl) => mirrorSelector.markHealthy(usedUrl)
+      })
+    }
+    try {
+      await runSingle()
+    } catch (err) {
+      if (signal.aborted || !isTransientRetryablePortError(err)) throw err
+      await new Promise<void>((resolve, reject) => {
+        const t = globalThis.setTimeout(resolve, retryDelayMs)
+        signal.addEventListener(
+          "abort",
+          () => {
+            globalThis.clearTimeout(t)
+            reject(new DOMException("已取消片段截取", "AbortError"))
+          },
+          { once: true }
+        )
+      })
+      await runSingle()
+    }
+    return out
+  }
+
+  const maxConcurrency = Math.max(
+    1,
+    Math.min(slices.length, opts.concurrency ?? DEFAULT_RANGE_CONCURRENCY)
+  )
+  let effectiveConcurrency = maxConcurrency
+  let nextIdx = 0
+  let inFlight = 0
+  let completed = 0
+  let settled = false
+
+  const windowCtrl = new AbortController()
+  const onParentAbort = () => windowCtrl.abort()
+  signal.addEventListener("abort", onParentAbort, { once: true })
+
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const failAll = (err: unknown) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener("abort", onParentAbort)
+      windowCtrl.abort()
+      reject(err instanceof Error ? err : new Error(String(err)))
+    }
+
+    const pump = () => {
+      if (settled) return
+      if (signal.aborted) {
+        failAll(new DOMException("已取消片段截取", "AbortError"))
+        return
+      }
+      if (completed === slices.length) {
+        settled = true
+        signal.removeEventListener("abort", onParentAbort)
+        resolve(out)
+        return
+      }
+      while (
+        !settled &&
+        inFlight < effectiveConcurrency &&
+        nextIdx < slices.length &&
+        !windowCtrl.signal.aborted
+      ) {
+        const slice = slices[nextIdx++]
+        inFlight++
+        void runSlice(slice)
+      }
+    }
+
+    const runSlice = async (slice: {
+      start: number
+      end: number
+      offset: number
+      length: number
+    }) => {
+      const targetView = out.subarray(slice.offset, slice.offset + slice.length)
+      let highWater = 0
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (settled || windowCtrl.signal.aborted) return
+        let attemptBytes = 0
+        const { primary, fallbackUrls } = mirrorSelector.getPrimaryAndFallbacks()
+        try {
+          await session.fetchRange(primary, slice.start, slice.end, windowCtrl.signal, {
+            allowEofShortening: false,
+            fallbackUrls,
+            targetView,
+            onChunkBytes: (written) => {
+              attemptBytes += written
+              if (attemptBytes > highWater) {
+                const delta = attemptBytes - highWater
+                highWater = attemptBytes
+                onBytes?.(delta)
+              }
+            },
+            onUsedUrl: (usedUrl, degraded) => {
+              mirrorSelector.markHealthy(usedUrl)
+              if (degraded && effectiveConcurrency > 1) {
+                effectiveConcurrency = Math.max(1, Math.floor(effectiveConcurrency / 2))
+              }
+            }
+          })
+          // Ensure any remainder up to slice.length is reported if session didn't fire onChunkBytes
+          if (highWater < slice.length) {
+            onBytes?.(slice.length - highWater)
+            highWater = slice.length
+          }
+          inFlight--
+          completed++
+          pump()
+          return
+        } catch (err) {
+          if (signal.aborted) {
+            failAll(new DOMException("已取消片段截取", "AbortError"))
+            return
+          }
+          if (settled || windowCtrl.signal.aborted) {
+            return
+          }
+          if (attempt === 0 && isTransientRetryablePortError(err)) {
+            // Degrade concurrency on 429 / edge timeout and retry this slice once
+            effectiveConcurrency = 1
+            try {
+              await new Promise<void>((res, rej) => {
+                const t = globalThis.setTimeout(res, retryDelayMs)
+                windowCtrl.signal.addEventListener(
+                  "abort",
+                  () => {
+                    globalThis.clearTimeout(t)
+                    rej(new DOMException("已取消片段截取", "AbortError"))
+                  },
+                  { once: true }
+                )
+              })
+            } catch (abortErr) {
+              failAll(abortErr)
+              return
+            }
+            continue
+          }
+          failAll(err)
+          return
+        }
+      }
+    }
+
+    pump()
+  })
 }
 
 async function fetchInitAndSidx(
-  session: ClipFetchSession,
+  session: RangeFetchSessionLike,
   stream: DashStreamInfo,
   mirrorSelector: StreamMirrorSelector,
   signal: AbortSignal
@@ -434,6 +711,21 @@ async function fetchInitAndSidx(
   const indexRange = parseByteRangeString(stream.indexRange)
 
   if (initRange && indexRange) {
+    // Coalesce contiguous [0..indexRange.end] into a SINGLE IPC Range roundtrip when adjacent!
+    if (initRange.start === 0 && indexRange.start === initRange.end + 1 && indexRange.end <= FALLBACK_HEADER_PROBE_END) {
+      const combined = await fetchStreamRangeChunked(
+        session,
+        mirrorSelector,
+        0,
+        indexRange.end,
+        signal
+      )
+      const initBytes = combined.subarray(0, initRange.end + 1)
+      const sidxBytes = combined.subarray(indexRange.start, indexRange.end + 1)
+      const sidx = parseSidxBox(sidxBytes, indexRange.start)
+      return { initBytes, sidx }
+    }
+
     const [initBytes, sidxBytes] = await Promise.all([
       fetchStreamRangeChunked(session, mirrorSelector, initRange.start, initRange.end, signal),
       fetchStreamRangeChunked(session, mirrorSelector, indexRange.start, indexRange.end, signal)
@@ -457,7 +749,7 @@ async function fetchInitAndSidx(
   if (!moov || !sidxBox) {
     throw new Error("当前视频暂不支持快速保存，可改用边播边录模式")
   }
-  const initBytes = probe.slice(0, moov.end)
+  const initBytes = probe.subarray(0, moov.end)
   const sidx = parseSidxBox(probe, 0)
   return { initBytes, sidx }
 }
@@ -579,7 +871,7 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
 
     let downloadedBytes = 0
     const reportDownload = (delta: number) => {
-      downloadedBytes += delta
+      downloadedBytes = Math.min(grandTotalBytes, downloadedBytes + delta)
       const ratio = Math.min(1, downloadedBytes / grandTotalBytes)
       const percent = Math.round(15 + ratio * 72)
       onProgress?.({
@@ -656,13 +948,17 @@ export async function clipDashStreamToMp4(params: DashClipParams): Promise<ClipR
       message: "MP4 封装完成"
     })
 
-    const blobPart = remuxed.data.buffer.slice(
-      remuxed.data.byteOffset,
-      remuxed.data.byteOffset + remuxed.data.byteLength
-    ) as ArrayBuffer
+    const outBytes = remuxed.data
+    const blobBuffer =
+      outBytes.byteOffset === 0 && outBytes.byteLength === outBytes.buffer.byteLength
+        ? (outBytes.buffer as ArrayBuffer)
+        : (outBytes.buffer.slice(
+            outBytes.byteOffset,
+            outBytes.byteOffset + outBytes.byteLength
+          ) as ArrayBuffer)
 
     return {
-      blob: new Blob([blobPart], { type: "video/mp4" }),
+      blob: new Blob([blobBuffer], { type: "video/mp4" }),
       ext: "mp4",
       actualStartSec: videoSelection.actualStartSec,
       actualEndSec: videoSelection.actualStartSec + remuxed.durationSec,

@@ -2,14 +2,17 @@ import {
   clampNumber,
   DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
   DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
+  type ImageFormat,
   type SubtitleRenderStyle
 } from "../shared/settings"
-import { drawSubtitleOverlay } from "./subtitle-adapter"
+import { canvasToBlob } from "./exporter"
+import { drawSubtitleOverlay, type SubtitleCanvasContext2D } from "./subtitle-adapter"
 
 export const MAX_STITCH_FRAMES = 20
 export const MAX_CANVAS_HEIGHT = 16384
 export const MAX_CANVAS_AREA = 120_000_000
 export const MIN_SUBTITLE_SLICE_PCT = 4
+export const DEFAULT_BITMAP_CACHE_MAX_BYTES = 256 * 1024 * 1024 // 256 MiB bounded RGBA cache
 
 export type GapStyle = "none" | "thin" | "card"
 export type ExportWidthMode = "social1280" | "original"
@@ -230,7 +233,6 @@ export function computeStitchLayout(
   // Guarantee sum(destHeights) <= availableSliceHeight even after Math.max(1, ...) rounding
   let sumDestHeights = destHeights.reduce((a, b) => a + b, 0)
   while (sumDestHeights > availableSliceHeight) {
-    // Reduce tallest slice(s) by 1px until strictly within integer budget
     let maxIdx = -1
     let maxVal = 1
     for (let i = 0; i < destHeights.length; i++) {
@@ -290,13 +292,20 @@ export function computeStitchLayout(
   }
 }
 
-interface DecodedImageHandle {
+export interface DecodedImageHandle {
   source: CanvasImageSource
   dispose: () => void
 }
 
 async function decodeFrameBlob(frame: StitchFrame): Promise<DecodedImageHandle> {
-  if (typeof createImageBitmap === "function") {
+  if (!frame.blob) {
+    const fallbackCanvas = (frame as unknown as { canvas?: HTMLCanvasElement }).canvas
+    if (fallbackCanvas) {
+      return { source: fallbackCanvas, dispose: () => {} }
+    }
+  }
+
+  if (typeof createImageBitmap === "function" && frame.blob) {
     const bitmap = await createImageBitmap(frame.blob)
     return {
       source: bitmap,
@@ -324,13 +333,278 @@ async function decodeFrameBlob(frame: StitchFrame): Promise<DecodedImageHandle> 
   }
 }
 
+interface CachedBitmapEntry {
+  frameId: string
+  bitmap: ImageBitmap
+  byteSize: number
+  pinCount: number
+  evicted: boolean
+}
+
+/**
+ * Bounded LRU `ImageBitmap` + subtitle-burned slice scratch cache:
+ * - Eliminates repeated `createImageBitmap(frame.blob)` PNG decodes across capsule thumbnails,
+ *   20-slice workbench opens, 120Hz red-seam dragging, slider scrubbing, and final export.
+ * - Enforces a strict RGBA memory budget (`maxBytes`, default 256 MiB) with pin-safe `.close()`
+ *   eviction so VRAM never leaks on frame deletion, recapture, queue clear, or controller destroy.
+ */
+export class StitchBitmapCache {
+  private readonly maxBytes: number
+  private readonly entries = new Map<string, CachedBitmapEntry>()
+  private readonly inflight = new Map<string, Promise<CachedBitmapEntry | null>>()
+  private totalBytes = 0
+
+  // Single-entry pre-burned subtitle canvas cache so 120Hz crop seam drags never re-rasterize text
+  private burnedKey = ""
+  private burnedFrameId = ""
+  private burnedCanvas: OffscreenCanvas | HTMLCanvasElement | null = null
+
+  constructor(maxBytes = DEFAULT_BITMAP_CACHE_MAX_BYTES) {
+    this.maxBytes = Math.max(0, maxBytes)
+  }
+
+  public getCachedCount(): number {
+    return this.entries.size
+  }
+
+  public getTotalBytes(): number {
+    return this.totalBytes
+  }
+
+  public has(frameId: string): boolean {
+    return this.entries.has(frameId)
+  }
+
+  private safeCloseBitmap(bmp: ImageBitmap): void {
+    try {
+      bmp.close()
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearBurnedScratch(onlyFrameId?: string): void {
+    if (onlyFrameId && this.burnedFrameId !== onlyFrameId) return
+    if (this.burnedCanvas) {
+      this.burnedCanvas.width = 0
+      this.burnedCanvas.height = 0
+      this.burnedCanvas = null
+    }
+    this.burnedKey = ""
+    this.burnedFrameId = ""
+  }
+
+  private enforceBudget(): void {
+    if (this.totalBytes <= this.maxBytes) return
+    for (const [key, entry] of this.entries) {
+      if (this.totalBytes <= this.maxBytes) break
+      if (entry.pinCount > 0) continue
+      this.entries.delete(key)
+      this.totalBytes = Math.max(0, this.totalBytes - entry.byteSize)
+      entry.evicted = true
+      this.safeCloseBitmap(entry.bitmap)
+    }
+  }
+
+  public put(
+    frameId: string,
+    bitmap: ImageBitmap,
+    width: number,
+    height: number
+  ): void {
+    if (!frameId || !bitmap) return
+    const byteSize = Math.max(4, Math.floor(width) * Math.floor(height) * 4)
+    if (byteSize > this.maxBytes) {
+      this.safeCloseBitmap(bitmap)
+      return
+    }
+
+    this.evict(frameId)
+    const entry: CachedBitmapEntry = {
+      frameId,
+      bitmap,
+      byteSize,
+      pinCount: 0,
+      evicted: false
+    }
+    this.entries.set(frameId, entry)
+    this.totalBytes += byteSize
+    this.enforceBudget()
+  }
+
+  public evict(frameId: string): void {
+    this.clearBurnedScratch(frameId)
+    const existing = this.entries.get(frameId)
+    if (!existing) return
+    this.entries.delete(frameId)
+    this.totalBytes = Math.max(0, this.totalBytes - existing.byteSize)
+    existing.evicted = true
+    if (existing.pinCount <= 0) {
+      this.safeCloseBitmap(existing.bitmap)
+    }
+  }
+
+  public clear(): void {
+    this.clearBurnedScratch()
+    for (const entry of this.entries.values()) {
+      entry.evicted = true
+      if (entry.pinCount <= 0) {
+        this.safeCloseBitmap(entry.bitmap)
+      }
+    }
+    this.entries.clear()
+    this.inflight.clear()
+    this.totalBytes = 0
+  }
+
+  public async acquire(frame: StitchFrame): Promise<DecodedImageHandle> {
+    if (typeof createImageBitmap !== "function" || !frame.blob) {
+      return decodeFrameBlob(frame)
+    }
+
+    const byteSize = Math.max(4, Math.floor(frame.width) * Math.floor(frame.height) * 4)
+    if (byteSize > this.maxBytes) {
+      return decodeFrameBlob(frame)
+    }
+
+    const hit = this.entries.get(frame.id)
+    if (hit && !hit.evicted) {
+      // Touch LRU order
+      this.entries.delete(frame.id)
+      this.entries.set(frame.id, hit)
+      hit.pinCount++
+      let released = false
+      return {
+        source: hit.bitmap,
+        dispose: () => {
+          if (released) return
+          released = true
+          hit.pinCount = Math.max(0, hit.pinCount - 1)
+          if (hit.evicted && hit.pinCount === 0) {
+            this.safeCloseBitmap(hit.bitmap)
+          } else {
+            this.enforceBudget()
+          }
+        }
+      }
+    }
+
+    let pending = this.inflight.get(frame.id)
+    if (!pending) {
+      const targetBlob = frame.blob
+      pending = createImageBitmap(targetBlob)
+        .then((bmp) => {
+          this.inflight.delete(frame.id)
+          // Drop if frame blob was replaced or cache cleared mid-decode while another entry arrived
+          if (frame.blob !== targetBlob) {
+            this.safeCloseBitmap(bmp)
+            return null
+          }
+          const current = this.entries.get(frame.id)
+          if (current && !current.evicted) {
+            this.safeCloseBitmap(bmp)
+            return current
+          }
+          const created: CachedBitmapEntry = {
+            frameId: frame.id,
+            bitmap: bmp,
+            byteSize,
+            pinCount: 0,
+            evicted: false
+          }
+          this.entries.set(frame.id, created)
+          this.totalBytes += byteSize
+          this.enforceBudget()
+          return created
+        })
+        .catch((err) => {
+          this.inflight.delete(frame.id)
+          throw err
+        })
+      this.inflight.set(frame.id, pending)
+    }
+
+    const resolved = await pending
+    if (!resolved || resolved.evicted) {
+      return decodeFrameBlob(frame)
+    }
+
+    resolved.pinCount++
+    let released = false
+    return {
+      source: resolved.bitmap,
+      dispose: () => {
+        if (released) return
+        released = true
+        resolved.pinCount = Math.max(0, resolved.pinCount - 1)
+        if (resolved.evicted && resolved.pinCount === 0) {
+          this.safeCloseBitmap(resolved.bitmap)
+        } else {
+          this.enforceBudget()
+        }
+      }
+    }
+  }
+
+  public getOrRenderBurnedFrame(
+    frame: StitchFrame,
+    source: CanvasImageSource,
+    subtitleStyle: SubtitleRenderStyle
+  ): CanvasImageSource | null {
+    const key = `${frame.id}|${frame.width}x${frame.height}|${subtitleStyle}|${frame.subtitleText}`
+    if (this.burnedKey === key && this.burnedCanvas) {
+      return this.burnedCanvas
+    }
+
+    let canvas: OffscreenCanvas | HTMLCanvasElement | null = this.burnedCanvas
+    if (!canvas) {
+      if (typeof OffscreenCanvas !== "undefined") {
+        canvas = new OffscreenCanvas(frame.width, frame.height)
+      } else if (typeof document !== "undefined") {
+        const el = document.createElement("canvas")
+        el.width = frame.width
+        el.height = frame.height
+        canvas = el
+      }
+    }
+    if (!canvas) return null
+
+    if (canvas.width !== frame.width || canvas.height !== frame.height) {
+      canvas.width = frame.width
+      canvas.height = frame.height
+    }
+    const ctx = canvas.getContext("2d") as SubtitleCanvasContext2D | null
+    if (!ctx) return null
+
+    ctx.clearRect(0, 0, frame.width, frame.height)
+    ctx.drawImage(source, 0, 0, frame.width, frame.height)
+    drawSubtitleOverlay(
+      ctx,
+      frame.width,
+      frame.height,
+      frame.subtitleText,
+      subtitleStyle
+    )
+    this.burnedCanvas = canvas
+    this.burnedKey = key
+    this.burnedFrameId = frame.id
+    return canvas
+  }
+}
+
 export interface RenderStitchOptions {
   maxWidthOverride?: number
   signal?: AbortSignal
+  bitmapCache?: StitchBitmapCache
 }
 
 export interface RenderedStitchResult {
   canvas: HTMLCanvasElement
+  layout: StitchLayoutResult
+}
+
+export interface RenderedStitchBlobResult {
+  blob: Blob
   layout: StitchLayoutResult
 }
 
@@ -344,7 +618,8 @@ export async function renderSingleFrameSliceToCanvas(
   config: StitchConfig,
   targetCanvas: HTMLCanvasElement,
   maxWidth = 720,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  bitmapCache?: StitchBitmapCache
 ): Promise<void> {
   if (signal?.aborted) return
   const range = resolveFrameCropRange(frame, config)
@@ -362,11 +637,15 @@ export async function renderSingleFrameSliceToCanvas(
   const destW = Math.max(1, Math.min(maxWidth, frame.width))
   const destH = Math.max(1, Math.round((srcH * destW) / frame.width))
 
-  const decoded = await decodeFrameBlob(frame)
+  const decoded = bitmapCache
+    ? await bitmapCache.acquire(frame)
+    : await decodeFrameBlob(frame)
   try {
     if (signal?.aborted) return
-    targetCanvas.width = destW
-    targetCanvas.height = destH
+    if (targetCanvas.width !== destW || targetCanvas.height !== destH) {
+      targetCanvas.width = destW
+      targetCanvas.height = destH
+    }
     const ctx = targetCanvas.getContext("2d")
     if (!ctx) return
 
@@ -376,10 +655,24 @@ export async function renderSingleFrameSliceToCanvas(
       frame.subtitleText.trim().length > 0
 
     if (shouldBurnSubtitle) {
-      const scratch = document.createElement("canvas")
+      if (bitmapCache) {
+        const burned = bitmapCache.getOrRenderBurnedFrame(
+          frame,
+          decoded.source,
+          config.subtitleStyle
+        )
+        if (burned) {
+          ctx.drawImage(burned, 0, srcY, frame.width, srcH, 0, 0, destW, destH)
+          return
+        }
+      }
+      const scratch =
+        typeof OffscreenCanvas !== "undefined"
+          ? new OffscreenCanvas(frame.width, frame.height)
+          : document.createElement("canvas")
       scratch.width = frame.width
       scratch.height = frame.height
-      const sCtx = scratch.getContext("2d")
+      const sCtx = scratch.getContext("2d") as SubtitleCanvasContext2D | null
       if (sCtx) {
         sCtx.drawImage(decoded.source, 0, 0, frame.width, frame.height)
         drawSubtitleOverlay(
@@ -402,33 +695,13 @@ export async function renderSingleFrameSliceToCanvas(
   }
 }
 
-/**
- * Renders the stitched long image sequentially — decoding and disposing one frame at a time
- * (`ImageBitmap.close()`) so peak RAM stays tiny even for 20×4K queues, and respecting
- * cancellation (`AbortSignal`) for single-flight preview rendering.
- */
-export async function renderStitchedCanvas(
+async function paintStitchedSlicesOntoContext(
+  ctx: SubtitleCanvasContext2D,
   frames: readonly StitchFrame[],
   config: StitchConfig,
-  options: RenderStitchOptions = {}
-): Promise<RenderedStitchResult> {
-  const layout = computeStitchLayout(frames, config, {
-    maxWidthOverride: options.maxWidthOverride
-  })
-  const canvas = document.createElement("canvas")
-  if (layout.outputWidth <= 0 || layout.outputHeight <= 0) {
-    canvas.width = 1
-    canvas.height = 1
-    return { canvas, layout }
-  }
-
-  canvas.width = layout.outputWidth
-  canvas.height = layout.outputHeight
-  const ctx = canvas.getContext("2d")
-  if (!ctx) {
-    throw new Error("无法创建拼图画布上下文")
-  }
-
+  layout: StitchLayoutResult,
+  options: RenderStitchOptions
+): Promise<void> {
   ctx.fillStyle = config.gapStyle === "card" ? "#0d0f14" : "#16181f"
   ctx.fillRect(0, 0, layout.outputWidth, layout.outputHeight)
 
@@ -437,19 +710,21 @@ export async function renderStitchedCanvas(
     frameMap.set(frame.id, frame)
   }
 
-  // Reusable scratch canvas when burning external CC/AI subtitles before cropping
-  let scratchCanvas: HTMLCanvasElement | null = null
-  let scratchCtx: CanvasRenderingContext2D | null = null
+  let scratchCanvas: OffscreenCanvas | HTMLCanvasElement | null = null
+  let scratchCtx: SubtitleCanvasContext2D | null = null
 
   try {
-    for (const slice of layout.slices) {
+    for (let i = 0; i < layout.slices.length; i++) {
       if (options.signal?.aborted) {
         throw new DOMException("拼图渲染已取消", "AbortError")
       }
+      const slice = layout.slices[i]
       const frame = frameMap.get(slice.frameId)
       if (!frame) continue
 
-      const decoded = await decodeFrameBlob(frame)
+      const decoded = options.bitmapCache
+        ? await options.bitmapCache.acquire(frame)
+        : await decodeFrameBlob(frame)
       try {
         if (options.signal?.aborted) {
           throw new DOMException("拼图渲染已取消", "AbortError")
@@ -462,13 +737,22 @@ export async function renderStitchedCanvas(
 
         if (shouldBurnSubtitle) {
           if (!scratchCanvas) {
-            scratchCanvas = document.createElement("canvas")
-            scratchCtx = scratchCanvas.getContext("2d")
+            scratchCanvas =
+              typeof OffscreenCanvas !== "undefined"
+                ? new OffscreenCanvas(frame.width, frame.height)
+                : document.createElement("canvas")
+            scratchCtx = scratchCanvas.getContext("2d") as SubtitleCanvasContext2D | null
           }
           if (scratchCanvas && scratchCtx) {
-            scratchCanvas.width = frame.width
-            scratchCanvas.height = frame.height
-            scratchCtx.clearRect(0, 0, frame.width, frame.height)
+            if (
+              scratchCanvas.width !== frame.width ||
+              scratchCanvas.height !== frame.height
+            ) {
+              scratchCanvas.width = frame.width
+              scratchCanvas.height = frame.height
+            } else {
+              scratchCtx.clearRect(0, 0, frame.width, frame.height)
+            }
             scratchCtx.drawImage(decoded.source, 0, 0, frame.width, frame.height)
             drawSubtitleOverlay(
               scratchCtx,
@@ -530,6 +814,124 @@ export async function renderStitchedCanvas(
       Math.max(16, layout.outputWidth - 24)
     )
   }
+}
 
+/**
+ * Renders the stitched long image onto an `HTMLCanvasElement`, reusing `options.bitmapCache`
+ * when provided or decoding/disposing one frame at a time when uncached, and respecting `AbortSignal`.
+ */
+export async function renderStitchedCanvas(
+  frames: readonly StitchFrame[],
+  config: StitchConfig,
+  options: RenderStitchOptions = {}
+): Promise<RenderedStitchResult> {
+  const layout = computeStitchLayout(frames, config, {
+    maxWidthOverride: options.maxWidthOverride
+  })
+  const canvas = document.createElement("canvas")
+  if (layout.outputWidth <= 0 || layout.outputHeight <= 0) {
+    canvas.width = 1
+    canvas.height = 1
+    return { canvas, layout }
+  }
+
+  canvas.width = layout.outputWidth
+  canvas.height = layout.outputHeight
+  const ctx = canvas.getContext("2d")
+  if (!ctx) {
+    throw new Error("无法创建拼图画布上下文")
+  }
+
+  await paintStitchedSlicesOntoContext(ctx, frames, config, layout, options)
   return { canvas, layout }
+}
+
+/**
+ * Renders the stitched long image onto an `OffscreenCanvas` (when supported) and encodes it
+ * asynchronously off the main thread via `OffscreenCanvas.convertToBlob()`, avoiding giant
+ * main-thread DOM canvas backing stores and blocking PNG/JPEG compression stalls.
+ * Falls back cleanly to `renderStitchedCanvas` + `canvasToBlob`.
+ */
+export async function renderStitchedBlob(
+  frames: readonly StitchFrame[],
+  config: StitchConfig,
+  format: ImageFormat,
+  jpegQualityPct = 92,
+  options: RenderStitchOptions = {}
+): Promise<RenderedStitchBlobResult> {
+  const layout = computeStitchLayout(frames, config, {
+    maxWidthOverride: options.maxWidthOverride
+  })
+  if (layout.outputWidth <= 0 || layout.outputHeight <= 0 || layout.slices.length === 0) {
+    return {
+      blob: new Blob([], { type: format === "jpeg" ? "image/jpeg" : "image/png" }),
+      layout
+    }
+  }
+
+  const canOffscreen =
+    typeof OffscreenCanvas !== "undefined" &&
+    typeof OffscreenCanvas.prototype.convertToBlob === "function" &&
+    (typeof CanvasRenderingContext2D === "undefined" ||
+      Function.prototype.toString
+        .call(CanvasRenderingContext2D.prototype.drawImage)
+        .includes("[native code]"))
+
+  if (canOffscreen) {
+    const offscreen = new OffscreenCanvas(layout.outputWidth, layout.outputHeight)
+    const octx = offscreen.getContext("2d")
+    if (octx) {
+      try {
+        await paintStitchedSlicesOntoContext(octx, frames, config, layout, options)
+        const blob = await canvasToBlob(offscreen, format, jpegQualityPct)
+        return { blob, layout }
+      } finally {
+        offscreen.width = 0
+        offscreen.height = 0
+      }
+    }
+  }
+
+  const { canvas } = await renderStitchedCanvas(frames, config, options)
+  try {
+    const blob = await canvasToBlob(canvas, format, jpegQualityPct)
+    return { blob, layout }
+  } finally {
+    canvas.width = 0
+    canvas.height = 0
+  }
+}
+
+/**
+ * Renders a lightweight downsampled preview directly onto an existing `targetCanvas`
+ * using `bitmapCache` (zero intermediate DOM canvas creation!).
+ */
+export async function renderStitchedPreviewIntoCanvas(
+  frames: readonly StitchFrame[],
+  config: StitchConfig,
+  targetCanvas: HTMLCanvasElement,
+  maxWidth = 160,
+  options: Omit<RenderStitchOptions, "maxWidthOverride"> = {}
+): Promise<StitchLayoutResult> {
+  const layout = computeStitchLayout(frames, config, {
+    maxWidthOverride: maxWidth
+  })
+  if (layout.outputWidth <= 0 || layout.outputHeight <= 0) {
+    return layout
+  }
+  if (
+    targetCanvas.width !== layout.outputWidth ||
+    targetCanvas.height !== layout.outputHeight
+  ) {
+    targetCanvas.width = layout.outputWidth
+    targetCanvas.height = layout.outputHeight
+  }
+  const ctx = targetCanvas.getContext("2d")
+  if (!ctx) return layout
+
+  await paintStitchedSlicesOntoContext(ctx, frames, config, layout, {
+    ...options,
+    maxWidthOverride: maxWidth
+  })
+  return layout
 }

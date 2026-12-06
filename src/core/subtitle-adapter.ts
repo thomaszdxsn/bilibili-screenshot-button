@@ -94,8 +94,12 @@ export function extractVisibleSubtitle(root: Document | Element = document): str
   return lines.join("\n")
 }
 
+export type SubtitleCanvasContext2D =
+  | CanvasRenderingContext2D
+  | OffscreenCanvasRenderingContext2D
+
 function wrapTextLines(
-  ctx: CanvasRenderingContext2D,
+  ctx: SubtitleCanvasContext2D,
   text: string,
   maxWidth: number
 ): string[] {
@@ -126,7 +130,7 @@ function wrapTextLines(
 }
 
 export function drawSubtitleOverlay(
-  ctx: CanvasRenderingContext2D,
+  ctx: SubtitleCanvasContext2D,
   canvasWidth: number,
   canvasHeight: number,
   text: string,

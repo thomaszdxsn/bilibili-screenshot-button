@@ -1,4 +1,5 @@
 import { isAllowedCdnHttpsUrl } from "../core/clipper/bridge-protocol"
+import { encodeUint8ToBase64 } from "../shared/fast-base64"
 import {
   CdnGuardError,
   fetchValidatedCdnRange,
@@ -8,7 +9,7 @@ import {
   validateRangeRequestParams
 } from "./range-guard"
 
-const STREAM_CHUNK_BYTES = 256 * 1024 // 256 KB per IPC chunk
+export const STREAM_CHUNK_BYTES = 1024 * 1024 // 1 MiB per IPC chunk (cuts 20MB roundtrips ~4x while yielding smoothly)
 
 export const PORT_ERROR_GRANT_EXPIRED = "GRANT_EXPIRED"
 
@@ -38,16 +39,6 @@ export interface ClipPortHandlerDeps {
   registerActiveAbort: (leaseId: string, controller: AbortController) => void
   unregisterActiveAbort: (leaseId: string) => void
   fetchImpl?: typeof fetch
-}
-
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = ""
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const sub = bytes.subarray(i, Math.min(i + chunk, bytes.length))
-    binary += String.fromCharCode(...sub)
-  }
-  return btoa(binary)
 }
 
 interface ActiveJobState {
@@ -330,6 +321,8 @@ export function attachClipFetchPortHandler(
 
             let buffer: Uint8Array | null = null
             let usedUrl = candidateUrls[0]
+            let usedCandidateIdx = 0
+            let sawRateLimitOrFlake = false
             let lastErr: unknown = null
 
             for (let i = 0; i < candidateUrls.length; i++) {
@@ -347,11 +340,20 @@ export function attachClipFetchPortHandler(
                   }
                 )
                 usedUrl = tryUrl
+                usedCandidateIdx = i
                 break
               } catch (err) {
                 lastErr = err
                 if (userAbortCtrl.signal.aborted || portDisconnected) return
                 const code = err instanceof CdnGuardError ? err.code : undefined
+                if (
+                  code === "HTTP_RATE_LIMITED" ||
+                  code === "TIMEOUT" ||
+                  code === "NETWORK_ERROR" ||
+                  code === "HTTP_SERVER_ERROR"
+                ) {
+                  sawRateLimitOrFlake = true
+                }
                 if (i + 1 < candidateUrls.length && isRetryableCdnGuardCode(code)) {
                   continue
                 }
@@ -365,6 +367,11 @@ export function attachClipFetchPortHandler(
 
             for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
               if (userAbortCtrl.signal.aborted || portDisconnected) return
+              if (offset > 0) {
+                // Cooperative micro-yield between 1 MiB frames so Port event loop stays responsive
+                await Promise.resolve()
+                if (userAbortCtrl.signal.aborted || portDisconnected) return
+              }
               const slice = buffer.subarray(
                 offset,
                 Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength)
@@ -372,18 +379,21 @@ export function attachClipFetchPortHandler(
               safePost({
                 type: "CHUNK",
                 requestId,
-                data: uint8ArrayToBase64(slice)
+                data: encodeUint8ToBase64(slice)
               })
             }
 
             if (!userAbortCtrl.signal.aborted && !portDisconnected) {
               delivered = true
-              safePost({ type: "DONE", requestId, usedUrl })
+              safePost({
+                type: "DONE",
+                requestId,
+                usedUrl,
+                ...(usedCandidateIdx > 0 ? { failoverOccurred: true } : {}),
+                ...(sawRateLimitOrFlake ? { throttled: true } : {})
+              })
             }
           } catch (err) {
-            if (!delivered) {
-              jobRef.totalBytes = Math.max(0, jobRef.totalBytes - rangeCheck.requestedLength)
-            }
             if (userAbortCtrl.signal.aborted || portDisconnected) {
               return
             }
@@ -400,6 +410,9 @@ export function attachClipFetchPortHandler(
               error: err instanceof Error ? err.message : "拉取分片失败"
             })
           } finally {
+            if (!delivered) {
+              jobRef.totalBytes = Math.max(0, jobRef.totalBytes - rangeCheck.requestedLength)
+            }
             activeRequests.delete(requestId)
             deps.unregisterActiveAbort(leaseId)
             if (acquiredLease) {
