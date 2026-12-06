@@ -520,7 +520,7 @@ function extractParsedFragments(
         } else if (prevRunEndInBuf !== null) {
           sourceRunStart = prevRunEndInBuf
         } else {
-          sourceRunStart = sourceBase
+          sourceRunStart = hasBaseDataOffset ? sourceBase : mdatPayloadStart
         }
 
         let firstFlagsOverride = defaultSampleFlags
@@ -1111,7 +1111,7 @@ export function remuxDashToMp4(input: RemuxDashInput): RemuxDashOutput {
   const videoEditMediaTimeTicks = Math.max(0, videoSpan.minPts)
   const videoDurationSec = videoSpan.spanTicks / videoTrack.mediaTimescale
   const videoFirstPtsSec =
-    (videoFirstDtsTicks + videoEditMediaTimeTicks) / videoTrack.mediaTimescale
+    Math.max(0, videoFirstDtsTicks + videoSpan.minPts) / videoTrack.mediaTimescale
   const videoEndPtsSec = videoFirstPtsSec + videoDurationSec
 
   let audioTrack: ParsedInitTrack | null = null

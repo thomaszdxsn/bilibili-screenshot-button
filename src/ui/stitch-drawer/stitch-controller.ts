@@ -316,12 +316,19 @@ export class StitchWorkbenchController {
   private ccBoundVideoEl: HTMLVideoElement | null = null
   private ccBoundVideoKey = ""
 
-  // Real readable CC auto-capture + rVFC cadence & lazy WebGPU/CPU subtitle frame detector
+  // Real readable CC auto-capture + automatic WebGPU/CPU visual subtitle fallback + rVFC cadence
   private autoCaptureArmed = false
   private autoCaptureGeneration = 0
   private autoCaptureTimer: number | null = null
   private autoFrameDriver: VideoFrameDriverHandle | null = null
   private autoCaptureInFlight = false
+  private autoVisualEvalInFlight = false
+  private autoVisualEvalGen = 0
+  private autoCcPriorityActive = false
+  private lastVisualCaptureVideoTimeSec: number | null = null
+  private lastVisualCaptureWallMs = -Infinity
+  private lastCcCaptureVideoTimeSec: number | null = null
+  private lastCcCaptureWallMs = -Infinity
   private autoCaptureBoundVideo: HTMLVideoElement | null = null
   private lastAutoCcText = ""
   private readonly onAutoVideoPlayPauseBound = () => this.handleAutoVideoPlaybackState()
@@ -667,8 +674,12 @@ export class StitchWorkbenchController {
 
     this.ensureCcMutationScope(video)
 
-    // Bind rVFC cadence (0 wakeups/sec when paused!) instead of blind 350ms setInterval
-    if (!this.ccVideoDriver || !this.ccVideoDriver.isActive()) {
+    // Bind rVFC cadence (0 wakeups/sec when paused!) and rebind whenever <video> instance changes
+    if (
+      !this.ccVideoDriver ||
+      !this.ccVideoDriver.isActive() ||
+      this.ccVideoDriver.video !== video
+    ) {
       this.ccVideoDriver?.stop()
       this.ccVideoDriver = startVideoFrameCadence(
         video,
@@ -1803,6 +1814,7 @@ export class StitchWorkbenchController {
   public onVideoRouteChanged(newVideoKey: string): void {
     this.cancelActiveRetroTx()
     this.stopAutoCapture()
+    this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
     this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
@@ -1840,6 +1852,7 @@ export class StitchWorkbenchController {
   public onVideoSourceInvalidated(): void {
     this.cancelActiveRetroTx()
     this.stopAutoCapture()
+    this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
     this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
@@ -1848,6 +1861,11 @@ export class StitchWorkbenchController {
     this.failedReturnTimeSec = null
     this.ccBoundVideoEl = null
     this.ccBoundVideoKey = ""
+    if (this.frames.length > 0 && !this.isCrossVideoLocked() && this.deps.getVideo()) {
+      this.startCcObserver()
+    } else {
+      this.stopCcObserver()
+    }
     this.refreshCapsuleOrBadge()
   }
 
@@ -1862,6 +1880,7 @@ export class StitchWorkbenchController {
     this.hardSubtitleDetector?.destroy()
     this.hardSubtitleDetector = null
     this.clearQueue({ allowUndo: false, silent: true })
+    this.bitmapCache.destroy()
   }
 
   // ---- Real Readable CC Auto-Capture (v1.1: triggered strictly by new player CC text!) ----
@@ -1892,12 +1911,70 @@ export class StitchWorkbenchController {
     this.autoCaptureBoundVideo = null
   }
 
+  private isCcPanelMountedAndShown(subtitleRoot: Document | Element): boolean {
+    const nodes = subtitleRoot.querySelectorAll(
+      ".bpx-player-subtitle-panel-text, .bili-subtitle-x-subtitle-panel-text, .bpx-player-subtitle-panel-major-group"
+    )
+    if (nodes.length === 0) return false
+    if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+      return true
+    }
+    for (const node of Array.from(nodes)) {
+      let cur: Element | null = node
+      let visible = true
+      while (cur) {
+        if ((cur as HTMLElement).hidden) {
+          visible = false
+          break
+        }
+        const st = window.getComputedStyle(cur)
+        if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+          visible = false
+          break
+        }
+        if (cur === subtitleRoot) break
+        cur = cur.parentElement
+      }
+      if (visible) return true
+    }
+    return false
+  }
+
+  private bindAutoCaptureVideoListeners(video: HTMLVideoElement): void {
+    this.detachAutoCaptureVideoListeners()
+    this.autoCaptureBoundVideo = video
+    video.addEventListener("play", this.onAutoVideoPlayPauseBound)
+    video.addEventListener("pause", this.onAutoVideoPlayPauseBound)
+    video.addEventListener("ended", this.onAutoVideoResetBound, { once: true })
+    video.addEventListener("emptied", this.onAutoVideoResetBound, { once: true })
+  }
+
+  private rebindAutoCaptureVideoIfSameRoute(video: HTMLVideoElement): boolean {
+    if (this.isCrossVideoLocked()) {
+      this.stopAutoCapture()
+      return false
+    }
+    const curKey = getVideoMetadata().videoKey
+    if (this.sourceVideoKey && curKey && curKey !== this.sourceVideoKey) {
+      this.stopAutoCapture()
+      return false
+    }
+    this.bindAutoCaptureVideoListeners(video)
+    this.hardSubtitleDetector?.reset()
+    this.startCcObserver()
+    this.ensureAutoFrameDriver(video)
+    return true
+  }
+
   private handleAutoVideoPlaybackState(): void {
     if (!this.autoCaptureArmed) return
     const video = this.deps.getVideo()
-    if (!video || video !== this.autoCaptureBoundVideo) {
+    if (!video) {
       this.stopAutoCapture()
       return
+    }
+    if (video !== this.autoCaptureBoundVideo) {
+      if (!this.rebindAutoCaptureVideoIfSameRoute(video)) return
     }
     if (video.paused || video.ended) {
       if (this.autoCaptureTimer !== null) {
@@ -1914,12 +1991,16 @@ export class StitchWorkbenchController {
 
   private ensureAutoFrameDriver(video: HTMLVideoElement): void {
     this.ensureCcMutationScope(video)
-    if (!this.autoFrameDriver || !this.autoFrameDriver.isActive()) {
+    if (
+      !this.autoFrameDriver ||
+      !this.autoFrameDriver.isActive() ||
+      this.autoFrameDriver.video !== video
+    ) {
       this.autoFrameDriver?.stop()
       this.autoFrameDriver = startVideoFrameCadence(
         video,
-        () => {
-          this.pollAutoCcTick()
+        (nowMs) => {
+          this.pollAutoCcTick(nowMs)
         },
         { minIntervalMs: 200 }
       )
@@ -1927,10 +2008,16 @@ export class StitchWorkbenchController {
     const hasRvfc =
       typeof (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
         .requestVideoFrameCallback === "function"
-    if (!this.ccMutationObserver && !hasRvfc && this.autoCaptureTimer === null && !video.paused) {
+    // When running visual subtitle fallback without rVFC, we also need frame ticks (MutationObserver only sees DOM!)
+    const needsTimerFallback =
+      !hasRvfc && (!this.ccMutationObserver || !this.autoCcPriorityActive)
+    if (needsTimerFallback && this.autoCaptureTimer === null && !video.paused && !video.ended) {
       this.autoCaptureTimer = window.setInterval(() => {
         this.pollAutoCcTick()
       }, 220)
+    } else if (!needsTimerFallback && this.autoCaptureTimer !== null) {
+      window.clearInterval(this.autoCaptureTimer)
+      this.autoCaptureTimer = null
     }
   }
 
@@ -1963,44 +2050,54 @@ export class StitchWorkbenchController {
       return
     }
 
-    // Refresh CC observation right before checking availability
+    // Refresh CC observation right before checking whether CC priority or visual subtitle fallback starts
     this.pollVisibleCcSubtitle()
-    if (!this.hasObservedReadableCc()) {
-      this.deps.showToast(
-        t(
-          "还没读到播放器字幕；画面里的字可用「+ 截图加入」",
-          "No player subtitles detected yet; use '+ Add frame' for burned-in text.",
-          locale
-        ),
-        "info"
-      )
-      return
-    }
 
     this.autoCaptureGeneration++
+    this.autoVisualEvalGen++
     this.autoCaptureArmed = true
     this.capturePanelOpen = false
-    this.detachAutoCaptureVideoListeners()
-    this.autoCaptureBoundVideo = video
-    video.addEventListener("play", this.onAutoVideoPlayPauseBound)
-    video.addEventListener("pause", this.onAutoVideoPlayPauseBound)
-    video.addEventListener("ended", this.onAutoVideoResetBound, { once: true })
-    video.addEventListener("emptied", this.onAutoVideoResetBound, { once: true })
+    this.lastVisualCaptureVideoTimeSec = null
+    this.lastVisualCaptureWallMs = -Infinity
+    this.lastCcCaptureVideoTimeSec = null
+    this.lastCcCaptureWallMs = -Infinity
+    this.bindAutoCaptureVideoListeners(video)
 
-    // If the currently visible CC line is already captured in our latest frame, wait for the NEXT line
-    const visibleNow = extractVisibleSubtitle(resolvePlayerSubtitleRoot(video)).trim()
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const visibleNow = extractVisibleSubtitle(subtitleRoot).trim()
     this.currentVisibleCcText = visibleNow
+    const ccAvailable =
+      visibleNow.length > 0 ||
+      (this.hasObservedReadableCc() && this.isCcPanelMountedAndShown(subtitleRoot))
+    this.autoCcPriorityActive = ccAvailable
+
     const latestFrame = this.frames[this.frames.length - 1]
-    if (visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow) {
-      this.lastAutoCcText = visibleNow
+    if (ccAvailable) {
+      // If the currently visible CC line is already captured in our latest frame, wait for the NEXT line
+      if (visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow) {
+        this.lastAutoCcText = visibleNow
+      } else {
+        this.lastAutoCcText = ""
+      }
+      this.hardSubtitleDetector?.reset()
     } else {
       this.lastAutoCcText = ""
+      if (!this.hardSubtitleDetector) {
+        this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+      }
+      this.hardSubtitleDetector.reset()
+      if (
+        latestFrame &&
+        Number.isFinite(video.currentTime) &&
+        Math.abs(video.currentTime - latestFrame.timestampSec) < 0.35
+      ) {
+        void this.hardSubtitleDetector.seedCapturedVideo(video)
+      }
     }
 
     this.startCcObserver()
     this.ensureAutoFrameDriver(video)
     if (!video.paused && !video.ended) {
-      // Immediate evaluation so a fresh visible CC sentence captures right away
       this.pollAutoCcTick()
     }
 
@@ -2012,6 +2109,7 @@ export class StitchWorkbenchController {
 
   public stopAutoCapture(): void {
     this.autoCaptureGeneration++
+    this.autoVisualEvalGen++
     if (this.autoCaptureTimer !== null) {
       window.clearInterval(this.autoCaptureTimer)
       this.autoCaptureTimer = null
@@ -2023,20 +2121,28 @@ export class StitchWorkbenchController {
     this.detachAutoCaptureVideoListeners()
     this.lastAutoCcText = ""
     this.autoCaptureInFlight = false
+    this.autoVisualEvalInFlight = false
+    this.autoCcPriorityActive = false
+    this.hardSubtitleDetector?.reset()
     if (this.autoCaptureArmed) {
       this.autoCaptureArmed = false
       this.refreshCapsuleOrBadge()
     }
   }
 
-  private pollAutoCcTick(): void {
+  private pollAutoCcTick(
+    nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
+  ): void {
     if (!this.autoCaptureArmed || this.autoCaptureInFlight || this.retroInFlight || this.isModalOpen()) {
       return
     }
     const video = this.deps.getVideo()
-    if (!video || video !== this.autoCaptureBoundVideo) {
+    if (!video) {
       this.stopAutoCapture()
       return
+    }
+    if (video !== this.autoCaptureBoundVideo) {
+      if (!this.rebindAutoCaptureVideoIfSameRoute(video)) return
     }
     if (video.paused || video.ended) {
       this.handleAutoVideoPlaybackState()
@@ -2047,40 +2153,147 @@ export class StitchWorkbenchController {
       return
     }
 
-    const txt = extractVisibleSubtitle(resolvePlayerSubtitleRoot(video)).trim()
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const txt = extractVisibleSubtitle(subtitleRoot).trim()
     const prevWasBlank = this.currentVisibleCcText === ""
+    const prevCcPriority = this.autoCcPriorityActive
     this.currentVisibleCcText = txt
 
-    if (!txt) {
-      // Blank gap resets lastAutoCcText so a repeated sentence appearing later can capture again
-      this.lastAutoCcText = ""
-      if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+    if (txt) {
+      this.hasObservedCcThisVideo = true
+      this.autoCcPriorityActive = true
+      this.autoVisualEvalGen++
+      this.hardSubtitleDetector?.reset()
+
+      // Smooth Visual -> CC handoff: if visual detector just captured this exact moment, enrich
+      // its subtitleText instead of capturing a duplicate frame for the same line!
+      if (
+        !prevCcPriority &&
+        this.lastVisualCaptureVideoTimeSec !== null &&
+        Math.abs(video.currentTime - this.lastVisualCaptureVideoTimeSec) < 0.45 &&
+        nowMs - this.lastVisualCaptureWallMs < 1200
+      ) {
+        this.lastAutoCcText = txt
+        const latest = this.frames[this.frames.length - 1]
+        if (latest && !latest.subtitleText.trim()) {
+          latest.subtitleText = txt
+          this.requestMiniPreviewRender()
+        }
+        this.updateAutoStatusSlotInPlace()
+        return
+      }
+
+      if (txt === this.lastAutoCcText) {
+        if ((prevWasBlank || !prevCcPriority) && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+          this.updateAutoStatusSlotInPlace()
+        }
+        return
+      }
+
+      this.lastAutoCcText = txt
+      this.lastCcCaptureVideoTimeSec = video.currentTime
+      this.lastCcCaptureWallMs = nowMs
+      if (!prevCcPriority) {
         this.updateAutoStatusSlotInPlace()
       }
+      const autoGen = this.autoCaptureGeneration
+      this.autoCaptureInFlight = true
+      void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
+        this.autoCaptureInFlight = false
+      })
       return
     }
 
-    this.hasObservedCcThisVideo = true
-    if (txt === this.lastAutoCcText) {
-      if (prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
-        this.updateAutoStatusSlotInPlace()
+    // `txt` is empty: check if player CC is still active (between lines) or turned off / absent
+    this.lastAutoCcText = ""
+    if (this.autoCcPriorityActive) {
+      if (this.isCcPanelMountedAndShown(subtitleRoot)) {
+        if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+          this.updateAutoStatusSlotInPlace()
+        }
+        return
       }
-      return
+      // Player CC was turned off mid-playback -> smoothly hand back to visual subtitle monitoring!
+      this.autoCcPriorityActive = false
+      if (!this.hardSubtitleDetector) {
+        this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+      }
+      this.hardSubtitleDetector.reset()
+      if (
+        this.lastCcCaptureVideoTimeSec !== null &&
+        Math.abs(video.currentTime - this.lastCcCaptureVideoTimeSec) < 0.8 &&
+        nowMs - this.lastCcCaptureWallMs < 1500
+      ) {
+        void this.hardSubtitleDetector.seedCapturedVideo(video, nowMs)
+      }
+      this.ensureAutoFrameDriver(video)
+      this.updateAutoStatusSlotInPlace()
     }
 
-    this.lastAutoCcText = txt
+    // Visual hard-subtitle frame-diff fallback (WebGPU Compute Shader -> automatic CPU fallback)
+    if (this.autoVisualEvalInFlight) return
+    if (!this.hardSubtitleDetector) {
+      this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+    }
     const autoGen = this.autoCaptureGeneration
-    this.autoCaptureInFlight = true
-    void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
-      this.autoCaptureInFlight = false
-    })
+    const visualGen = this.autoVisualEvalGen
+    const evalVideo = video
+    this.autoVisualEvalInFlight = true
+
+    void this.hardSubtitleDetector
+      .evaluateVideo(evalVideo, nowMs)
+      .then((decision) => {
+        if (
+          decision !== "capture" ||
+          this.destroyed ||
+          !this.autoCaptureArmed ||
+          autoGen !== this.autoCaptureGeneration ||
+          visualGen !== this.autoVisualEvalGen ||
+          this.autoCcPriorityActive ||
+          this.autoCaptureInFlight ||
+          this.retroInFlight ||
+          this.isModalOpen()
+        ) {
+          return
+        }
+        const curVideo = this.deps.getVideo()
+        if (!curVideo || curVideo !== evalVideo || curVideo.paused || curVideo.ended) {
+          return
+        }
+        if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
+          this.stopAutoCapture()
+          return
+        }
+        // Re-verify no player CC appeared while async GPU readback was in flight
+        const latestCc = extractVisibleSubtitle(resolvePlayerSubtitleRoot(curVideo)).trim()
+        if (latestCc) {
+          this.pollAutoCcTick(nowMs)
+          return
+        }
+        this.lastVisualCaptureVideoTimeSec = curVideo.currentTime
+        this.lastVisualCaptureWallMs =
+          typeof performance !== "undefined" ? performance.now() : Date.now()
+        this.autoCaptureInFlight = true
+        void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
+          this.autoCaptureInFlight = false
+        })
+      })
+      .finally(() => {
+        this.autoVisualEvalInFlight = false
+      })
   }
 
   private updateAutoStatusSlotInPlace(): void {
     if (!this.capsuleEl) return
     const sub = this.capsuleEl.querySelector<HTMLElement>('[data-role="auto-waiting-sub"]')
-    if (sub) {
+    if (!sub) return
+    const locale = getUiLocale()
+    if (this.autoCcPriorityActive) {
+      sub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
       sub.hidden = this.currentVisibleCcText.length > 0
+    } else {
+      sub.textContent = t("正在监测画面字幕变化", "Watching on-screen subtitle changes", locale)
+      sub.hidden = false
     }
   }
 
@@ -2655,34 +2868,31 @@ export class StitchWorkbenchController {
     autoSlot.replaceChildren()
 
     const hasCc = this.hasObservedReadableCc()
+    const isDisabled = !this.autoCaptureArmed && atLimit
     const autoCard = document.createElement("button")
     autoCard.type = "button"
     autoCard.dataset.role = "auto-cc-toggle-btn"
-    autoCard.className = `bs-auto-card${hasCc ? "" : " is-disabled"}`
-    autoCard.disabled = !hasCc || (!this.autoCaptureArmed && atLimit)
+    autoCard.className = `bs-auto-card${isDisabled ? " is-disabled" : ""}`
+    autoCard.disabled = isDisabled
 
     const autoHead = document.createElement("div")
     autoHead.className = "bs-auto-card-head"
     const autoTitle = document.createElement("span")
     autoTitle.className = "bs-auto-card-title"
-    if (hasCc) {
+    if (!isDisabled) {
       const dot = document.createElement("span")
       dot.className = "bs-dot teal"
-      autoTitle.append(
-        dot,
-        document.createTextNode(
-          this.autoCaptureArmed
-            ? t("停止自动按播放器字幕截图", "Stop auto-capture by subtitles", locale)
-            : t("自动按播放器字幕截图", "Auto-capture by player subtitles", locale)
-        )
-      )
-    } else {
-      autoTitle.textContent = t(
-        "自动按播放器字幕截图（当前不可用）",
-        "Auto-capture by subtitles (unavailable)",
-        locale
-      )
+      autoTitle.appendChild(dot)
     }
+    autoTitle.appendChild(
+      document.createTextNode(
+        this.autoCaptureArmed
+          ? t("停止自动按字幕截图", "Stop auto-capture by subtitles", locale)
+          : hasCc
+            ? t("自动按播放器字幕截图", "Auto-capture by player subtitles", locale)
+            : t("自动按画面字幕截图", "Auto-capture on-screen subtitles", locale)
+      )
+    )
     autoHead.appendChild(autoTitle)
 
     const autoDesc = document.createElement("span")
@@ -2694,8 +2904,8 @@ export class StitchWorkbenchController {
           locale
         )
       : t(
-          "还没读到播放器字幕；画面里的字可用「+ 截图加入」。",
-          "No player subtitles detected yet; use '+ Add frame' for on-screen text.",
+          `未读到播放器字幕时，自动监测画面底部字幕变化并截图（最多 ${MAX_STITCH_FRAMES} 张）`,
+          `Watches bottom subtitle changes when player subtitles are off (up to ${MAX_STITCH_FRAMES})`,
           locale
         )
 
@@ -3090,8 +3300,13 @@ export class StitchWorkbenchController {
         const waitingSub = document.createElement("span")
         waitingSub.className = "bs-status-sub"
         waitingSub.dataset.role = "auto-waiting-sub"
-        waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
-        waitingSub.hidden = this.currentVisibleCcText.length > 0
+        if (this.autoCcPriorityActive) {
+          waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
+          waitingSub.hidden = this.currentVisibleCcText.length > 0
+        } else {
+          waitingSub.textContent = t("正在监测画面字幕变化", "Watching on-screen subtitle changes", locale)
+          waitingSub.hidden = false
+        }
         left.appendChild(waitingSub)
       }
 

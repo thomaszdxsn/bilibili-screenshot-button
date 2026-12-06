@@ -20,6 +20,12 @@ const HAS_NATIVE_SET_FROM_BASE64 =
 const HAS_NODE_BUFFER =
   typeof Buffer !== "undefined" && typeof Buffer.from === "function"
 
+// Fast V8 C++ Irregexp SIMD detectors: 0 string allocations on clean canonical Base64 chunks
+const NON_CANONICAL_B64_RE = /[^A-Za-z0-9+/=]/
+const VALID_LOOSE_B64_RE = /^[\t\n\f\r A-Za-z0-9+/=_-]*$/
+const ASCII_WS_RE = /[\t\n\f\r ]+/g
+const URL_SAFE_CHAR_RE = /[-_]/
+
 let encPairTable: string[] | null = null
 let decLookupTable: Int16Array | null = null
 
@@ -39,11 +45,77 @@ function getDecLookupTable(): Int16Array {
   for (let i = 0; i < BASE64_ALPHABET.length; i++) {
     table[BASE64_ALPHABET.charCodeAt(i)] = i
   }
-  // URL-safe aliases just in case
+  // URL-safe RFC 4648 §5 aliases
   table[45] = 62 // '-'
   table[95] = 63 // '_'
   decLookupTable = table
   return table
+}
+
+interface NormalizedBase64Info {
+  clean: string
+  hasUrlSafeChars: boolean
+  byteLength: number
+}
+
+/**
+ * Validates and normalizes Base64 input with TC39 `proposal-arraybuffer-base64` parity across
+ * V8 native SIMD, Node `Buffer`, and pure-JS fallback:
+ * - Zero copy on canonical Base64 strings without whitespace;
+ * - Strips ASCII whitespace (`\t`, `\n`, `\f`, `\r`, `' '`) consistently;
+ * - Rejects malformed padding (`"===="`, `"A==="`, `"AB==="`, `"="`, `"AB=C"`), truncated `mod 4 === 1`
+ *   tails (`"A"`, `"AAAAA"`), non-Base64 characters, and high-byte Unicode characters (`> 0xff`).
+ */
+function normalizeAndMeasureBase64(raw: string): NormalizedBase64Info {
+  if (!raw) {
+    return { clean: "", hasUrlSafeChars: false, byteLength: 0 }
+  }
+
+  let clean = raw
+  let hasUrlSafeChars = false
+
+  if (NON_CANONICAL_B64_RE.test(raw)) {
+    if (!VALID_LOOSE_B64_RE.test(raw)) {
+      throw new SyntaxError("Invalid Base64 character")
+    }
+    clean = raw.replace(ASCII_WS_RE, "")
+    hasUrlSafeChars = URL_SAFE_CHAR_RE.test(clean)
+  }
+
+  const len = clean.length
+  if (len === 0) {
+    return { clean: "", hasUrlSafeChars: false, byteLength: 0 }
+  }
+
+  const firstEq = clean.indexOf("=")
+  let pad = 0
+  if (firstEq !== -1) {
+    // '=' padding is ONLY valid at the end of a 4-char quantum, max 2 '=' characters
+    if (
+      len % 4 !== 0 ||
+      firstEq < len - 2 ||
+      (firstEq === len - 2 && clean.charCodeAt(len - 1) !== 61)
+    ) {
+      throw new SyntaxError("Invalid Base64 padding")
+    }
+    pad = len - firstEq
+  }
+
+  const dataLen = len - pad
+  const rem = dataLen % 4
+  if (rem === 1) {
+    throw new SyntaxError("Invalid truncated Base64 string")
+  }
+
+  const byteLength =
+    Math.floor(dataLen / 4) * 3 + (rem === 2 ? 1 : rem === 3 ? 2 : 0)
+
+  return { clean, hasUrlSafeChars, byteLength }
+}
+
+function toStandardAlphabet(clean: string, hasUrlSafeChars: boolean): string {
+  if (!hasUrlSafeChars) return clean
+  return clean.replace(/-/g, "+").replace(/_/g, "/")
 }
 
 /**
@@ -86,37 +158,50 @@ export function encodeBase64Fallback(bytes: Uint8Array): string {
 
 /**
  * Pure-JS lookup-table Base64 in-place decoder fallback for Chrome 111–139.
- * Decodes directly into `target` starting at `targetOffset` with zero intermediate `atob` string.
+ * Decodes directly into `target` starting at `targetOffset` with zero intermediate `atob` string,
+ * validating capacity upfront so out-of-bounds calls throw `RangeError` without touching `target`.
  */
 export function decodeBase64IntoFallback(
   base64: string,
   target: Uint8Array,
   targetOffset = 0
 ): number {
-  let end = base64.length
-  while (end > 0) {
-    const ch = base64.charCodeAt(end - 1)
-    if (ch === 61 || ch <= 32) end--
-    else break
+  if (!Number.isInteger(targetOffset) || targetOffset < 0 || targetOffset > target.byteLength) {
+    throw new RangeError(`Invalid targetOffset (${targetOffset}) for target length ${target.byteLength}`)
   }
-  if (end === 0) return 0
+
+  const { clean, byteLength } = normalizeAndMeasureBase64(base64)
+  if (byteLength === 0) return 0
+  if (targetOffset + byteLength > target.byteLength) {
+    throw new RangeError(
+      `Decoded Base64 length (${byteLength}) exceeds target slice capacity (${
+        target.byteLength - targetOffset
+      })`
+    )
+  }
+
+  let end = clean.length
+  while (end > 0 && clean.charCodeAt(end - 1) === 61) end--
 
   const lookup = getDecLookupTable()
   let outPos = targetOffset
-  const maxOut = target.byteLength
   let i = 0
   const mainEnd = end - (end % 4)
 
   while (i < mainEnd) {
-    const c0 = lookup[base64.charCodeAt(i) & 0xff]
-    const c1 = lookup[base64.charCodeAt(i + 1) & 0xff]
-    const c2 = lookup[base64.charCodeAt(i + 2) & 0xff]
-    const c3 = lookup[base64.charCodeAt(i + 3) & 0xff]
-    if ((c0 | c1 | c2 | c3) < 0) {
-      throw new Error("Invalid Base64 character")
+    const k0 = clean.charCodeAt(i)
+    const k1 = clean.charCodeAt(i + 1)
+    const k2 = clean.charCodeAt(i + 2)
+    const k3 = clean.charCodeAt(i + 3)
+    if ((k0 | k1 | k2 | k3) > 255) {
+      throw new SyntaxError("Invalid Base64 character")
     }
-    if (outPos + 3 > maxOut) {
-      throw new RangeError("Target buffer too small for Base64 payload")
+    const c0 = lookup[k0]
+    const c1 = lookup[k1]
+    const c2 = lookup[k2]
+    const c3 = lookup[k3]
+    if ((c0 | c1 | c2 | c3) < 0) {
+      throw new SyntaxError("Invalid Base64 character")
     }
     const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
     target[outPos] = (triple >>> 16) & 0xff
@@ -127,25 +212,23 @@ export function decodeBase64IntoFallback(
   }
 
   const rem = end - mainEnd
-  if (rem === 1) {
-    throw new Error("Invalid truncated Base64 string")
-  }
   if (rem === 2) {
-    const c0 = lookup[base64.charCodeAt(i) & 0xff]
-    const c1 = lookup[base64.charCodeAt(i + 1) & 0xff]
-    if ((c0 | c1) < 0) throw new Error("Invalid Base64 tail")
-    if (outPos + 1 > maxOut) {
-      throw new RangeError("Target buffer too small for Base64 tail")
-    }
+    const k0 = clean.charCodeAt(i)
+    const k1 = clean.charCodeAt(i + 1)
+    if ((k0 | k1) > 255) throw new SyntaxError("Invalid Base64 tail")
+    const c0 = lookup[k0]
+    const c1 = lookup[k1]
+    if ((c0 | c1) < 0) throw new SyntaxError("Invalid Base64 tail")
     target[outPos++] = ((c0 << 2) | (c1 >>> 4)) & 0xff
   } else if (rem === 3) {
-    const c0 = lookup[base64.charCodeAt(i) & 0xff]
-    const c1 = lookup[base64.charCodeAt(i + 1) & 0xff]
-    const c2 = lookup[base64.charCodeAt(i + 2) & 0xff]
-    if ((c0 | c1 | c2) < 0) throw new Error("Invalid Base64 tail")
-    if (outPos + 2 > maxOut) {
-      throw new RangeError("Target buffer too small for Base64 tail")
-    }
+    const k0 = clean.charCodeAt(i)
+    const k1 = clean.charCodeAt(i + 1)
+    const k2 = clean.charCodeAt(i + 2)
+    if ((k0 | k1 | k2) > 255) throw new SyntaxError("Invalid Base64 tail")
+    const c0 = lookup[k0]
+    const c1 = lookup[k1]
+    const c2 = lookup[k2]
+    if ((c0 | c1 | c2) < 0) throw new SyntaxError("Invalid Base64 tail")
     const n = (c0 << 10) | (c1 << 4) | (c2 >>> 2)
     target[outPos++] = (n >>> 8) & 0xff
     target[outPos++] = n & 0xff
@@ -155,15 +238,7 @@ export function decodeBase64IntoFallback(
 }
 
 export function computeBase64DecodedByteLength(base64: string): number {
-  let end = base64.length
-  while (end > 0 && base64.charCodeAt(end - 1) <= 32) end--
-  if (end === 0) return 0
-  let pad = 0
-  if (base64.charCodeAt(end - 1) === 61) {
-    pad++
-    if (end >= 2 && base64.charCodeAt(end - 2) === 61) pad++
-  }
-  return Math.max(0, Math.floor((end * 3) / 4) - pad)
+  return normalizeAndMeasureBase64(base64).byteLength
 }
 
 /**
@@ -191,21 +266,25 @@ export function decodeBase64Into(
   target: Uint8Array,
   targetOffset = 0
 ): number {
-  if (!base64) return 0
-  const expectedLen = computeBase64DecodedByteLength(base64)
-  if (expectedLen === 0) return 0
-  if (targetOffset < 0 || targetOffset + expectedLen > target.byteLength) {
+  if (!Number.isInteger(targetOffset) || targetOffset < 0 || targetOffset > target.byteLength) {
+    throw new RangeError(`Invalid targetOffset (${targetOffset}) for target length ${target.byteLength}`)
+  }
+
+  const { clean, hasUrlSafeChars, byteLength } = normalizeAndMeasureBase64(base64)
+  if (byteLength === 0) return 0
+  if (targetOffset + byteLength > target.byteLength) {
     throw new RangeError(
-      `Decoded Base64 length (${expectedLen}) exceeds target slice capacity (${
+      `Decoded Base64 length (${byteLength}) exceeds target slice capacity (${
         target.byteLength - targetOffset
       })`
     )
   }
 
+  const stdClean = toStandardAlphabet(clean, hasUrlSafeChars)
+
   if (HAS_NATIVE_SET_FROM_BASE64) {
-    const dest =
-      targetOffset === 0 ? target : target.subarray(targetOffset, targetOffset + expectedLen)
-    const res = (dest as NativeBase64Uint8Array).setFromBase64!(base64)
+    const dest = target.subarray(targetOffset, targetOffset + byteLength)
+    const res = (dest as NativeBase64Uint8Array).setFromBase64!(stdClean)
     return res.written
   }
 
@@ -213,27 +292,29 @@ export function decodeBase64Into(
     return Buffer.from(
       target.buffer,
       target.byteOffset + targetOffset,
-      target.byteLength - targetOffset
-    ).write(base64, 0, "base64")
+      byteLength
+    ).write(stdClean, 0, byteLength, "base64")
   }
 
-  return decodeBase64IntoFallback(base64, target, targetOffset)
+  return decodeBase64IntoFallback(stdClean, target, targetOffset)
 }
 
 /**
  * Decodes `base64` into a newly allocated exact-length `Uint8Array`.
  */
 export function decodeBase64ToUint8(base64: string): Uint8Array {
-  if (!base64) return new Uint8Array(0)
+  const { clean, hasUrlSafeChars, byteLength } = normalizeAndMeasureBase64(base64)
+  if (byteLength === 0) return new Uint8Array(0)
+  const stdClean = toStandardAlphabet(clean, hasUrlSafeChars)
+
   if (HAS_NATIVE_FROM_BASE64) {
-    return (Uint8Array as unknown as NativeBase64Uint8ArrayConstructor).fromBase64!(base64)
+    return (Uint8Array as unknown as NativeBase64Uint8ArrayConstructor).fromBase64!(stdClean)
   }
   if (HAS_NODE_BUFFER) {
-    const b = Buffer.from(base64, "base64")
+    const b = Buffer.from(stdClean, "base64")
     return new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
   }
-  const len = computeBase64DecodedByteLength(base64)
-  const out = new Uint8Array(len)
-  const written = decodeBase64IntoFallback(base64, out, 0)
-  return written === len ? out : out.subarray(0, written)
+  const out = new Uint8Array(byteLength)
+  decodeBase64IntoFallback(stdClean, out, 0)
+  return out
 }

@@ -549,6 +549,10 @@ export class WebGpuSubtitleDetector {
     return this.destroyed || this.deviceLost
   }
 
+  public isBusy(): boolean {
+    return this.busy
+  }
+
   public reset(): void {
     this.hasLast = false
     this.lastCaptureTimeMs = -Infinity
@@ -598,6 +602,10 @@ export class WebGpuSubtitleDetector {
         const shaderModule = device.createShaderModule({ code: SUBTITLE_DIFF_WGSL })
         if (typeof shaderModule.getCompilationInfo === "function") {
           const info = await shaderModule.getCompilationInfo()
+          if (this.destroyed) {
+            device.destroy()
+            return false
+          }
           if (info.messages.some((m) => m.type === "error")) {
             device.destroy()
             this.deviceLost = true
@@ -752,6 +760,59 @@ export class WebGpuSubtitleDetector {
     return statsAndDecision ? statsAndDecision.decision : null
   }
 
+  public async seedCapturedFrame(
+    source: ExternalFrameSource,
+    nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
+  ): Promise<boolean> {
+    if (this.destroyed || this.deviceLost || this.busy) return false
+    this.busy = true
+    try {
+      if (!this.isReady()) {
+        const ok = await this.init()
+        if (!ok || !this.isReady()) return false
+      }
+      const dims = getExternalSourceDimensions(source)
+      if (!dims) return false
+      const bounds = computeSubtitleStripBounds(dims.width, dims.height)
+      if (!bounds) return false
+      if (!this.ensureStripTexture(bounds.sw, bounds.sh)) return false
+      if (!this.copyStripToGpuTexture(source, bounds)) return false
+
+      const device = this.device!
+      this.uniformView.setUint32(0, bounds.sw, true)
+      this.uniformView.setUint32(4, bounds.sh, true)
+      this.uniformView.setFloat32(8, this.pixelDeltaThreshold, true)
+      this.uniformView.setUint32(12, 0, true)
+      this.uniformView.setUint32(16, 0, true)
+      device.queue.writeBuffer(this.uniformBuf!, 0, this.uniformScratch)
+
+      const encoder = device.createCommandEncoder()
+      const pass = encoder.beginComputePass()
+      pass.setPipeline(this.pipeline!)
+      pass.setBindGroup(0, this.bindGroup!)
+      pass.dispatchWorkgroups(1, 1, 1)
+      pass.end()
+      encoder.copyBufferToBuffer(
+        this.curLumaBuf!,
+        0,
+        this.lastLumaBuf!,
+        0,
+        SUBTITLE_SAMPLE_COUNT * 4
+      )
+      device.queue.submit([encoder.finish()])
+
+      this.hasLast = true
+      this.lastCaptureTimeMs = nowMs
+      this.hasPending = false
+      this.pendingSinceMs = 0
+      return true
+    } catch {
+      return false
+    } finally {
+      this.busy = false
+    }
+  }
+
   public async evaluateFrameWithStats(
     source: ExternalFrameSource,
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
@@ -759,18 +820,18 @@ export class WebGpuSubtitleDetector {
     if (this.destroyed || this.deviceLost) return null
     if (this.busy) return null
 
-    if (!this.isReady()) {
-      const ok = await this.init()
-      if (!ok || !this.isReady()) return null
-    }
-
-    const dims = getExternalSourceDimensions(source)
-    if (!dims) return null
-    const bounds = computeSubtitleStripBounds(dims.width, dims.height)
-    if (!bounds) return null
-
     this.busy = true
     try {
+      if (!this.isReady()) {
+        const ok = await this.init()
+        if (!ok || !this.isReady()) return null
+      }
+
+      const dims = getExternalSourceDimensions(source)
+      if (!dims) return null
+      const bounds = computeSubtitleStripBounds(dims.width, dims.height)
+      if (!bounds) return null
+
       if (!this.ensureStripTexture(bounds.sw, bounds.sh)) return null
       if (!this.copyStripToGpuTexture(source, bounds)) return null
 
@@ -911,6 +972,11 @@ export class WebGpuSubtitleDetector {
 
     for (const b of buffers) {
       if (b) {
+        try {
+          b.unmap()
+        } catch {
+          // ignore if not mapped
+        }
         try {
           b.destroy()
         } catch {
@@ -1139,6 +1205,20 @@ export class AdaptiveSubtitleChangeDetector {
     this.cpuDetector.reset()
   }
 
+  public async seedCapturedVideo(
+    video: HTMLVideoElement,
+    nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
+  ): Promise<void> {
+    if (this.destroyed) return
+    const luma = this.cpuSampler.sample(video)
+    if (luma) {
+      this.cpuDetector.seedCapturedFrame(luma, nowMs)
+    }
+    if (!this.gpuDetector.isUnavailableOrLost() && !this.gpuDetector.isBusy()) {
+      await this.gpuDetector.seedCapturedFrame(video, nowMs)
+    }
+  }
+
   public async evaluateVideo(
     video: HTMLVideoElement,
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
@@ -1146,10 +1226,17 @@ export class AdaptiveSubtitleChangeDetector {
     if (this.destroyed) return "idle"
 
     if (!this.gpuDetector.isUnavailableOrLost()) {
+      if (this.gpuDetector.isBusy()) {
+        return "idle"
+      }
       const gpuDecision = await this.gpuDetector.evaluateFrame(video, nowMs)
       if (gpuDecision !== null) {
         this.activeBackend = "webgpu"
         return gpuDecision
+      }
+      // If source simply isn't ready yet (`readyState < 2` / `0x0`), stay idle without downgrading backend
+      if (!getExternalSourceDimensions(video)) {
+        return "idle"
       }
     }
 
@@ -1169,6 +1256,7 @@ export class AdaptiveSubtitleChangeDetector {
 }
 
 export interface VideoFrameDriverHandle {
+  readonly video: HTMLVideoElement
   stop: () => void
   isActive: () => boolean
 }
@@ -1247,7 +1335,7 @@ export function startVideoFrameCadence(
 
   const armForPlayback = () => {
     if (!active) return
-    if (video.paused || video.ended) {
+    if (video.paused || video.ended || video.playbackRate === 0) {
       clearScheduled()
       return
     }
@@ -1257,7 +1345,7 @@ export function startVideoFrameCadence(
       }
     } else if (fallbackTimer === null) {
       fallbackTimer = globalThis.setInterval(() => {
-        if (!active || video.paused || video.ended) {
+        if (!active || video.paused || video.ended || video.playbackRate === 0) {
           clearScheduled()
           return
         }
@@ -1273,16 +1361,31 @@ export function startVideoFrameCadence(
 
   const onPlay = () => armForPlayback()
   const onPauseOrEnd = () => clearScheduled()
+  const onSeeking = () => {
+    lastMediaTime = -1
+  }
+  const onSeeked = () => {
+    lastMediaTime = -1
+    lastTickNow = -Infinity
+    armForPlayback()
+  }
+  const onRateChange = () => {
+    armForPlayback()
+  }
 
   video.addEventListener("play", onPlay)
   video.addEventListener("playing", onPlay)
   video.addEventListener("pause", onPauseOrEnd)
   video.addEventListener("ended", onPauseOrEnd)
   video.addEventListener("emptied", onPauseOrEnd)
+  video.addEventListener("seeking", onSeeking)
+  video.addEventListener("seeked", onSeeked)
+  video.addEventListener("ratechange", onRateChange)
 
   armForPlayback()
 
   return {
+    video,
     stop() {
       if (!active) return
       active = false
@@ -1292,6 +1395,9 @@ export function startVideoFrameCadence(
       video.removeEventListener("pause", onPauseOrEnd)
       video.removeEventListener("ended", onPauseOrEnd)
       video.removeEventListener("emptied", onPauseOrEnd)
+      video.removeEventListener("seeking", onSeeking)
+      video.removeEventListener("seeked", onSeeked)
+      video.removeEventListener("ratechange", onRateChange)
     },
     isActive() {
       return active

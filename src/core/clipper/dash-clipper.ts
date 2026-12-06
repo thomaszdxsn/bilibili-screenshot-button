@@ -18,7 +18,7 @@ import type {
 
 export const CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MiB per Range slice (under 4 MiB server cap)
 export const DEFAULT_RANGE_CONCURRENCY = 4
-const FALLBACK_HEADER_PROBE_END = 65535
+export const FALLBACK_HEADER_PROBE_END = 65535
 const FETCH_RANGE_TIMEOUT_MS = 45_000
 const TRANSIENT_RETRY_BACKOFF_MS = 120
 
@@ -701,7 +701,7 @@ export async function fetchStreamRangeChunked(
   })
 }
 
-async function fetchInitAndSidx(
+export async function fetchInitAndSidx(
   session: RangeFetchSessionLike,
   stream: DashStreamInfo,
   mirrorSelector: StreamMirrorSelector,

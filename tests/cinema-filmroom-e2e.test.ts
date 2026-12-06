@@ -444,10 +444,12 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
   const microMenuCount = shadow.querySelectorAll(".bs-menu-item").length;
   priv.closeMicroMenu(false);
 
-  // 4) Open Capture Mode panel with NO CC -> static message + auto-CC button disabled
+  // 4) Open Capture Mode panel with NO CC -> static message + auto-capture button enabled for on-screen subtitle fallback (zero tech jargon!)
   (shadow.querySelector('[data-role="stitch-capture-mode-btn"]') as HTMLButtonElement).click();
   const noCcEmptyText = shadow.querySelector('[data-role="recent-cc-empty"]')?.textContent || "";
-  const noCcAutoDisabled = (shadow.querySelector('[data-role="auto-cc-toggle-btn"]') as HTMLButtonElement).disabled;
+  const noCcAutoBtn = shadow.querySelector('[data-role="auto-cc-toggle-btn"]') as HTMLButtonElement;
+  const noCcAutoDisabled = noCcAutoBtn.disabled;
+  const noCcAutoCardText = noCcAutoBtn.textContent || "";
 
   // 5) Silent auto-round-trip back-capture (5s earlier from 42.0 -> 37.0 -> auto-returns to 42.0 & resumes playing!)
   await priv.stitchController.retroCaptureAt(37.0);
@@ -537,6 +539,7 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     stitchMenuKbd,
     noCcEmptyText,
     noCcAutoDisabled,
+    noCcAutoCardText,
     afterRetroTime,
     afterRetroPaused,
     afterRetroCount,
@@ -609,7 +612,9 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     expect(res.stitchMenuKbd).toBe("")
 
     expect(res.noCcEmptyText).toContain("尚未读到播放器字幕")
-    expect(res.noCcAutoDisabled).toBe(true)
+    expect(res.noCcAutoDisabled).toBe(false)
+    expect(res.noCcAutoCardText).toContain("自动按画面字幕截图")
+    expect(res.noCcAutoCardText).not.toMatch(/WebGPU|WGSL|MAD|Shader|rVFC|CPU/i)
 
     expect(res.afterRetroTime).toBe(42)
     expect(res.afterRetroPaused).toBe(false)

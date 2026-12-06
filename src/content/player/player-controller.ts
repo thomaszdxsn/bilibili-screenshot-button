@@ -685,9 +685,26 @@ export class BiliShotPlayerController {
     const controlRight = this.splitWrapEl.parentElement
     const videoParent = this.boundVideoEl.parentElement
     for (let i = 0; i < records.length; i++) {
-      const target = records[i].target
+      const rec = records[i]
+      const target = rec.target
       if (target === controlRight || target === videoParent) {
         return true
+      }
+      const added = rec.addedNodes
+      for (let j = 0; j < added.length; j++) {
+        const node = added[j]
+        if (node && node.nodeType === 1) {
+          const el = node as Element
+          if (
+            el.tagName === "VIDEO" ||
+            el.id === "bilibili-player" ||
+            el.classList?.contains("bpx-player-control-bottom-right") ||
+            el.classList?.contains("bpx-player-video-wrap") ||
+            el.querySelector?.("video, .bpx-player-control-bottom-right")
+          ) {
+            return true
+          }
+        }
       }
     }
     return false

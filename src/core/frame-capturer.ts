@@ -203,6 +203,17 @@ interface WorkerEncodeHandle {
 
 let cachedWorkerPromise: Promise<WorkerEncodeHandle | null> | null = null
 let workerPermanentlyDisabled = false
+let workerSourceOverrideForTests: string | null = null
+
+/**
+ * Test-only hook to reset cached encode worker state or inject custom worker script behavior
+ * (e.g., PING timeout, post-PONG ENCODE error, or mid-encode runtime crash).
+ */
+export function __resetEncodeWorkerForTests(customWorkerSource: string | null = null): void {
+  cachedWorkerPromise = null
+  workerPermanentlyDisabled = false
+  workerSourceOverrideForTests = customWorkerSource
+}
 
 function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
   if (workerPermanentlyDisabled) return Promise.resolve(null)
@@ -259,7 +270,9 @@ function getVerifiedEncodeWorker(): Promise<WorkerEncodeHandle | null> {
 
     try {
       blobUrl = URL.createObjectURL(
-        new Blob([ENCODE_WORKER_SOURCE], { type: "application/javascript" })
+        new Blob([workerSourceOverrideForTests ?? ENCODE_WORKER_SOURCE], {
+          type: "application/javascript"
+        })
       )
       worker = new Worker(blobUrl)
     } catch {
@@ -518,20 +531,64 @@ export function captureVideoFrameSnapshot(
             }
             return blob
           } catch {
-            // If postMessage failed before transfer, bmp may still be alive; fall through if retained copy exists
+            // `bmp` may have been transferred/detached by `postMessage(..., [bmp])` when
+            // `retainBitmap` is false, OR may still be live if `postMessage` threw synchronously.
+            try {
+              bmp.close()
+            } catch {
+              // ignore detached ImageBitmap
+            }
+
             if (resolvedRetainedBitmap) {
               const oc = new OffscreenCanvas(width, height)
               const octx = oc.getContext("2d")
-              if (octx) {
-                octx.drawImage(resolvedRetainedBitmap, 0, 0, width, height)
-                if (subtitleToBurn) {
-                  drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
+              try {
+                if (octx) {
+                  octx.drawImage(resolvedRetainedBitmap, 0, 0, width, height)
+                  if (subtitleToBurn) {
+                    drawSubtitleOverlay(octx, width, height, subtitleToBurn, subtitleStyle)
+                  }
+                  const blob = await canvasToBlob(oc, format, jpegQualityPct)
+                  if (disposed && resolvedRetainedBitmap) {
+                    try {
+                      resolvedRetainedBitmap.close()
+                    } catch {
+                      // ignore
+                    }
+                    resolvedRetainedBitmap = null
+                  }
+                  return blob
                 }
-                const blob = await canvasToBlob(oc, format, jpegQualityPct)
+              } finally {
                 oc.width = 0
                 oc.height = 0
-                return blob
               }
+            }
+
+            // `bmp` is detached (`retainBitmap: false` or clone unavailable): safely recapture
+            // directly from `video` on a fresh canvas and release backing memory in `finally`.
+            const fallback = captureVideoFrame(video, {
+              overlaySubtitle: Boolean(subtitleToBurn),
+              subtitleStyle,
+              subtitleRoot
+            })
+            try {
+              if (options.retainBitmap && !disposed && !resolvedRetainedBitmap) {
+                const cloned = await createImageBitmap(fallback.canvas).catch(() => null)
+                if (disposed && cloned) {
+                  try {
+                    cloned.close()
+                  } catch {
+                    // ignore
+                  }
+                } else {
+                  resolvedRetainedBitmap = cloned
+                }
+              }
+              return await canvasToBlob(fallback.canvas, format, jpegQualityPct)
+            } finally {
+              fallback.canvas.width = 0
+              fallback.canvas.height = 0
             }
           }
         }

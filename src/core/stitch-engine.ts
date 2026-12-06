@@ -352,7 +352,11 @@ export class StitchBitmapCache {
   private readonly maxBytes: number
   private readonly entries = new Map<string, CachedBitmapEntry>()
   private readonly inflight = new Map<string, Promise<CachedBitmapEntry | null>>()
+  private readonly frameInvalidationSeq = new Map<string, number>()
   private totalBytes = 0
+  private cacheEpoch = 0
+  private destroyed = false
+  private emptyFallbackCanvas: OffscreenCanvas | HTMLCanvasElement | null = null
 
   // Single-entry pre-burned subtitle canvas cache so 120Hz crop seam drags never re-rasterize text
   private burnedKey = ""
@@ -381,6 +385,27 @@ export class StitchBitmapCache {
     } catch {
       // ignore
     }
+  }
+
+  private getEmptyFallbackSource(): CanvasImageSource {
+    if (this.emptyFallbackCanvas) return this.emptyFallbackCanvas
+    if (typeof OffscreenCanvas !== "undefined") {
+      this.emptyFallbackCanvas = new OffscreenCanvas(1, 1)
+      return this.emptyFallbackCanvas
+    }
+    const c = document.createElement("canvas")
+    c.width = 1
+    c.height = 1
+    this.emptyFallbackCanvas = c
+    return c
+  }
+
+  private bumpFrameInvalidation(frameId: string): void {
+    this.frameInvalidationSeq.set(
+      frameId,
+      (this.frameInvalidationSeq.get(frameId) ?? 0) + 1
+    )
+    this.inflight.delete(frameId)
   }
 
   private clearBurnedScratch(onlyFrameId?: string): void {
@@ -413,6 +438,10 @@ export class StitchBitmapCache {
     height: number
   ): void {
     if (!frameId || !bitmap) return
+    if (this.destroyed) {
+      this.safeCloseBitmap(bitmap)
+      return
+    }
     const byteSize = Math.max(4, Math.floor(width) * Math.floor(height) * 4)
     if (byteSize > this.maxBytes) {
       this.safeCloseBitmap(bitmap)
@@ -434,6 +463,7 @@ export class StitchBitmapCache {
 
   public evict(frameId: string): void {
     this.clearBurnedScratch(frameId)
+    this.bumpFrameInvalidation(frameId)
     const existing = this.entries.get(frameId)
     if (!existing) return
     this.entries.delete(frameId)
@@ -445,6 +475,8 @@ export class StitchBitmapCache {
   }
 
   public clear(): void {
+    this.cacheEpoch++
+    this.frameInvalidationSeq.clear()
     this.clearBurnedScratch()
     for (const entry of this.entries.values()) {
       entry.evicted = true
@@ -457,7 +489,20 @@ export class StitchBitmapCache {
     this.totalBytes = 0
   }
 
+  public destroy(): void {
+    this.destroyed = true
+    this.clear()
+    if (this.emptyFallbackCanvas) {
+      this.emptyFallbackCanvas.width = 0
+      this.emptyFallbackCanvas.height = 0
+      this.emptyFallbackCanvas = null
+    }
+  }
+
   public async acquire(frame: StitchFrame): Promise<DecodedImageHandle> {
+    if (this.destroyed) {
+      return { source: this.getEmptyFallbackSource(), dispose: () => {} }
+    }
     if (typeof createImageBitmap !== "function" || !frame.blob) {
       return decodeFrameBlob(frame)
     }
@@ -489,14 +534,23 @@ export class StitchBitmapCache {
       }
     }
 
+    const startEpoch = this.cacheEpoch
+    const startFrameSeq = this.frameInvalidationSeq.get(frame.id) ?? 0
     let pending = this.inflight.get(frame.id)
     if (!pending) {
       const targetBlob = frame.blob
-      pending = createImageBitmap(targetBlob)
+      const createdPromise = createImageBitmap(targetBlob)
         .then((bmp) => {
-          this.inflight.delete(frame.id)
-          // Drop if frame blob was replaced or cache cleared mid-decode while another entry arrived
-          if (frame.blob !== targetBlob) {
+          if (this.inflight.get(frame.id) === createdPromise) {
+            this.inflight.delete(frame.id)
+          }
+          // Strictly discard and immediately close if clear()/destroy()/evict()/replace occurred mid-decode!
+          if (
+            this.destroyed ||
+            this.cacheEpoch !== startEpoch ||
+            (this.frameInvalidationSeq.get(frame.id) ?? 0) !== startFrameSeq ||
+            frame.blob !== targetBlob
+          ) {
             this.safeCloseBitmap(bmp)
             return null
           }
@@ -518,13 +572,23 @@ export class StitchBitmapCache {
           return created
         })
         .catch((err) => {
-          this.inflight.delete(frame.id)
+          if (this.inflight.get(frame.id) === createdPromise) {
+            this.inflight.delete(frame.id)
+          }
           throw err
         })
+      pending = createdPromise
       this.inflight.set(frame.id, pending)
     }
 
     const resolved = await pending
+    if (
+      this.destroyed ||
+      this.cacheEpoch !== startEpoch ||
+      (this.frameInvalidationSeq.get(frame.id) ?? 0) !== startFrameSeq
+    ) {
+      return { source: this.getEmptyFallbackSource(), dispose: () => {} }
+    }
     if (!resolved || resolved.evicted) {
       return decodeFrameBlob(frame)
     }
