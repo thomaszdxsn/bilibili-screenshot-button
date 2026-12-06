@@ -317,6 +317,10 @@ export class StitchWorkbenchController {
   private capsuleEl: HTMLDivElement | null = null
   private compactBadgeEl: HTMLDivElement | null = null
   private confirmModalEl: HTMLDivElement | null = null
+  private confirmModalOptions: {
+    startNewAfterClear?: boolean
+    returnFocusEl?: HTMLElement | null
+  } | null = null
   private persistentMiniCanvas: HTMLCanvasElement | null = null
   private miniPreviewRunning = false
   private miniPreviewDirty = false
@@ -359,6 +363,9 @@ export class StitchWorkbenchController {
       if (nextStage && prevScrollTop > 0) {
         nextStage.scrollTop = prevScrollTop
       }
+    }
+    if (this.confirmModalEl && this.confirmModalEl.isConnected && this.frames.length > 0) {
+      this.openClearConfirmModal(this.confirmModalOptions ?? {})
     }
   }
 
@@ -1150,9 +1157,31 @@ export class StitchWorkbenchController {
       this.confirmModalEl.remove()
       this.confirmModalEl = null
     }
+    this.confirmModalOptions = null
     if (restoreFocusTo && restoreFocusTo.isConnected) {
       restoreFocusTo.focus({ preventScroll: true })
     }
+  }
+
+  /**
+   * Unified close/clear entry for both collapsed badge and expanded stitch capsule:
+   * - With captured frames: opens the 2-step `openClearConfirmModal` safeguard (with Esc cancel
+   *   returning focus to the trigger and Undo toast on confirm).
+   * - In empty-queue auto-capture waiting state: stops auto-capture and closes immediately.
+   */
+  public requestCloseAndClear(returnFocusEl?: HTMLElement | null): void {
+    if (this.frames.length > 0) {
+      this.openClearConfirmModal({ returnFocusEl })
+      return
+    }
+    this.stopAutoCapture()
+    this.stopCcObserver()
+    this.capturePanelOpen = false
+    this.exportMenuOpen = false
+    this.capsuleVisible = false
+    this.userCollapsed = false
+    this.removeCapsule()
+    this.removeCompactBadge()
   }
 
   /**
@@ -1168,6 +1197,7 @@ export class StitchWorkbenchController {
     const root = this.deps.getOverlayRoot()
     const locale = getUiLocale()
     this.closeConfirmModal()
+    this.confirmModalOptions = options
 
     const count = this.frames.length
     const backdrop = document.createElement("div")
@@ -1946,6 +1976,23 @@ export class StitchWorkbenchController {
       })
       this.compactBadgeEl.appendChild(stopBtn)
     }
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-compact-close-btn"
+    closeBtn.dataset.role = "compact-close-btn"
+    const closeLabel =
+      this.frames.length > 0
+        ? t("关闭并清空长图", "Close and clear stitch", locale)
+        : t("停止并关闭长图条", "Stop and close stitch bar", locale)
+    closeBtn.title = closeLabel
+    closeBtn.setAttribute("aria-label", closeLabel)
+    closeBtn.appendChild(createIconElement("close", 13))
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.requestCloseAndClear(closeBtn)
+    })
+    this.compactBadgeEl.appendChild(closeBtn)
   }
 
   private removeCapsule(): void {
@@ -2546,10 +2593,25 @@ export class StitchWorkbenchController {
       const dot = document.createElement("span")
       dot.className = "bs-dot amber"
       badge.append(dot, document.createTextNode(t("来自上一条视频", "From previous video", locale)))
+      const headRight = document.createElement("div")
+      headRight.className = "bs-cross-head-right"
       const hint = document.createElement("span")
       hint.className = "bs-cross-hint"
       hint.textContent = t("已停止自动 · 防止画面混入", "Auto stopped · frames isolated", locale)
-      head.append(badge, hint)
+      const crossCloseBtn = document.createElement("button")
+      crossCloseBtn.type = "button"
+      crossCloseBtn.className = "bs-compact-close-btn"
+      crossCloseBtn.dataset.role = "stitch-close-btn"
+      const crossCloseLabel = t("关闭并清空长图", "Close and clear stitch", locale)
+      crossCloseBtn.title = crossCloseLabel
+      crossCloseBtn.setAttribute("aria-label", crossCloseLabel)
+      crossCloseBtn.appendChild(createIconElement("close", 13))
+      crossCloseBtn.addEventListener("click", (e) => {
+        e.stopPropagation()
+        this.requestCloseAndClear(crossCloseBtn)
+      })
+      headRight.append(hint, crossCloseBtn)
+      head.append(badge, headRight)
 
       const summaryCard = document.createElement("button")
       summaryCard.type = "button"
@@ -2670,14 +2732,34 @@ export class StitchWorkbenchController {
       this.openWorkbench("stitch-preview-card")
     })
 
+    const topActions = document.createElement("div")
+    topActions.className = "bs-capsule-top-actions"
+
+    const closeBtn = document.createElement("button")
+    closeBtn.type = "button"
+    closeBtn.className = "bs-capsule-close-btn"
+    closeBtn.dataset.role = "stitch-close-btn"
+    const closeLabel =
+      this.frames.length > 0
+        ? t("关闭并清空长图", "Close and clear stitch", locale)
+        : t("停止并关闭长图条", "Stop and close stitch bar", locale)
+    closeBtn.title = closeLabel
+    closeBtn.setAttribute("aria-label", closeLabel)
+    closeBtn.appendChild(createIconElement("close", 13))
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.requestCloseAndClear(closeBtn)
+    })
+
     const collapseBtn = document.createElement("button")
     collapseBtn.type = "button"
     collapseBtn.className = "bs-capsule-collapse-btn"
     collapseBtn.dataset.role = "stitch-collapse-btn"
-    collapseBtn.title = t("隐藏采集条，已加画面不会丢", "Collapse bar; captured frames stay safe", locale)
-    collapseBtn.setAttribute("aria-label", t("收起", "Collapse", locale))
+    const collapseTip = t("收起（保留素材）", "Hide bar (keep frames)", locale)
+    collapseBtn.title = collapseTip
+    collapseBtn.setAttribute("aria-label", collapseTip)
     collapseBtn.append(
-      createIconElement("collapse", 15),
+      createIconElement("collapse", 13),
       document.createTextNode(t("收起", "Hide", locale))
     )
     collapseBtn.addEventListener("click", (e) => {
@@ -2685,7 +2767,8 @@ export class StitchWorkbenchController {
       this.collapseCapsule()
     })
 
-    topRow.append(resultCard, collapseBtn)
+    topActions.append(closeBtn, collapseBtn)
+    topRow.append(resultCard, topActions)
     shell.appendChild(topRow)
 
     // Bottom Main Row: PERMANENTLY FIXED 3 CONTROLS at fixed Y coordinate (ZERO vertical shift when status slots appear!)

@@ -639,21 +639,52 @@ textarea:focus-visible,
   color: var(--bs-amber);
 }
 
-.bs-capsule-collapse-btn {
+.bs-capsule-top-actions {
   flex: 0 0 auto;
-  width: 54px;
-  border-radius: 10px;
+  width: 58px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bs-capsule-close-btn {
+  width: 100%;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid var(--bs-border);
+  background: var(--bs-surface-2);
+  color: var(--bs-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.bs-capsule-close-btn:hover {
+  border-color: var(--bs-crimson-border);
+  background: var(--bs-crimson-soft);
+  color: var(--bs-crimson);
+}
+
+.bs-capsule-collapse-btn {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 28px;
+  border-radius: 8px;
   border: 1px solid var(--bs-border);
   background: var(--bs-surface-2);
   color: var(--bs-text-secondary);
   font-size: 11px;
   font-weight: 500;
-  display: flex;
-  flex-direction: column;
+  padding: 0 4px;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 2px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
@@ -662,8 +693,12 @@ textarea:focus-visible,
   color: var(--bs-text-primary);
 }
 
+.bs-capsule-shell.is-narrow .bs-capsule-top-actions {
+  width: 50px;
+}
+
 .bs-capsule-shell.is-narrow .bs-capsule-collapse-btn {
-  width: 44px;
+  font-size: 10.5px;
 }
 
 /* PERMANENTLY FIXED 3-SLOT MAIN ROW (zero wrap, zero jumping!) */
@@ -762,9 +797,17 @@ textarea:focus-visible,
   height: 38px;
 }
 
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-top-actions {
+  width: 40px;
+}
+
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-collapse-btn {
-  width: 38px;
   font-size: 10px;
+  padding: 0 2px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-collapse-btn .bs-icon-slot {
+  display: none !important;
 }
 
 /* Unique Sakura Split Primary CTA: [Copy | v] */
@@ -1147,17 +1190,25 @@ textarea:focus-visible,
   min-width: 0;
 }
 
-/* Collapsed Stitch Badge (Lossless; supports independent Stop during Auto-Capture) */
+.bs-cross-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Collapsed Stitch Badge (Lossless; supports independent Stop during Auto-Capture & Clear/Close) */
 .bs-stitch-compact-badge {
   position: absolute;
   right: 16px;
   top: 52px;
+  max-width: calc(100% - 20px);
   pointer-events: auto;
   z-index: 85;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 8px 6px 11px;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
   border-radius: 11px;
   border: 1px solid var(--bs-border-float);
   background: var(--bs-surface-float);
@@ -1177,6 +1228,10 @@ textarea:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bs-compact-expand-btn {
@@ -1188,6 +1243,30 @@ textarea:focus-visible,
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.bs-compact-close-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--bs-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.bs-compact-close-btn:hover {
+  border-color: var(--bs-crimson-border);
+  background: var(--bs-crimson-soft);
+  color: var(--bs-crimson);
 }
 
 /* =====================================================================
@@ -2662,6 +2741,11 @@ textarea:focus-visible,
     gap: 5px;
   }
   .bs-stitch-capsule-wrap {
+    right: 8px;
+    top: 46px;
+    max-width: calc(100% - 16px);
+  }
+  .bs-stitch-compact-badge {
     right: 8px;
     top: 46px;
     max-width: calc(100% - 16px);

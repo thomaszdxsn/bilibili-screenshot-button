@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, extname, join, resolve } from "node:path"
@@ -882,8 +882,28 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
     const chromePath = findChromeBinary()
     if (!chromePath) throw new Error("Chrome binary required for E2E test")
 
-    execFileSync("node", ["scripts/build.mjs"], { cwd: ROOT, stdio: "pipe" })
-    const distDir = resolve(ROOT, "build/chrome-mv3-prod")
+    // Build an isolated MV3 bundle inside a temp directory so parallel test files never race on `build/chrome-mv3-prod`!
+    const distDir = mkdtempSync(join(tmpdir(), "bilishot-mv3-i18n-dist-"))
+    cpSync(resolve(ROOT, "src/manifest.json"), join(distDir, "manifest.json"))
+    cpSync(resolve(ROOT, "src/popup/popup.html"), join(distDir, "popup.html"))
+    cpSync(resolve(ROOT, "src/popup/popup.css"), join(distDir, "popup.css"))
+    cpSync(resolve(ROOT, "src/popup/permission.html"), join(distDir, "permission.html"))
+    cpSync(resolve(ROOT, "_locales"), join(distDir, "_locales"), { recursive: true })
+    mkdirSync(join(distDir, "icons"), { recursive: true })
+    cpSync(resolve(ROOT, "assets/icons"), join(distDir, "icons"), { recursive: true })
+    await esbuild.build({
+      entryPoints: {
+        background: resolve(ROOT, "src/background/index.ts"),
+        content: resolve(ROOT, "src/content/index.ts"),
+        popup: resolve(ROOT, "src/popup/popup.ts"),
+        permission: resolve(ROOT, "src/popup/permission.ts"),
+        "theme-init": resolve(ROOT, "src/popup/theme-init.ts")
+      },
+      outdir: distDir,
+      bundle: true,
+      format: "iife",
+      target: "chrome111"
+    })
     const userData = mkdtempSync(join(tmpdir(), "bilishot-mv3-i18n-e2e-"))
     const proc = spawn(
       chromePath,
@@ -1059,6 +1079,309 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
       } catch {
         // ignore
       }
+      try {
+        rmSync(distDir, { recursive: true, force: true })
+      } catch {
+        // ignore
+      }
+    }
+  }, 35_000)
+
+  it("verifies Stitch close/clear button on both expanded capsule and collapsed badge (2-step confirm, Esc focus return, Undo restore, empty-queue auto-close, bilingual & zero-overflow)", async () => {
+    const chromePath = findChromeBinary()
+    if (!chromePath) throw new Error("Chrome binary required for E2E test")
+
+    const bundleResult = await esbuild.build({
+      stdin: {
+        contents: `
+          import { StitchWorkbenchController } from "./src/ui/stitch-drawer/stitch-controller";
+          import { OVERLAY_SHADOW_CSS } from "./src/content/player/overlay-styles";
+          import { setLanguageMode } from "./src/shared/i18n";
+          window.__StitchCloseTest = {
+            StitchWorkbenchController,
+            OVERLAY_SHADOW_CSS,
+            setLanguageMode
+          };
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      write: false,
+      format: "iife",
+      target: "chrome111"
+    })
+    const harnessJs = bundleResult.outputFiles[0].text
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      body { margin: 0; background: #121013; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+      .bpx-player-container { position: relative; width: 960px; height: 540px; margin: 20px auto; background: #1e1e1e; overflow: hidden; }
+    </style></head><body>
+      <div class="bpx-player-container" id="player-box"><video id="v"></video></div>
+      <script>${harnessJs}</script>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const addr = server.address() as { port: number }
+
+    try {
+      const res = await runChromeHarness(
+        chromePath,
+        `http://127.0.0.1:${addr.port}/video/BV1ezkhzKECA/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            enLabels: { capClose: string; capHide: string; badgeClose: string }
+            zhLabels: { capClose: string; capHide: string; badgeClose: string }
+            boundsChecks: Array<{ label: string; scrollW: number; clientW: number; overflowPx: number }>
+            expandedEscCancel: { confirmOpened: boolean; keptFrames: number; focusReturnedToClose: boolean }
+            collapsedCancelKeep: { confirmOpened: boolean; keptFrames: number; badgeStillVisible: boolean; focusReturnedToClose: boolean }
+            collapsedConfirmClearAndUndo: {
+              framesAfterClear: number
+              badgeGone: boolean
+              capsuleGone: boolean
+              undoActionPresent: boolean
+              framesAfterUndo: number
+            }
+            emptyAutoClose: {
+              confirmOpened: boolean
+              autoArmedAfter: boolean
+              badgeGone: boolean
+              capsuleGone: boolean
+            }
+          }>(`(async () => {
+            const { StitchWorkbenchController, OVERLAY_SHADOW_CSS, setLanguageMode } = window.__StitchCloseTest;
+            const playerBox = document.getElementById("player-box");
+            const v = document.getElementById("v");
+            Object.defineProperty(v, "videoWidth", { value: 1280, configurable: true });
+            Object.defineProperty(v, "videoHeight", { value: 720, configurable: true });
+            Object.defineProperty(v, "readyState", { value: 4, configurable: true });
+            Object.defineProperty(v, "duration", { value: 600, configurable: true });
+            Object.defineProperty(v, "currentTime", { value: 30, writable: true, configurable: true });
+            Object.defineProperty(v, "paused", { value: false, writable: true, configurable: true });
+
+            const host = document.createElement("div");
+            host.setAttribute("data-theme", "light");
+            host.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:99;";
+            const shadow = host.attachShadow({ mode: "open" });
+            const styleEl = document.createElement("style");
+            styleEl.textContent = OVERLAY_SHADOW_CSS;
+            shadow.appendChild(styleEl);
+            playerBox.appendChild(host);
+
+            let lastToastOptions = null;
+            const makeCanvas = () => {
+              const c = document.createElement("canvas");
+              c.width = 320;
+              c.height = 180;
+              return c;
+            };
+
+            setLanguageMode("en");
+            const stitch = new StitchWorkbenchController({
+              getVideo: () => v,
+              getOverlayRoot: () => shadow,
+              getSettings: () => ({
+                defaultAction: "save",
+                defaultFormat: "png",
+                jpegQuality: 90,
+                filenameTemplate: "{title}_{time}",
+                shortcutsEnabled: true,
+                includeExternalSubtitle: false,
+                subtitleRenderStyle: "outline",
+                stitchSubtitleHeightPct: 18,
+                stitchBottomOffsetPct: 0,
+                onboardingTipSeen: true,
+                themeMode: "light",
+                languageMode: "en"
+              }),
+              showToast: (_msg, _variant, opts) => {
+                lastToastOptions = opts || null;
+              }
+            });
+
+            stitch.frames = [1, 2, 3].map((i) => ({
+              id: "f_" + i,
+              canvas: makeCanvas(),
+              width: 320,
+              height: 180,
+              timestampSec: 10 * i,
+              isMain: i === 1,
+              hidden: false,
+              subtitleText: "",
+              subtitleEnabled: false,
+              customCrop: null
+            }));
+            stitch.capsuleVisible = true;
+            stitch.sourceVideoKey = "/video/BV1ezkhzKECA/";
+            stitch.renderCapsule();
+
+            const measure = (label, el) => {
+              const r = el.getBoundingClientRect();
+              const pr = playerBox.getBoundingClientRect();
+              let maxChildRight = r.right;
+              for (const btn of el.querySelectorAll("button, .bs-split-cta")) {
+                const br = btn.getBoundingClientRect();
+                if (br.width > 0) maxChildRight = Math.max(maxChildRight, br.right);
+              }
+              return {
+                label,
+                scrollW: el.scrollWidth,
+                clientW: el.clientWidth,
+                overflowPx: Math.round(Math.max(maxChildRight - r.right, r.right - pr.right, pr.left - r.left) * 100) / 100
+              };
+            };
+
+            const boundsChecks = [];
+            for (const w of [960, 390, 295]) {
+              playerBox.style.width = w + "px";
+              stitch.renderCapsule();
+              boundsChecks.push(measure("en-expanded-" + w, shadow.querySelector('[data-role="stitch-capsule-shell"]')));
+            }
+            playerBox.style.width = "960px";
+            stitch.renderCapsule();
+
+            const enCapClose = shadow.querySelector('[data-role="stitch-close-btn"]').getAttribute("aria-label") || "";
+            const enCapHide = shadow.querySelector('[data-role="stitch-collapse-btn"]').getAttribute("aria-label") || "";
+
+            // 1) Expanded close -> confirm modal -> Esc cancels & restores focus to stitch-close-btn
+            const capCloseBtn = shadow.querySelector('[data-role="stitch-close-btn"]');
+            capCloseBtn.click();
+            const backdrop1 = shadow.querySelector('[data-role="clear-confirm-backdrop"]');
+            const expandedConfirmOpened = Boolean(backdrop1);
+            backdrop1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            const expandedEscCancel = {
+              confirmOpened: expandedConfirmOpened,
+              keptFrames: stitch.getFrameCount(),
+              focusReturnedToClose: shadow.activeElement === capCloseBtn
+            };
+
+            // 2) Collapse into badge, check EN & ZH labels + 295px auto+stop+close zero-overflow
+            shadow.querySelector('[data-role="stitch-collapse-btn"]').click();
+            const enBadgeClose = shadow.querySelector('[data-role="compact-close-btn"]').getAttribute("aria-label") || "";
+
+            stitch.autoCaptureArmed = true;
+            for (const w of [960, 295]) {
+              playerBox.style.width = w + "px";
+              stitch.renderCompactBadge();
+              boundsChecks.push(measure("en-badge-auto-" + w, shadow.querySelector('[data-role="stitch-compact-badge"]')));
+            }
+
+            // Switch to Chinese live & verify labels + 295px bounds
+            setLanguageMode("zh");
+            stitch.refreshLocale();
+            const zhBadgeClose = shadow.querySelector('[data-role="compact-close-btn"]').getAttribute("aria-label") || "";
+            boundsChecks.push(measure("zh-badge-auto-295", shadow.querySelector('[data-role="stitch-compact-badge"]')));
+            stitch.autoCaptureArmed = false;
+            playerBox.style.width = "960px";
+            stitch.renderCompactBadge();
+
+            // Check ZH labels on expanded capsule too, then return to badge
+            stitch.openOrStart();
+            const zhCapClose = shadow.querySelector('[data-role="stitch-close-btn"]').getAttribute("aria-label") || "";
+            const zhCapHide = shadow.querySelector('[data-role="stitch-collapse-btn"]').getAttribute("aria-label") || "";
+            shadow.querySelector('[data-role="stitch-collapse-btn"]').click();
+
+            // 3) Collapsed close -> confirm modal -> Keep cancels & preserves frames + badge
+            const badgeCloseBtn = shadow.querySelector('[data-role="compact-close-btn"]');
+            badgeCloseBtn.click();
+            const backdrop2 = shadow.querySelector('[data-role="clear-confirm-backdrop"]');
+            const collapsedConfirmOpened = Boolean(backdrop2);
+            shadow.querySelector('[data-role="confirm-keep-btn"]').click();
+            const collapsedCancelKeep = {
+              confirmOpened: collapsedConfirmOpened,
+              keptFrames: stitch.getFrameCount(),
+              badgeStillVisible: Boolean(shadow.querySelector('[data-role="stitch-compact-badge"]')),
+              focusReturnedToClose: shadow.activeElement === badgeCloseBtn
+            };
+
+            // 4) Collapsed close -> confirm clear -> hides completely + triggers Undo toast -> Undo restores 3 frames
+            lastToastOptions = null;
+            badgeCloseBtn.click();
+            shadow.querySelector('[data-role="confirm-clear-btn"]').click();
+            const framesAfterClear = stitch.getFrameCount();
+            const badgeGone = !shadow.querySelector('[data-role="stitch-compact-badge"]');
+            const capsuleGone = !shadow.querySelector('[data-role="stitch-capsule-shell"]');
+            const undoAction = lastToastOptions?.actions?.[0];
+            if (undoAction) undoAction.onClick();
+            const collapsedConfirmClearAndUndo = {
+              framesAfterClear,
+              badgeGone,
+              capsuleGone,
+              undoActionPresent: Boolean(undoAction),
+              framesAfterUndo: stitch.getFrameCount()
+            };
+
+            // 5) Empty-queue auto-capture waiting state -> close immediately without confirm modal
+            stitch.frames = [];
+            stitch.autoCaptureArmed = true;
+            stitch.userCollapsed = true;
+            stitch.renderCompactBadge();
+            shadow.querySelector('[data-role="compact-close-btn"]').click();
+            const emptyAutoClose = {
+              confirmOpened: Boolean(shadow.querySelector('[data-role="clear-confirm-backdrop"]')),
+              autoArmedAfter: stitch.isAutoCaptureArmed(),
+              badgeGone: !shadow.querySelector('[data-role="stitch-compact-badge"]'),
+              capsuleGone: !shadow.querySelector('[data-role="stitch-capsule-shell"]')
+            };
+
+            stitch.destroy();
+            return {
+              enLabels: { capClose: enCapClose, capHide: enCapHide, badgeClose: enBadgeClose },
+              zhLabels: { capClose: zhCapClose, capHide: zhCapHide, badgeClose: zhBadgeClose },
+              boundsChecks,
+              expandedEscCancel,
+              collapsedCancelKeep,
+              collapsedConfirmClearAndUndo,
+              emptyAutoClose
+            };
+          })()`)
+        }
+      )
+
+      expect(res.enLabels.capClose).toContain("Close and clear")
+      expect(res.enLabels.capHide).toContain("Hide")
+      expect(res.enLabels.capHide).toContain("keep")
+      expect(res.enLabels.badgeClose).toContain("Close and clear")
+      expect(/[\u4e00-\u9fff]/.test(res.enLabels.capClose + res.enLabels.capHide + res.enLabels.badgeClose)).toBe(false)
+
+      expect(res.zhLabels.capClose).toContain("关闭并清空")
+      expect(res.zhLabels.capHide).toContain("收起")
+      expect(res.zhLabels.badgeClose).toContain("关闭并清空")
+
+      for (const b of res.boundsChecks) {
+        expect(b.scrollW, `${b.label} scrollW`).toBeLessThanOrEqual(b.clientW)
+        expect(b.overflowPx, `${b.label} overflow`).toBeLessThanOrEqual(0.5)
+      }
+
+      expect(res.expandedEscCancel).toEqual({
+        confirmOpened: true,
+        keptFrames: 3,
+        focusReturnedToClose: true
+      })
+      expect(res.collapsedCancelKeep).toEqual({
+        confirmOpened: true,
+        keptFrames: 3,
+        badgeStillVisible: true,
+        focusReturnedToClose: true
+      })
+      expect(res.collapsedConfirmClearAndUndo).toEqual({
+        framesAfterClear: 0,
+        badgeGone: true,
+        capsuleGone: true,
+        undoActionPresent: true,
+        framesAfterUndo: 3
+      })
+      expect(res.emptyAutoClose).toEqual({
+        confirmOpened: false,
+        autoArmedAfter: false,
+        badgeGone: true,
+        capsuleGone: true
+      })
+    } finally {
+      server.close()
     }
   }, 35_000)
 })
