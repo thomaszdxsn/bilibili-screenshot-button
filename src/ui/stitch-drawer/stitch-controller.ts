@@ -1,14 +1,14 @@
 import {
   buildStitchFilename,
-  canvasToBlob,
   copyPngPromiseToClipboard,
   downloadBlob,
   formatDisplayTime
 } from "../../core/exporter"
 import {
-  captureVideoFrame,
+  captureVideoFrameSnapshot,
   getVideoMetadata,
-  resolvePlayerSubtitleRoot
+  resolvePlayerSubtitleRoot,
+  type CapturedFrameBlobSnapshot
 } from "../../core/frame-capturer"
 import {
   computeStitchLayout,
@@ -16,14 +16,23 @@ import {
   MAX_STITCH_FRAMES,
   MIN_SUBTITLE_SLICE_PCT,
   renderSingleFrameSliceToCanvas,
-  renderStitchedCanvas,
+  renderStitchedBlob,
+  renderStitchedPreviewIntoCanvas,
   resolveFrameCropRange,
+  StitchBitmapCache,
   type ExportWidthMode,
   type GapStyle,
   type StitchConfig,
-  type StitchFrame
+  type StitchFrame,
+  type StitchLayoutResult
 } from "../../core/stitch-engine"
 import { extractVisibleSubtitle } from "../../core/subtitle-adapter"
+import {
+  AdaptiveSubtitleChangeDetector,
+  startVideoFrameCadence,
+  type AutoCaptureDecision,
+  type VideoFrameDriverHandle
+} from "../../core/subtitle-change-detector"
 import {
   getPlatformKeys,
   getUiLocale,
@@ -50,6 +59,7 @@ export interface StitchControllerDeps {
   ) => void
   dismissProtectedToast?: (protectedId: string) => void
   onExpandPrimaryPanel?: () => boolean | void
+  onOverlayPanelStateChange?: () => void
 }
 
 export interface StitchPreset {
@@ -267,6 +277,13 @@ export class StitchWorkbenchController {
   private editRevision = 0
   private reservedSlots = 0
   private exportInFlight = false
+  private exportGeneration = 0
+  private activeExportAbortCtrl: AbortController | null = null
+  private activeRecaptureTx: {
+    invalidationReason: "none" | "export" | "manual-seek" | "source-change" | "superseded"
+    startedAtExportGen: number
+    abortCtrl: AbortController
+  } | null = null
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -300,18 +317,89 @@ export class StitchWorkbenchController {
   private hasObservedCcThisVideo = false
   private currentVisibleCcText = ""
   private ccPollTimer: number | null = null
+  private ccMutationObserver: MutationObserver | null = null
+  private ccMutationObservedNode: Node | null = null
+  private ccMutationObservedCtrlNode: Node | null = null
+  private ccMutationScheduled = false
+  private ccVideoDriver: VideoFrameDriverHandle | null = null
   private ccBoundVideoEl: HTMLVideoElement | null = null
   private ccBoundVideoKey = ""
 
-  // Real readable CC auto-capture (replaces luma-diff in v1.1!)
+  // Real readable CC auto-capture + automatic WebGPU/CPU visual subtitle fallback + rVFC cadence
   private autoCaptureArmed = false
   private autoCaptureGeneration = 0
   private autoCaptureTimer: number | null = null
+  private autoFrameDriver: VideoFrameDriverHandle | null = null
   private autoCaptureInFlight = false
+  private activeAutoCaptureToken = 0
+  private autoVisualEvalInFlight = false
+  private activeVisualEvalToken = 0
+  private autoVisualEvalGen = 0
+  private autoCcPriorityActive = false
+  private lastCommittedVisualCapture: {
+    frameId: string
+    queueGen: number
+    videoEl: HTMLVideoElement
+    timestampSec: number
+    committedWallMs: number
+  } | null = null
+  private lastCcCaptureVideoTimeSec: number | null = null
+  private lastCcCaptureWallMs = -Infinity
   private autoCaptureBoundVideo: HTMLVideoElement | null = null
   private lastAutoCcText = ""
   private readonly onAutoVideoPlayPauseBound = () => this.handleAutoVideoPlaybackState()
-  private readonly onAutoVideoResetBound = () => this.stopAutoCapture()
+  private readonly onAutoVideoEndedBound = () => this.stopAutoCapture()
+  private readonly onAutoVideoEmptiedBound = () =>
+    this.onSameRouteVideoReplaced(this.deps.getVideo())
+  private hardSubtitleDetector: AdaptiveSubtitleChangeDetector | null = null
+  private clipBarDockInfo: {
+    open: boolean
+    dockEdge: "top" | "bottom" | "external"
+    topPx: number
+    bottomPx: number
+  } = {
+    open: false,
+    dockEdge: "bottom",
+    topPx: 0,
+    bottomPx: 0
+  }
+  private overlayResizeBound = false
+  private readonly onOverlayViewportResizeBound = () => {
+    if (this.destroyed) return
+    if (
+      this.capsuleVisible &&
+      !this.compactMode &&
+      !this.userCollapsed &&
+      this.capsuleEl &&
+      this.capsuleEl.isConnected
+    ) {
+      const active = this.deps.getOverlayRoot().activeElement
+      if (!this.capturePanelOpen && !this.exportMenuOpen && !active) {
+        this.renderCapsule()
+        return
+      }
+      this.syncOverlayPositioning()
+      const shell = this.capsuleEl.querySelector<HTMLDivElement>(
+        '[data-role="stitch-capsule-shell"]'
+      )
+      const addBtn = this.capsuleEl.querySelector<HTMLButtonElement>(
+        '[data-role="stitch-add-btn"]'
+      )
+      const modeBtn = this.capsuleEl.querySelector<HTMLButtonElement>(
+        '[data-role="stitch-capture-mode-btn"]'
+      )
+      const splitCta = this.capsuleEl.querySelector<HTMLDivElement>(".bs-split-cta")
+      if (shell && addBtn && modeBtn && splitCta) {
+        this.ensureCapsuleZeroOverflow(shell, addBtn, modeBtn, splitCta, getUiLocale())
+      }
+      return
+    }
+    this.syncOverlayPositioning()
+  }
+
+  // Bounded RGBA ImageBitmap cache (strict .close() on delete/recapture/clear/destroy)
+  private readonly bitmapCache = new StitchBitmapCache()
+  private sliceRefreshRafId: number | null = null
 
   // Single-flight mini-preview & responsive narrow check
   private capsuleEl: HTMLDivElement | null = null
@@ -374,12 +462,61 @@ export class StitchWorkbenchController {
     return this.frames.length
   }
 
+  public getBitmapCacheStats(): { count: number; bytes: number } {
+    return {
+      count: this.bitmapCache.getCachedCount(),
+      bytes: this.bitmapCache.getTotalBytes()
+    }
+  }
+
+  public async evaluateHardSubtitleFrame(nowMs?: number): Promise<AutoCaptureDecision> {
+    const video = this.deps.getVideo()
+    if (this.destroyed || !video || this.isModalOpen()) return "idle"
+    if (!this.hardSubtitleDetector) {
+      this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+    }
+    return this.hardSubtitleDetector.evaluateVideo(video, nowMs)
+  }
+
   public getEditRevision(): number {
     return this.editRevision
   }
 
   public isModalOpen(): boolean {
     return this.modalOpen || Boolean(this.confirmModalEl)
+  }
+
+  public hasActivePanel(): boolean {
+    return (
+      this.isModalOpen() ||
+      Boolean(
+        this.capsuleVisible &&
+          !this.compactMode &&
+          !this.userCollapsed &&
+          (this.capturePanelOpen || this.exportMenuOpen)
+      )
+    )
+  }
+
+  private cancelActiveRecaptureTx(
+    reason: "source-change" | "superseded" = "source-change"
+  ): void {
+    const rtx = this.activeRecaptureTx
+    if (rtx) {
+      if (rtx.invalidationReason === "none" || rtx.invalidationReason === "export") {
+        rtx.invalidationReason = reason
+      }
+      this.activeRecaptureTx = null
+      rtx.abortCtrl.abort()
+    }
+  }
+
+  private preemptRecaptureForExport(): void {
+    const rtx = this.activeRecaptureTx
+    if (rtx && rtx.invalidationReason === "none") {
+      rtx.invalidationReason = "export"
+      rtx.abortCtrl.abort()
+    }
   }
 
   public hasFrames(): boolean {
@@ -551,9 +688,10 @@ export class StitchWorkbenchController {
     }
     this.ccBoundVideoEl = video
     this.ccBoundVideoKey = currentVideoKey
+    this.ensureCcMutationScope(video)
 
     const subtitleRoot = resolvePlayerSubtitleRoot(video)
-    const txt = extractVisibleSubtitle(subtitleRoot).trim()
+    const txt = this.extractEffectiveCcText(subtitleRoot, video)
     this.currentVisibleCcText = txt
     if (!txt) {
       // Blank gap resets lastVisibleCcLine so a repeated sentence appearing later can re-enter recent CC history
@@ -578,12 +716,115 @@ export class StitchWorkbenchController {
     }
   }
 
+  private resolveNarrowSubtitleObserveNode(video: HTMLVideoElement): Node | null {
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const narrow =
+      subtitleRoot instanceof Element
+        ? subtitleRoot.querySelector(
+            ".bpx-player-subtitle-wrap, .bili-subtitle-x-subtitle-panel"
+          )
+        : typeof document !== "undefined"
+          ? document.querySelector(
+              ".bpx-player-subtitle-wrap, .bili-subtitle-x-subtitle-panel"
+            )
+          : null
+    if (narrow) return narrow
+    return subtitleRoot instanceof Element ? subtitleRoot : null
+  }
+
+  private resolveSubtitleCtrlObserveNode(video: HTMLVideoElement): Node | null {
+    const playerContainer =
+      video.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+      resolvePlayerSubtitleRoot(video)
+    const scope: ParentNode =
+      playerContainer instanceof Element
+        ? playerContainer
+        : typeof document !== "undefined"
+          ? document
+          : (playerContainer as ParentNode)
+    if (!scope || typeof scope.querySelector !== "function") return null
+    return (
+      scope.querySelector(
+        ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
+      ) ?? null
+    )
+  }
+
+  private ensureCcMutationScope(video: HTMLVideoElement): void {
+    if (typeof MutationObserver !== "function") return
+    const targetNode = this.resolveNarrowSubtitleObserveNode(video)
+    const ctrlNode = this.resolveSubtitleCtrlObserveNode(video)
+    if (!targetNode && !ctrlNode) return
+    if (
+      this.ccMutationObserver &&
+      this.ccMutationObservedNode === targetNode &&
+      this.ccMutationObservedCtrlNode === ctrlNode
+    ) {
+      return
+    }
+    this.ccMutationObserver?.disconnect()
+    this.ccMutationObservedNode = targetNode
+    this.ccMutationObservedCtrlNode = ctrlNode
+    this.ccMutationObserver = new MutationObserver(() => {
+      if (this.destroyed || this.ccMutationScheduled) return
+      this.ccMutationScheduled = true
+      queueMicrotask(() => {
+        this.ccMutationScheduled = false
+        if (this.destroyed) return
+        this.pollVisibleCcSubtitle()
+        if (this.autoCaptureArmed) {
+          this.pollAutoCcTick()
+        }
+      })
+    })
+    const observeOpts: MutationObserverInit = {
+      childList: true,
+      characterData: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden", "aria-checked", "aria-pressed", "data-lan"]
+    }
+    if (targetNode) {
+      this.ccMutationObserver.observe(targetNode, observeOpts)
+    }
+    if (ctrlNode && ctrlNode !== targetNode) {
+      this.ccMutationObserver.observe(ctrlNode, observeOpts)
+    }
+  }
+
   private startCcObserver(): void {
     this.pollVisibleCcSubtitle()
-    if (this.ccPollTimer !== null) return
-    this.ccPollTimer = window.setInterval(() => {
-      this.pollVisibleCcSubtitle()
-    }, 350)
+    const video = this.deps.getVideo()
+    if (!video) return
+
+    this.ensureCcMutationScope(video)
+
+    // Bind rVFC cadence (0 wakeups/sec when paused!) and rebind whenever <video> instance changes
+    if (
+      !this.ccVideoDriver ||
+      !this.ccVideoDriver.isActive() ||
+      this.ccVideoDriver.video !== video
+    ) {
+      this.ccVideoDriver?.stop()
+      this.ccVideoDriver = startVideoFrameCadence(
+        video,
+        () => {
+          this.pollVisibleCcSubtitle()
+        },
+        { minIntervalMs: 320 }
+      )
+    }
+
+    // Fallback interval ONLY when neither MutationObserver nor rVFC exists in the environment
+    const hasRvfc =
+      typeof (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
+        .requestVideoFrameCallback === "function"
+    if (!this.ccMutationObserver && !hasRvfc && this.ccPollTimer === null && !video.paused) {
+      this.ccPollTimer = window.setInterval(() => {
+        if (video.paused || video.ended) return
+        this.pollVisibleCcSubtitle()
+      }, 350)
+    }
   }
 
   private stopCcObserver(): void {
@@ -591,6 +832,17 @@ export class StitchWorkbenchController {
       window.clearInterval(this.ccPollTimer)
       this.ccPollTimer = null
     }
+    if (this.ccVideoDriver) {
+      this.ccVideoDriver.stop()
+      this.ccVideoDriver = null
+    }
+    if (this.ccMutationObserver) {
+      this.ccMutationObserver.disconnect()
+      this.ccMutationObserver = null
+    }
+    this.ccMutationObservedNode = null
+    this.ccMutationObservedCtrlNode = null
+    this.ccMutationScheduled = false
   }
 
   private disposeUndoClearedSnapshot(): void {
@@ -655,6 +907,7 @@ export class StitchWorkbenchController {
     options: {
       silent?: boolean
       expectedAutoGen?: number
+      visualAutoCapture?: boolean
       insertChronologically?: boolean
       retroTx?: RetroCaptureTransaction
     } = {}
@@ -735,10 +988,15 @@ export class StitchWorkbenchController {
     const preSrc = video.currentSrc || video.src || ""
     this.reservedSlots++
     let createdUrl: string | null = null
+    let snap: CapturedFrameBlobSnapshot | null = null
+    let bitmapCommitted = false
 
     try {
-      const captured = captureVideoFrame(video, { overlaySubtitle: false })
-      const blob = await canvasToBlob(captured.canvas, "png")
+      snap = captureVideoFrameSnapshot(video, "png", 92, {
+        overlaySubtitle: false,
+        retainBitmap: true
+      })
+      const blob = await snap.blobPromise
 
       // P1-A: Atomic commit validation after async PNG encoding — drop late frame if cancelled, destroyed, or source changed!
       if (this.destroyed) return false
@@ -764,7 +1022,13 @@ export class StitchWorkbenchController {
       }
       if (this.frames.length >= MAX_STITCH_FRAMES) return false
 
-      if (captured.detectedSubtitle.trim()) {
+      const captureSubRoot = resolvePlayerSubtitleRoot(video)
+      const effectiveDetectedSubtitle =
+        this.getExplicitPlayerCcControlState(captureSubRoot, video) === "off"
+          ? ""
+          : snap.detectedSubtitle
+
+      if (effectiveDetectedSubtitle.trim()) {
         this.hasObservedCcThisVideo = true
       }
 
@@ -777,18 +1041,18 @@ export class StitchWorkbenchController {
         this.sourceVideoKey = meta.videoKey
         this.sourceTitle = meta.title
         this.sourceUpName = meta.upName
-        this.updateAttributionDefault(captured.currentTimeSec)
+        this.updateAttributionDefault(snap.currentTimeSec)
       }
 
       const frame: StitchFrame = {
         id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         blob,
         objectUrl: createdUrl,
-        width: captured.width,
-        height: captured.height,
-        timestampSec: captured.currentTimeSec,
-        subtitleText: captured.detectedSubtitle,
-        subtitleEnabled: captured.detectedSubtitle.length > 0,
+        width: snap.width,
+        height: snap.height,
+        timestampSec: snap.currentTimeSec,
+        subtitleText: effectiveDetectedSubtitle,
+        subtitleEnabled: effectiveDetectedSubtitle.length > 0,
         isMain: this.frames.length === 0,
         hidden: false,
         customCrop: null
@@ -813,6 +1077,23 @@ export class StitchWorkbenchController {
         this.frames.push(frame)
       }
       createdUrl = null
+
+      if (options.visualAutoCapture) {
+        this.lastCommittedVisualCapture = {
+          frameId: frame.id,
+          queueGen: gen,
+          videoEl: video,
+          timestampSec: snap.currentTimeSec,
+          committedWallMs:
+            typeof performance !== "undefined" ? performance.now() : Date.now()
+        }
+      }
+
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
+      if (retainedBmp) {
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
+      }
 
       this.disposeUndoClearedSnapshot()
       // P1-2: Queue structure changed -> invalidate any stale pre-capture workbench edit undo snapshot!
@@ -862,7 +1143,7 @@ export class StitchWorkbenchController {
             "success"
           )
         } else {
-          const subHint = captured.detectedSubtitle
+          const subHint = effectiveDetectedSubtitle
             ? t(" · 已带上播放器字幕", " · player subtitle included", locale)
             : ""
           this.deps.showToast(
@@ -884,6 +1165,9 @@ export class StitchWorkbenchController {
       }
       return false
     } finally {
+      if (!bitmapCommitted && snap) {
+        snap.disposeBitmap()
+      }
       this.reservedSlots = Math.max(0, this.reservedSlots - 1)
     }
   }
@@ -1144,6 +1428,7 @@ export class StitchWorkbenchController {
     this.stopAutoCapture()
     this.modalOpen = true
     this.renderModal()
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   private detachModalKeydownGuard(): void {
@@ -1213,6 +1498,7 @@ export class StitchWorkbenchController {
       )
       target?.focus({ preventScroll: true })
     }
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   /**
@@ -1247,6 +1533,8 @@ export class StitchWorkbenchController {
     returnFocusRole?: string | null
   } = {}): void {
     if (this.frames.length === 0) return
+    this.autoVisualEvalGen++
+    this.hardSubtitleDetector?.clearPending()
     const root = this.deps.getOverlayRoot()
     const locale = getUiLocale()
     const returnFocusRole = options.returnFocusRole ?? options.returnFocusEl?.dataset.role ?? null
@@ -1372,6 +1660,7 @@ export class StitchWorkbenchController {
     }
     this.modalReturnFocusEl = null
     this.modalReturnFocusRole = null
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   public closeWorkbench(): void {
@@ -1416,23 +1705,33 @@ export class StitchWorkbenchController {
     }
     this.modalReturnFocusEl = null
     this.modalReturnFocusRole = null
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   public clearQueue(options: { allowUndo?: boolean; silent?: boolean } = {}): void {
     const locale = getUiLocale()
     const clearedCount = this.frames.length
     const hadFrames = clearedCount > 0
+    if (this.activeExportAbortCtrl) {
+      this.activeExportAbortCtrl.abort()
+      this.activeExportAbortCtrl = null
+      this.exportInFlight = false
+    }
     this.closeConfirmModal()
     this.cancelActiveRetroTx()
+    this.cancelActiveRecaptureTx()
     this.queueGeneration++
     const clearedAtGen = this.queueGeneration
     this.editRevision++
     this.stopAutoCapture()
     this.stopCcObserver()
     this.cancelMiniPreviewTimer()
+    this.cancelScheduledSliceRefresh()
     this.cancelWysiwygRender()
     this.cleanupActivePointer()
     this.detachModalKeydownGuard()
+    this.bitmapCache.clear()
+    this.lastCommittedVisualCapture = null
     this.failedReturnTimeSec = null
     this.capturePanelOpen = false
     this.exportMenuOpen = false
@@ -1496,6 +1795,27 @@ export class StitchWorkbenchController {
     }
   }
 
+  private acquireExportSingleFlight(): { gen: number; abortCtrl: AbortController } | null {
+    if (this.destroyed || this.exportInFlight) return null
+    this.exportGeneration++
+    this.exportInFlight = true
+    this.preemptRecaptureForExport()
+    const abortCtrl = new AbortController()
+    this.activeExportAbortCtrl = abortCtrl
+    this.syncExportBusyState()
+    return { gen: this.exportGeneration, abortCtrl }
+  }
+
+  private releaseExportSingleFlight(lease: { gen: number; abortCtrl: AbortController }): void {
+    if (this.activeExportAbortCtrl === lease.abortCtrl) {
+      this.activeExportAbortCtrl = null
+      this.exportInFlight = false
+    } else if (!this.activeExportAbortCtrl && this.exportGeneration === lease.gen) {
+      this.exportInFlight = false
+    }
+    this.syncExportBusyState()
+  }
+
   /**
    * Copies stitched image synchronously inside user gesture.
    * Stops auto-capture FIRST so output reflects exact frames at click moment, never auto-clears!
@@ -1503,29 +1823,90 @@ export class StitchWorkbenchController {
   public copyCurrentStitch(): void {
     const locale = getUiLocale()
     if (this.frames.length === 0) return
-    if (this.exportInFlight) return
+    if (this.exportInFlight || this.destroyed) return
 
     this.exportMenuOpen = false
     if (this.autoCaptureArmed) {
       this.stopAutoCapture()
     }
 
-    this.exportInFlight = true
-    this.syncExportBusyState()
-    const framesSnapshot = [...this.frames]
+    const initialLease = this.acquireExportSingleFlight()
+    if (!initialLease) return
+
+    const framesSnapshot = this.frames.map((f) => ({
+      ...f,
+      customCrop: f.customCrop ? { ...f.customCrop } : null
+    }))
     const configSnapshot = { ...this.config }
 
-    const pngBlobPromise = (async () => {
-      const { canvas, layout } = await renderStitchedCanvas(framesSnapshot, configSnapshot)
+    let resolvedLayout: StitchLayoutResult | null = null
+    let cachedPngBlob: Blob | null = null
+
+    const getAttemptBlob = async (lease: {
+      gen: number
+      abortCtrl: AbortController
+    }): Promise<Blob> => {
+      if (lease.abortCtrl.signal.aborted) {
+        throw new DOMException("Export aborted", "AbortError")
+      }
+      if (cachedPngBlob) {
+        await Promise.resolve()
+        if (lease.abortCtrl.signal.aborted) {
+          throw new DOMException("Export aborted", "AbortError")
+        }
+        return cachedPngBlob
+      }
+      const { blob, layout } = await renderStitchedBlob(
+        framesSnapshot,
+        configSnapshot,
+        "png",
+        92,
+        {
+          bitmapCache: this.bitmapCache,
+          signal: lease.abortCtrl.signal,
+          forExport: true
+        }
+      )
+      if (lease.abortCtrl.signal.aborted) {
+        throw new DOMException("Export aborted", "AbortError")
+      }
+      resolvedLayout = layout
       if (layout.slices.length === 0) {
         throw new Error(t("至少保留一张画面", "Keep at least one visible frame.", locale))
       }
-      return canvasToBlob(canvas, "png")
-    })()
+      cachedPngBlob = blob
+      return blob
+    }
+
+    const notifyExportBusy = () => {
+      if (!this.destroyed) {
+        this.deps.showToast(
+          t(
+            "当前正在导出长图，请稍候再试",
+            "Another stitch export is in progress; please try again shortly.",
+            locale
+          ),
+          "info"
+        )
+      }
+    }
 
     const saveFallback = () => {
-      void pngBlobPromise
+      if (this.destroyed) return
+      const lease = this.acquireExportSingleFlight()
+      if (!lease) {
+        notifyExportBusy()
+        return
+      }
+      void getAttemptBlob(lease)
         .then((blob) => {
+          if (
+            this.destroyed ||
+            lease.abortCtrl.signal.aborted ||
+            this.exportGeneration !== lease.gen
+          ) {
+            return
+          }
           const filename = buildStitchFilename(
             this.sourceTitle || getVideoMetadata().title,
             "png"
@@ -1536,13 +1917,47 @@ export class StitchWorkbenchController {
             "success"
           )
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (
+            lease.abortCtrl.signal.aborted ||
+            (err as { name?: string } | null)?.name === "AbortError"
+          ) {
+            if (!this.destroyed) {
+              this.deps.showToast(
+                t("长图已清空，已取消正在进行的导出", "Stitch cleared; cancelled in-progress export.", locale),
+                "info"
+              )
+            }
+            return
+          }
+          if (!this.destroyed && this.exportGeneration === lease.gen) {
+            const friendly = toFriendlyImageError(err, "stitch", locale)
+            this.deps.showToast(friendly.summary, "error", { detail: friendly.detail })
+          }
+        })
+        .finally(() => {
+          this.releaseExportSingleFlight(lease)
+        })
     }
 
-    const doCopy = () => {
-      void copyPngPromiseToClipboard(pngBlobPromise)
+    const doCopy = (existingLease?: { gen: number; abortCtrl: AbortController }) => {
+      if (this.destroyed) return
+      const lease = existingLease ?? this.acquireExportSingleFlight()
+      if (!lease) {
+        notifyExportBusy()
+        return
+      }
+      const attemptBlobPromise = getAttemptBlob(lease)
+      void copyPngPromiseToClipboard(attemptBlobPromise)
         .then(() => {
-          const layout = computeStitchLayout(framesSnapshot, configSnapshot)
+          if (
+            this.destroyed ||
+            lease.abortCtrl.signal.aborted ||
+            this.exportGeneration !== lease.gen
+          ) {
+            return
+          }
+          const layout = resolvedLayout ?? computeStitchLayout(framesSnapshot, configSnapshot)
           const limitNote = layout.wasScaledForLimit
             ? t("（已等比例缩小至安全高度）", " (scaled proportionally to safe height)", locale)
             : ""
@@ -1552,6 +1967,21 @@ export class StitchWorkbenchController {
           )
         })
         .catch((err) => {
+          if (
+            lease.abortCtrl.signal.aborted ||
+            (err as { name?: string } | null)?.name === "AbortError"
+          ) {
+            if (!this.destroyed) {
+              this.deps.showToast(
+                t("长图已清空，已取消正在进行的复制", "Stitch cleared; cancelled in-progress copy.", locale),
+                "info"
+              )
+            }
+            return
+          }
+          if (this.destroyed || this.exportGeneration !== lease.gen) {
+            return
+          }
           const friendly = toFriendlyImageError(err, "copy", locale)
           this.deps.showToast(friendly.summary, "error", {
             persistent: true,
@@ -1567,35 +1997,53 @@ export class StitchWorkbenchController {
           })
         })
         .finally(() => {
-          this.exportInFlight = false
-          this.syncExportBusyState()
+          this.releaseExportSingleFlight(lease)
         })
     }
 
-    doCopy()
+    doCopy(initialLease)
   }
 
   public async saveCurrentStitch(format: "jpeg" | "png"): Promise<void> {
     const locale = getUiLocale()
-    if (this.frames.length === 0 || this.exportInFlight) return
+    if (this.frames.length === 0 || this.exportInFlight || this.destroyed) return
 
     this.exportMenuOpen = false
     if (this.autoCaptureArmed) {
       this.stopAutoCapture()
     }
 
-    this.exportInFlight = true
-    this.syncExportBusyState()
-    const framesSnapshot = [...this.frames]
+    const lease = this.acquireExportSingleFlight()
+    if (!lease) return
+    const framesSnapshot = this.frames.map((f) => ({
+      ...f,
+      customCrop: f.customCrop ? { ...f.customCrop } : null
+    }))
     const configSnapshot = { ...this.config }
 
     try {
-      const { canvas, layout } = await renderStitchedCanvas(framesSnapshot, configSnapshot)
+      const { blob, layout } = await renderStitchedBlob(
+        framesSnapshot,
+        configSnapshot,
+        format,
+        92,
+        {
+          bitmapCache: this.bitmapCache,
+          signal: lease.abortCtrl.signal,
+          forExport: true
+        }
+      )
+      if (
+        this.destroyed ||
+        lease.abortCtrl.signal.aborted ||
+        this.exportGeneration !== lease.gen
+      ) {
+        return
+      }
       if (layout.slices.length === 0) {
         this.deps.showToast(t("至少保留一张画面", "Keep at least one visible frame.", locale), "error")
         return
       }
-      const blob = await canvasToBlob(canvas, format, 92)
       const filename = buildStitchFilename(
         this.sourceTitle || getVideoMetadata().title,
         format
@@ -1613,11 +2061,24 @@ export class StitchWorkbenchController {
         "success"
       )
     } catch (err) {
-      const f = toFriendlyImageError(err, "stitch", locale)
-      this.deps.showToast(f.summary, "error", { detail: f.detail })
+      if (
+        lease.abortCtrl.signal.aborted ||
+        (err as { name?: string } | null)?.name === "AbortError"
+      ) {
+        if (!this.destroyed) {
+          this.deps.showToast(
+            t("长图已清空，已取消正在进行的导出", "Stitch cleared; cancelled in-progress export.", locale),
+            "info"
+          )
+        }
+        return
+      }
+      if (!this.destroyed && this.exportGeneration === lease.gen) {
+        const f = toFriendlyImageError(err, "stitch", locale)
+        this.deps.showToast(f.summary, "error", { detail: f.detail })
+      }
     } finally {
-      this.exportInFlight = false
-      this.syncExportBusyState()
+      this.releaseExportSingleFlight(lease)
     }
   }
 
@@ -1654,11 +2115,22 @@ export class StitchWorkbenchController {
         b.textContent = label
       }
     }
+    if (this.modalEl) {
+      const recaptureBtns = this.modalEl.querySelectorAll<HTMLButtonElement>(
+        '[data-role="slice-recapture-btn"]'
+      )
+      const locked = this.isCrossVideoLocked()
+      for (const rb of Array.from(recaptureBtns)) {
+        rb.disabled = locked || this.exportInFlight
+      }
+    }
   }
 
   public onVideoRouteChanged(newVideoKey: string): void {
     this.cancelActiveRetroTx()
+    this.cancelActiveRecaptureTx()
     this.stopAutoCapture()
+    this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
     this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
@@ -1693,9 +2165,90 @@ export class StitchWorkbenchController {
     }
   }
 
+  public onSameRouteVideoReplaced(newVideo: HTMLVideoElement | null): void {
+    if (this.destroyed) return
+    this.cancelActiveRetroTx()
+    this.failedReturnTimeSec = null
+    this.capturePanelOpen = false
+    if (this.isCrossVideoLocked()) {
+      this.stopAutoCapture()
+      this.stopCcObserver()
+      this.refreshCapsuleOrBadge()
+      return
+    }
+
+    // Bump generations & flight tokens (`R2-P2-3`) so any in-flight evaluation/capture from the old <video> element is dropped cleanly
+    this.autoCaptureGeneration++
+    this.autoVisualEvalGen++
+    this.activeAutoCaptureToken++
+    this.activeVisualEvalToken++
+    this.autoCaptureInFlight = false
+    this.autoVisualEvalInFlight = false
+    this.lastCommittedVisualCapture = null
+
+    if (this.autoCaptureTimer !== null) {
+      window.clearInterval(this.autoCaptureTimer)
+      this.autoCaptureTimer = null
+    }
+    if (this.autoFrameDriver) {
+      this.autoFrameDriver.stop()
+      this.autoFrameDriver = null
+    }
+    if (this.ccVideoDriver) {
+      this.ccVideoDriver.stop()
+      this.ccVideoDriver = null
+    }
+    this.detachAutoCaptureVideoListeners()
+    this.hardSubtitleDetector?.reset()
+    this.lastVisibleCcLine = ""
+    this.currentVisibleCcText = ""
+    this.ccBoundVideoEl = null
+
+    if (this.autoCaptureArmed) {
+      if (newVideo) {
+        this.bindAutoCaptureVideoListeners(newVideo)
+        const subtitleRoot = resolvePlayerSubtitleRoot(newVideo)
+        const visibleNow = this.extractEffectiveCcText(subtitleRoot, newVideo)
+        this.currentVisibleCcText = visibleNow
+        this.autoCcPriorityActive = this.isPlayerCcTrackActive(subtitleRoot, newVideo)
+        const latestFrame = this.frames[this.frames.length - 1]
+        if (this.autoCcPriorityActive) {
+          this.lastAutoCcText =
+            visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow
+              ? visibleNow
+              : ""
+        } else {
+          this.lastAutoCcText = ""
+          if (!this.hardSubtitleDetector) {
+            this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+          }
+          if (
+            latestFrame &&
+            Number.isFinite(newVideo.currentTime) &&
+            Math.abs(newVideo.currentTime - latestFrame.timestampSec) < 0.35
+          ) {
+            void this.hardSubtitleDetector.seedCapturedVideo(newVideo)
+          }
+        }
+        this.startCcObserver()
+        this.ensureAutoFrameDriver(newVideo)
+        if (!newVideo.paused && !newVideo.ended) {
+          this.pollAutoCcTick()
+        }
+      }
+    } else if (this.frames.length > 0 && newVideo) {
+      this.startCcObserver()
+    } else {
+      this.stopCcObserver()
+    }
+
+    this.refreshCapsuleOrBadge()
+  }
+
   public onVideoSourceInvalidated(): void {
     this.cancelActiveRetroTx()
     this.stopAutoCapture()
+    this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
     this.lastVisibleCcLine = ""
     this.hasObservedCcThisVideo = false
@@ -1704,18 +2257,32 @@ export class StitchWorkbenchController {
     this.failedReturnTimeSec = null
     this.ccBoundVideoEl = null
     this.ccBoundVideoKey = ""
+    if (this.frames.length > 0 && !this.isCrossVideoLocked() && this.deps.getVideo()) {
+      this.startCcObserver()
+    } else {
+      this.stopCcObserver()
+    }
     this.refreshCapsuleOrBadge()
   }
 
   public destroy(): void {
     this.destroyed = true
+    if (this.activeExportAbortCtrl) {
+      this.activeExportAbortCtrl.abort()
+      this.activeExportAbortCtrl = null
+      this.exportInFlight = false
+    }
+    this.detachOverlayResizeListener()
     this.cancelActiveRetroTx()
     this.stopCcObserver()
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer)
       this.persistTimer = null
     }
+    this.hardSubtitleDetector?.destroy()
+    this.hardSubtitleDetector = null
     this.clearQueue({ allowUndo: false, silent: true })
+    this.bitmapCache.destroy()
   }
 
   // ---- Real Readable CC Auto-Capture (v1.1: triggered strictly by new player CC text!) ----
@@ -1741,30 +2308,249 @@ export class StitchWorkbenchController {
     if (!this.autoCaptureBoundVideo) return
     this.autoCaptureBoundVideo.removeEventListener("play", this.onAutoVideoPlayPauseBound)
     this.autoCaptureBoundVideo.removeEventListener("pause", this.onAutoVideoPlayPauseBound)
-    this.autoCaptureBoundVideo.removeEventListener("ended", this.onAutoVideoResetBound)
-    this.autoCaptureBoundVideo.removeEventListener("emptied", this.onAutoVideoResetBound)
+    this.autoCaptureBoundVideo.removeEventListener("ended", this.onAutoVideoEndedBound)
+    this.autoCaptureBoundVideo.removeEventListener("emptied", this.onAutoVideoEmptiedBound)
     this.autoCaptureBoundVideo = null
+  }
+
+  private isElementShownInDom(node: Element, stopAt: Document | Element): boolean {
+    if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+      return !(node as HTMLElement).hidden
+    }
+    let cur: Element | null = node
+    while (cur) {
+      if ((cur as HTMLElement).hidden) return false
+      const st = window.getComputedStyle(cur)
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+        return false
+      }
+      if (cur === stopAt) break
+      cur = cur.parentElement
+    }
+    return true
+  }
+
+  /**
+   * Reads explicit Bilibili player `.bpx-player-ctrl-subtitle` switch / active-language state (`R2-P2-8`):
+   * - Gives explicit player control state FIRST priority over subtitle DOM text presence!
+   * - Returns `"off"` immediately when the close-switch is active (even if stale text nodes linger during fade-out).
+   * - Returns `"on"` immediately when a language track or subtitle button is active (even before the first CC line mounts).
+   * - Returns `"unknown"` when player control bar markup is absent (synthetic/standalone environments).
+   */
+  private getExplicitPlayerCcControlState(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): "on" | "off" | "unknown" {
+    const playerContainer =
+      video?.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+      (subtitleRoot instanceof Element
+        ? subtitleRoot.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+          subtitleRoot
+        : typeof document !== "undefined"
+          ? document
+          : subtitleRoot)
+    const queryScope: ParentNode =
+      playerContainer instanceof Element
+        ? playerContainer
+        : subtitleRoot instanceof Element
+          ? subtitleRoot
+          : document
+
+    const closeSwitch = queryScope.querySelector(".bpx-player-ctrl-subtitle-close-switch")
+    if (
+      closeSwitch &&
+      (closeSwitch.classList.contains("bpx-state-active") ||
+        closeSwitch.getAttribute("aria-checked") === "true")
+    ) {
+      return "off"
+    }
+
+    const activeLangItems = queryScope.querySelectorAll(
+      ".bpx-player-ctrl-subtitle-language-item.bpx-state-active"
+    )
+    for (const item of Array.from(activeLangItems)) {
+      const lan = (item.getAttribute("data-lan") || "").trim().toLowerCase()
+      if (lan && lan !== "close" && lan !== "off") {
+        return "on"
+      }
+      if (lan === "close" || lan === "off") {
+        return "off"
+      }
+    }
+
+    if (
+      queryScope.querySelector(".bpx-player-ctrl-subtitle-language-unlogin-content") &&
+      activeLangItems.length === 0
+    ) {
+      return "off"
+    }
+
+    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-on")) {
+      return "on"
+    }
+    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-off")) {
+      return "off"
+    }
+
+    const ctrlBtn = queryScope.querySelector(
+      ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
+    )
+    if (ctrlBtn) {
+      if (
+        ctrlBtn.classList.contains("bpx-state-active") ||
+        ctrlBtn.getAttribute("aria-pressed") === "true" ||
+        ctrlBtn.getAttribute("data-state-subtitle") === "on"
+      ) {
+        return "on"
+      }
+      if (
+        ctrlBtn.getAttribute("aria-pressed") === "false" ||
+        ctrlBtn.getAttribute("data-state-subtitle") === "off"
+      ) {
+        return "off"
+      }
+      const allLangItems = queryScope.querySelectorAll(".bpx-player-ctrl-subtitle-language-item")
+      if (closeSwitch && allLangItems.length > 0 && activeLangItems.length === 0) {
+        return "off"
+      }
+    }
+
+    return "unknown"
+  }
+
+  private extractEffectiveCcText(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): string {
+    if (this.getExplicitPlayerCcControlState(subtitleRoot, video) === "off") {
+      return ""
+    }
+    return extractVisibleSubtitle(subtitleRoot).trim()
+  }
+
+  /**
+   * Reliably determines whether Bilibili's player subtitle (CC) track is currently active (`P1-2` & `R2-P2-8`):
+   * 1. Explicit `.bpx-player-ctrl-subtitle` switch / active-language state ALWAYS wins (`"on"` -> true, `"off"` -> false).
+   * 2. Falls back to visible subtitle text nodes or mounted visible `.bpx-player-subtitle-wrap`
+   *    ONLY when control state is `"unknown"` (e.g. standalone/synthetic test pages without Bilibili control bar).
+   */
+  private isPlayerCcTrackActive(
+    subtitleRoot: Document | Element,
+    video?: HTMLVideoElement | null
+  ): boolean {
+    const explicit = this.getExplicitPlayerCcControlState(subtitleRoot, video)
+    if (explicit === "off") return false
+    if (explicit === "on") return true
+
+    if (extractVisibleSubtitle(subtitleRoot).trim().length > 0) {
+      return true
+    }
+
+    const textNodes = subtitleRoot.querySelectorAll(
+      ".bpx-player-subtitle-panel-text, .bili-subtitle-x-subtitle-panel-text, .bpx-player-subtitle-panel-major-group"
+    )
+    if (textNodes.length > 0) {
+      if (!this.hasObservedReadableCc()) return false
+      for (const node of Array.from(textNodes)) {
+        if (this.isElementShownInDom(node, subtitleRoot)) {
+          return true
+        }
+      }
+      return false
+    }
+
+    if (this.hasObservedReadableCc()) {
+      const wrapNodes = subtitleRoot.querySelectorAll(
+        ".bpx-player-subtitle-wrap, .bili-subtitle-x-subtitle-panel"
+      )
+      for (const wrap of Array.from(wrapNodes)) {
+        if (this.isElementShownInDom(wrap, subtitleRoot)) {
+          return true
+        }
+      }
+    }
+
+    return false
+  }
+
+  private bindAutoCaptureVideoListeners(video: HTMLVideoElement): void {
+    this.detachAutoCaptureVideoListeners()
+    this.autoCaptureBoundVideo = video
+    video.addEventListener("play", this.onAutoVideoPlayPauseBound)
+    video.addEventListener("pause", this.onAutoVideoPlayPauseBound)
+    video.addEventListener("ended", this.onAutoVideoEndedBound, { once: true })
+    video.addEventListener("emptied", this.onAutoVideoEmptiedBound)
+  }
+
+  private rebindAutoCaptureVideoIfSameRoute(video: HTMLVideoElement): boolean {
+    if (this.isCrossVideoLocked()) {
+      this.stopAutoCapture()
+      return false
+    }
+    const curKey = getVideoMetadata().videoKey
+    if (this.sourceVideoKey && curKey && curKey !== this.sourceVideoKey) {
+      this.stopAutoCapture()
+      return false
+    }
+    this.bindAutoCaptureVideoListeners(video)
+    this.hardSubtitleDetector?.reset()
+    this.startCcObserver()
+    this.ensureAutoFrameDriver(video)
+    return true
   }
 
   private handleAutoVideoPlaybackState(): void {
     if (!this.autoCaptureArmed) return
     const video = this.deps.getVideo()
-    if (!video || video !== this.autoCaptureBoundVideo) {
+    if (!video) {
       this.stopAutoCapture()
       return
+    }
+    if (video !== this.autoCaptureBoundVideo) {
+      if (!this.rebindAutoCaptureVideoIfSameRoute(video)) return
     }
     if (video.paused || video.ended) {
       if (this.autoCaptureTimer !== null) {
         window.clearInterval(this.autoCaptureTimer)
         this.autoCaptureTimer = null
       }
-    } else if (this.autoCaptureTimer === null) {
-      this.autoCaptureTimer = window.setInterval(() => {
-        this.pollAutoCcTick()
-      }, 220)
+    } else {
+      this.ensureAutoFrameDriver(video)
     }
     if (!this.confirmModalEl) {
       this.refreshCapsuleOrBadge()
+    }
+  }
+
+  private ensureAutoFrameDriver(video: HTMLVideoElement): void {
+    this.ensureCcMutationScope(video)
+    if (
+      !this.autoFrameDriver ||
+      !this.autoFrameDriver.isActive() ||
+      this.autoFrameDriver.video !== video
+    ) {
+      this.autoFrameDriver?.stop()
+      this.autoFrameDriver = startVideoFrameCadence(
+        video,
+        (nowMs) => {
+          this.pollAutoCcTick(nowMs)
+        },
+        { minIntervalMs: 140 }
+      )
+    }
+    const hasRvfc =
+      typeof (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
+        .requestVideoFrameCallback === "function"
+    // When running visual subtitle fallback without rVFC, we also need frame ticks (MutationObserver only sees DOM!)
+    const needsTimerFallback =
+      !hasRvfc && (!this.ccMutationObserver || !this.autoCcPriorityActive)
+    if (needsTimerFallback && this.autoCaptureTimer === null && !video.paused && !video.ended) {
+      this.autoCaptureTimer = window.setInterval(() => {
+        this.pollAutoCcTick()
+      }, 220)
+    } else if (!needsTimerFallback && this.autoCaptureTimer !== null) {
+      window.clearInterval(this.autoCaptureTimer)
+      this.autoCaptureTimer = null
     }
   }
 
@@ -1797,46 +2583,51 @@ export class StitchWorkbenchController {
       return
     }
 
-    // Refresh CC observation right before checking availability
+    // Refresh CC observation right before checking whether CC priority or visual subtitle fallback starts
     this.pollVisibleCcSubtitle()
-    if (!this.hasObservedReadableCc()) {
-      this.deps.showToast(
-        t(
-          "还没读到播放器字幕；画面里的字可用「+ 截图加入」",
-          "No player subtitles detected yet; use '+ Add frame' for burned-in text.",
-          locale
-        ),
-        "info"
-      )
-      return
-    }
 
     this.autoCaptureGeneration++
+    this.autoVisualEvalGen++
     this.autoCaptureArmed = true
     this.capturePanelOpen = false
-    this.detachAutoCaptureVideoListeners()
-    this.autoCaptureBoundVideo = video
-    video.addEventListener("play", this.onAutoVideoPlayPauseBound)
-    video.addEventListener("pause", this.onAutoVideoPlayPauseBound)
-    video.addEventListener("ended", this.onAutoVideoResetBound, { once: true })
-    video.addEventListener("emptied", this.onAutoVideoResetBound, { once: true })
+    this.lastCommittedVisualCapture = null
+    this.lastCcCaptureVideoTimeSec = null
+    this.lastCcCaptureWallMs = -Infinity
+    this.bindAutoCaptureVideoListeners(video)
 
-    // If the currently visible CC line is already captured in our latest frame, wait for the NEXT line
-    const visibleNow = extractVisibleSubtitle(resolvePlayerSubtitleRoot(video)).trim()
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const visibleNow = this.extractEffectiveCcText(subtitleRoot, video)
     this.currentVisibleCcText = visibleNow
+    const ccAvailable = this.isPlayerCcTrackActive(subtitleRoot, video)
+    this.autoCcPriorityActive = ccAvailable
+
     const latestFrame = this.frames[this.frames.length - 1]
-    if (visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow) {
-      this.lastAutoCcText = visibleNow
+    if (ccAvailable) {
+      // If the currently visible CC line is already captured in our latest frame, wait for the NEXT line
+      if (visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow) {
+        this.lastAutoCcText = visibleNow
+      } else {
+        this.lastAutoCcText = ""
+      }
+      this.hardSubtitleDetector?.reset()
     } else {
       this.lastAutoCcText = ""
+      if (!this.hardSubtitleDetector) {
+        this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+      }
+      this.hardSubtitleDetector.reset()
+      if (
+        latestFrame &&
+        Number.isFinite(video.currentTime) &&
+        Math.abs(video.currentTime - latestFrame.timestampSec) < 0.35
+      ) {
+        void this.hardSubtitleDetector.seedCapturedVideo(video)
+      }
     }
 
     this.startCcObserver()
+    this.ensureAutoFrameDriver(video)
     if (!video.paused && !video.ended) {
-      this.autoCaptureTimer = window.setInterval(() => {
-        this.pollAutoCcTick()
-      }, 220)
-      // Immediate evaluation so a fresh visible CC sentence captures right away
       this.pollAutoCcTick()
     }
 
@@ -1848,27 +2639,42 @@ export class StitchWorkbenchController {
 
   public stopAutoCapture(): void {
     this.autoCaptureGeneration++
+    this.autoVisualEvalGen++
+    this.activeAutoCaptureToken++
+    this.activeVisualEvalToken++
     if (this.autoCaptureTimer !== null) {
       window.clearInterval(this.autoCaptureTimer)
       this.autoCaptureTimer = null
     }
+    if (this.autoFrameDriver) {
+      this.autoFrameDriver.stop()
+      this.autoFrameDriver = null
+    }
     this.detachAutoCaptureVideoListeners()
     this.lastAutoCcText = ""
     this.autoCaptureInFlight = false
+    this.autoVisualEvalInFlight = false
+    this.autoCcPriorityActive = false
+    this.hardSubtitleDetector?.reset()
     if (this.autoCaptureArmed) {
       this.autoCaptureArmed = false
       this.refreshCapsuleOrBadge()
     }
   }
 
-  private pollAutoCcTick(): void {
+  private pollAutoCcTick(
+    nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
+  ): void {
     if (!this.autoCaptureArmed || this.autoCaptureInFlight || this.retroInFlight || this.isModalOpen()) {
       return
     }
     const video = this.deps.getVideo()
-    if (!video || video !== this.autoCaptureBoundVideo) {
+    if (!video) {
       this.stopAutoCapture()
       return
+    }
+    if (video !== this.autoCaptureBoundVideo) {
+      if (!this.rebindAutoCaptureVideoIfSameRoute(video)) return
     }
     if (video.paused || video.ended) {
       this.handleAutoVideoPlaybackState()
@@ -1879,40 +2685,195 @@ export class StitchWorkbenchController {
       return
     }
 
-    const txt = extractVisibleSubtitle(resolvePlayerSubtitleRoot(video)).trim()
+    const subtitleRoot = resolvePlayerSubtitleRoot(video)
+    const txt = this.extractEffectiveCcText(subtitleRoot, video)
     const prevWasBlank = this.currentVisibleCcText === ""
+    const prevCcPriority = this.autoCcPriorityActive
     this.currentVisibleCcText = txt
 
-    if (!txt) {
-      // Blank gap resets lastAutoCcText so a repeated sentence appearing later can capture again
-      this.lastAutoCcText = ""
-      if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+    if (txt) {
+      this.hasObservedCcThisVideo = true
+      this.autoCcPriorityActive = true
+      this.autoVisualEvalGen++
+      this.activeVisualEvalToken++
+      this.autoVisualEvalInFlight = false
+      this.hardSubtitleDetector?.reset()
+
+      // Smooth Visual -> CC handoff (P2-4): strictly verify an actually committed visual frame
+      // on the same queueGeneration & <video>, enrich its subtitleText, and enable subtitle burn-in!
+      const vCap = this.lastCommittedVisualCapture
+      if (
+        !prevCcPriority &&
+        vCap !== null &&
+        vCap.queueGen === this.queueGeneration &&
+        vCap.videoEl === video &&
+        Math.abs(video.currentTime - vCap.timestampSec) < 0.45 &&
+        nowMs - vCap.committedWallMs < 1200
+      ) {
+        const committedFrame = this.frames.find((f) => f.id === vCap.frameId)
+        if (committedFrame && !committedFrame.subtitleText.trim()) {
+          this.lastAutoCcText = txt
+          this.lastCommittedVisualCapture = null
+          committedFrame.subtitleText = txt
+          if (!committedFrame.userDisabledSubtitle) {
+            committedFrame.subtitleEnabled = true
+          }
+          this.editRevision++
+          this.requestMiniPreviewRender()
+          this.updateAutoStatusSlotInPlace()
+          return
+        }
+      }
+
+      if (txt === this.lastAutoCcText) {
+        if ((prevWasBlank || !prevCcPriority) && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
+          this.updateAutoStatusSlotInPlace()
+        }
+        return
+      }
+
+      this.lastAutoCcText = txt
+      this.lastCcCaptureVideoTimeSec = video.currentTime
+      this.lastCcCaptureWallMs = nowMs
+      if (!prevCcPriority) {
+        this.updateAutoStatusSlotInPlace()
+      }
+      const autoGen = this.autoCaptureGeneration
+      const captureToken = ++this.activeAutoCaptureToken
+      this.autoCaptureInFlight = true
+      void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
+        if (this.activeAutoCaptureToken === captureToken) {
+          this.autoCaptureInFlight = false
+          if (this.autoCaptureArmed && !this.destroyed) {
+            this.pollAutoCcTick()
+          }
+        }
+      })
+      return
+    }
+
+    // `txt` is empty: check explicit player CC switch first (`R2-P2-8`), covering BOTH:
+    // - CC turned ON with delayed first text mount -> immediately enter CC priority & skip visual diff
+    // - CC turned OFF with delayed last text unmount -> `txt` was already coerced to "" above -> hand back to visual diff!
+    this.lastAutoCcText = ""
+    const ccTrackActiveNow = this.isPlayerCcTrackActive(subtitleRoot, video)
+    if (ccTrackActiveNow) {
+      if (!this.autoCcPriorityActive) {
+        this.autoCcPriorityActive = true
+        this.autoVisualEvalGen++
+        this.activeVisualEvalToken++
+        this.autoVisualEvalInFlight = false
+        this.hardSubtitleDetector?.reset()
+        this.ensureAutoFrameDriver(video)
+        this.updateAutoStatusSlotInPlace()
+        if (this.capturePanelOpen) {
+          this.syncCapturePanelInPlace()
+        }
+      } else if (!prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
         this.updateAutoStatusSlotInPlace()
       }
       return
     }
 
-    this.hasObservedCcThisVideo = true
-    if (txt === this.lastAutoCcText) {
-      if (prevWasBlank && this.capsuleVisible && !this.compactMode && !this.userCollapsed) {
-        this.updateAutoStatusSlotInPlace()
+    if (this.autoCcPriorityActive) {
+      // Player CC was turned off mid-playback -> smoothly hand back to visual subtitle monitoring!
+      this.autoCcPriorityActive = false
+      if (!this.hardSubtitleDetector) {
+        this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
       }
-      return
+      this.hardSubtitleDetector.reset()
+      if (
+        this.lastCcCaptureVideoTimeSec !== null &&
+        Math.abs(video.currentTime - this.lastCcCaptureVideoTimeSec) < 0.8 &&
+        nowMs - this.lastCcCaptureWallMs < 1500
+      ) {
+        void this.hardSubtitleDetector.seedCapturedVideo(video, nowMs)
+      }
+      this.ensureAutoFrameDriver(video)
+      this.updateAutoStatusSlotInPlace()
+      if (this.capturePanelOpen) {
+        this.syncCapturePanelInPlace()
+      }
     }
 
-    this.lastAutoCcText = txt
+    // Visual hard-subtitle frame-diff fallback (WebGPU Compute Shader -> automatic CPU fallback)
+    if (this.autoVisualEvalInFlight) return
+    if (!this.hardSubtitleDetector) {
+      this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
+    }
     const autoGen = this.autoCaptureGeneration
-    this.autoCaptureInFlight = true
-    void this.addCurrentFrame({ silent: true, expectedAutoGen: autoGen }).finally(() => {
-      this.autoCaptureInFlight = false
-    })
+    const visualGen = this.autoVisualEvalGen
+    const evalToken = ++this.activeVisualEvalToken
+    const evalVideo = video
+    this.autoVisualEvalInFlight = true
+
+    void this.hardSubtitleDetector
+      .evaluateVideo(evalVideo, nowMs)
+      .then((decision) => {
+        if (
+          decision !== "capture" ||
+          this.destroyed ||
+          !this.autoCaptureArmed ||
+          autoGen !== this.autoCaptureGeneration ||
+          visualGen !== this.autoVisualEvalGen ||
+          this.activeVisualEvalToken !== evalToken ||
+          this.autoCcPriorityActive ||
+          this.autoCaptureInFlight ||
+          this.retroInFlight ||
+          this.isModalOpen()
+        ) {
+          return
+        }
+        const curVideo = this.deps.getVideo()
+        if (!curVideo || curVideo !== evalVideo || curVideo.paused || curVideo.ended) {
+          return
+        }
+        if (this.frames.length + this.reservedSlots >= MAX_STITCH_FRAMES) {
+          this.stopAutoCapture()
+          return
+        }
+        // Re-verify player CC wasn't turned ON (or mounted) while async GPU readback was in flight
+        const curSubRoot = resolvePlayerSubtitleRoot(curVideo)
+        if (
+          this.isPlayerCcTrackActive(curSubRoot, curVideo) ||
+          this.extractEffectiveCcText(curSubRoot, curVideo).length > 0
+        ) {
+          this.pollAutoCcTick(nowMs)
+          return
+        }
+        const captureToken = ++this.activeAutoCaptureToken
+        this.autoCaptureInFlight = true
+        void this.addCurrentFrame({
+          silent: true,
+          expectedAutoGen: autoGen,
+          visualAutoCapture: true
+        }).finally(() => {
+          if (this.activeAutoCaptureToken === captureToken) {
+            this.autoCaptureInFlight = false
+            if (this.autoCaptureArmed && !this.destroyed) {
+              this.pollAutoCcTick()
+            }
+          }
+        })
+      })
+      .finally(() => {
+        if (this.activeVisualEvalToken === evalToken) {
+          this.autoVisualEvalInFlight = false
+        }
+      })
   }
 
   private updateAutoStatusSlotInPlace(): void {
     if (!this.capsuleEl) return
     const sub = this.capsuleEl.querySelector<HTMLElement>('[data-role="auto-waiting-sub"]')
-    if (sub) {
+    if (!sub) return
+    const locale = getUiLocale()
+    if (this.autoCcPriorityActive) {
+      sub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
       sub.hidden = this.currentVisibleCcText.length > 0
+    } else {
+      sub.textContent = t("正在监测画面字幕变化", "Watching on-screen subtitle changes", locale)
+      sub.hidden = false
     }
   }
 
@@ -1960,10 +2921,135 @@ export class StitchWorkbenchController {
     this.miniPreviewDirty = false
   }
 
+  public onClipBarDockLayoutChanged(info: {
+    open: boolean
+    dockEdge: "top" | "bottom" | "external"
+    topPx: number
+    bottomPx: number
+  }): void {
+    this.clipBarDockInfo = info
+    this.syncOverlayPositioning()
+  }
+
+  private ensureOverlayResizeListener(): void {
+    if (this.overlayResizeBound || typeof window === "undefined") return
+    this.overlayResizeBound = true
+    window.addEventListener("resize", this.onOverlayViewportResizeBound, { passive: true })
+    window.addEventListener("scroll", this.onOverlayViewportResizeBound, {
+      passive: true,
+      capture: true
+    })
+  }
+
+  private detachOverlayResizeListener(): void {
+    if (!this.overlayResizeBound || typeof window === "undefined") return
+    this.overlayResizeBound = false
+    window.removeEventListener("resize", this.onOverlayViewportResizeBound)
+    window.removeEventListener("scroll", this.onOverlayViewportResizeBound, true)
+  }
+
+  private getVisibleClientWidth(): number {
+    const rawW =
+      typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0
+        ? window.innerWidth
+        : 0
+    const docW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    return rawW > 0 && docW > 0 ? Math.min(rawW, docW) : docW || rawW
+  }
+
+  private syncOverlayPositioning(): void {
+    if (!this.capsuleEl && !this.compactBadgeEl) {
+      this.detachOverlayResizeListener()
+      return
+    }
+    this.ensureOverlayResizeListener()
+
+    let cWidth = 0
+    let cHeight = 0
+    let rightOverflowPx = 0
+    let visibleWidth = 0
+    try {
+      const root = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
+      const container = root?.host?.parentElement ?? root?.host ?? null
+      if (container && typeof container.getBoundingClientRect === "function") {
+        const r = container.getBoundingClientRect()
+        cWidth = r.width
+        cHeight = r.height
+        const vw = this.getVisibleClientWidth()
+        if (vw > 0 && r.width > 0) {
+          rightOverflowPx = Math.max(0, Math.ceil(r.right - vw))
+          const visLeft = Math.max(0, r.left)
+          const visRight = Math.min(vw, r.right)
+          visibleWidth = Math.max(160, Math.floor(visRight - visLeft))
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    if (this.capsuleEl && this.capsuleEl.isConnected) {
+      this.capsuleEl.style.right = rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
+      this.capsuleEl.style.maxWidth =
+        rightOverflowPx > 0 && visibleWidth > 0
+          ? `${Math.max(160, visibleWidth - 16)}px`
+          : ""
+    }
+
+    if (this.compactBadgeEl && this.compactBadgeEl.isConnected) {
+      this.compactBadgeEl.style.right =
+        rightOverflowPx > 0 ? `${rightOverflowPx + 8}px` : ""
+      this.compactBadgeEl.style.maxWidth =
+        rightOverflowPx > 0 && visibleWidth > 0
+          ? `${Math.max(150, visibleWidth - 16)}px`
+          : ""
+
+      let customTopPx: number | null = null
+      if (this.clipBarDockInfo.open && this.clipBarDockInfo.dockEdge !== "external") {
+        const badgeH = Math.max(
+          32,
+          Math.ceil(this.compactBadgeEl.getBoundingClientRect?.().height || 34)
+        )
+        const defaultTop = 52
+        const defaultBottom = defaultTop + badgeH
+        const barTop = this.clipBarDockInfo.topPx
+        const barBottom = this.clipBarDockInfo.bottomPx
+        const overlapsVertically = !(
+          defaultBottom <= barTop - 4 || defaultTop >= barBottom + 4
+        )
+        if (overlapsVertically && barBottom > barTop) {
+          const belowTop = barBottom + 8
+          const aboveTop = Math.max(6, barTop - badgeH - 6)
+          if (
+            this.clipBarDockInfo.dockEdge === "top" &&
+            (cHeight <= 0 || belowTop + badgeH <= cHeight - 52)
+          ) {
+            customTopPx = belowTop
+          } else if (barTop >= badgeH + 12) {
+            customTopPx = aboveTop
+          } else {
+            customTopPx = belowTop
+          }
+        }
+      }
+      this.compactBadgeEl.style.top =
+        customTopPx !== null ? `${Math.round(customTopPx)}px` : ""
+      void cWidth
+    }
+  }
+
   private removeCompactBadge(): void {
     if (this.compactBadgeEl) {
       this.compactBadgeEl.remove()
       this.compactBadgeEl = null
+    }
+    if (!this.capsuleEl) {
+      this.detachOverlayResizeListener()
     }
   }
 
@@ -1972,6 +3058,7 @@ export class StitchWorkbenchController {
     const locale = getUiLocale()
     if (this.frames.length === 0 && !this.autoCaptureArmed) {
       this.removeCompactBadge()
+      this.deps.onOverlayPanelStateChange?.()
       return
     }
     if (!this.compactBadgeEl || !this.compactBadgeEl.isConnected) {
@@ -2052,6 +3139,7 @@ export class StitchWorkbenchController {
       this.requestCloseAndClear(closeBtn)
     })
     this.compactBadgeEl.appendChild(closeBtn)
+    this.syncOverlayPositioning()
   }
 
   private removeCapsule(): void {
@@ -2059,6 +3147,9 @@ export class StitchWorkbenchController {
     if (this.capsuleEl) {
       this.capsuleEl.remove()
       this.capsuleEl = null
+    }
+    if (!this.compactBadgeEl) {
+      this.detachOverlayResizeListener()
     }
     if (this.persistentMiniCanvas) {
       this.persistentMiniCanvas.width = 0
@@ -2109,21 +3200,15 @@ export class StitchWorkbenchController {
     try {
       const framesSnapshot = [...this.frames]
       const configSnapshot = { ...this.config }
-      const { canvas } = await renderStitchedCanvas(framesSnapshot, configSnapshot, {
-        maxWidthOverride: 160
-      })
-
       if (this.persistentMiniCanvas && this.persistentMiniCanvas.isConnected) {
-        this.persistentMiniCanvas.width = canvas.width
-        this.persistentMiniCanvas.height = canvas.height
-        const ctx = this.persistentMiniCanvas.getContext("2d")
-        if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height)
-          ctx.drawImage(canvas, 0, 0)
-        }
+        await renderStitchedPreviewIntoCanvas(
+          framesSnapshot,
+          configSnapshot,
+          this.persistentMiniCanvas,
+          160,
+          { bitmapCache: this.bitmapCache }
+        )
       }
-      canvas.width = 0
-      canvas.height = 0
     } catch {
       // ignore transient preview errors
     } finally {
@@ -2146,8 +3231,17 @@ export class StitchWorkbenchController {
       const root = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
       const parent = root?.host?.parentElement
       if (parent && typeof parent.getBoundingClientRect === "function") {
-        const w = parent.getBoundingClientRect().width
-        if (w > 0) return w
+        const r = parent.getBoundingClientRect()
+        if (r.width > 0) {
+          const vw = this.getVisibleClientWidth()
+          if (vw > 0 && r.right > vw) {
+            const visLeft = Math.max(0, r.left)
+            const visRight = Math.min(vw, r.right)
+            const visW = Math.floor(visRight - visLeft)
+            if (visW > 0) return Math.min(r.width, visW)
+          }
+          return r.width
+        }
       }
     } catch {
       // ignore
@@ -2161,7 +3255,7 @@ export class StitchWorkbenchController {
 
   private isUltraNarrowPlayer(): boolean {
     const w = this.getPlayerContainerWidth()
-    return w < (getUiLocale() === "en" ? 360 : 340)
+    return w < (getUiLocale() === "en" ? 410 : 360)
   }
 
   private ensureCapsuleZeroOverflow(
@@ -2178,10 +3272,32 @@ export class StitchWorkbenchController {
     ) {
       return
     }
+    const copyBtn = splitCta.querySelector<HTMLButtonElement>('[data-role="stitch-copy-btn"]')
+    const collapseBtn = shell.querySelector<HTMLButtonElement>(
+      '[data-role="stitch-collapse-btn"]'
+    )
+    const titleSpan = shell.querySelector<HTMLElement>(".bs-capsule-title")
+    const hasInternalClip = (el: HTMLElement | null | undefined): boolean =>
+      Boolean(
+        el &&
+           typeof el.scrollWidth === "number" &&
+           typeof el.clientWidth === "number" &&
+           el.clientWidth > 0 &&
+           el.scrollWidth > el.clientWidth + 1
+      )
     const isOverflowing = () => {
       const shellW = shell.clientWidth
       if (shellW <= 0) return false
       if (shell.scrollWidth > shellW + 1) return true
+      if (
+        hasInternalClip(addBtn) ||
+        hasInternalClip(modeBtn) ||
+        hasInternalClip(copyBtn) ||
+        hasInternalClip(collapseBtn) ||
+        hasInternalClip(titleSpan)
+      ) {
+        return true
+      }
       const shellRect = shell.getBoundingClientRect()
       if (shellRect.width <= 0) return false
       const ctaRect = splitCta.getBoundingClientRect()
@@ -2206,6 +3322,16 @@ export class StitchWorkbenchController {
     const copyLabel = splitCta.querySelector<HTMLElement>('[data-role="copy-label"]')
     if (copyLabel) {
       copyLabel.textContent = this.getCopyButtonLabel(true)
+    }
+    if (titleSpan) {
+      titleSpan.textContent = t(
+        `长图 · ${this.frames.length} 张`,
+        `Stitch · ${this.frames.length}`,
+        locale
+      )
+    }
+    if (isOverflowing()) {
+      shell.classList.add("is-stacked-actions")
     }
   }
 
@@ -2468,7 +3594,7 @@ export class StitchWorkbenchController {
       const emptySub = document.createElement("small")
       emptySub.textContent = t(
         "画面里的字可直接截屏保留，不需要识别文字。",
-        "Burned-in text stays intact when you capture frames.",
+        "Text already in the video stays in your screenshots.",
         locale
       )
       emptyBox.append(emptyTitle, emptySub)
@@ -2492,35 +3618,35 @@ export class StitchWorkbenchController {
     const wasFocused = Boolean(activeEl && autoSlot.contains(activeEl))
     autoSlot.replaceChildren()
 
-    const hasCc = this.hasObservedReadableCc()
+    const liveVideo = this.deps.getVideo()
+    const hasCc = Boolean(
+      liveVideo && this.isPlayerCcTrackActive(resolvePlayerSubtitleRoot(liveVideo))
+    )
+    const isDisabled = !this.autoCaptureArmed && atLimit
     const autoCard = document.createElement("button")
     autoCard.type = "button"
     autoCard.dataset.role = "auto-cc-toggle-btn"
-    autoCard.className = `bs-auto-card${hasCc ? "" : " is-disabled"}`
-    autoCard.disabled = !hasCc || (!this.autoCaptureArmed && atLimit)
+    autoCard.className = `bs-auto-card${isDisabled ? " is-disabled" : ""}`
+    autoCard.disabled = isDisabled
 
     const autoHead = document.createElement("div")
     autoHead.className = "bs-auto-card-head"
     const autoTitle = document.createElement("span")
     autoTitle.className = "bs-auto-card-title"
-    if (hasCc) {
+    if (!isDisabled) {
       const dot = document.createElement("span")
       dot.className = "bs-dot teal"
-      autoTitle.append(
-        dot,
-        document.createTextNode(
-          this.autoCaptureArmed
-            ? t("停止自动按播放器字幕截图", "Stop auto-capture by subtitles", locale)
-            : t("自动按播放器字幕截图", "Auto-capture by player subtitles", locale)
-        )
-      )
-    } else {
-      autoTitle.textContent = t(
-        "自动按播放器字幕截图（当前不可用）",
-        "Auto-capture by subtitles (unavailable)",
-        locale
-      )
+      autoTitle.appendChild(dot)
     }
+    autoTitle.appendChild(
+      document.createTextNode(
+        this.autoCaptureArmed
+          ? t("停止自动按字幕截图", "Stop auto-capture by subtitles", locale)
+          : hasCc
+            ? t("自动按播放器字幕截图", "Auto-capture by player subtitles", locale)
+            : t("自动按画面字幕截图", "Auto-capture on-screen subtitles", locale)
+      )
+    )
     autoHead.appendChild(autoTitle)
 
     const autoDesc = document.createElement("span")
@@ -2532,8 +3658,8 @@ export class StitchWorkbenchController {
           locale
         )
       : t(
-          "还没读到播放器字幕；画面里的字可用「+ 截图加入」。",
-          "No player subtitles detected yet; use '+ Add frame' for on-screen text.",
+          `未读到播放器字幕时，自动监测画面底部字幕变化并截图（最多 ${MAX_STITCH_FRAMES} 张）`,
+          `Watches bottom subtitle changes when player subtitles are off (up to ${MAX_STITCH_FRAMES})`,
           locale
         )
 
@@ -2773,11 +3899,13 @@ export class StitchWorkbenchController {
     metaCol.className = "bs-capsule-meta"
     const titleSpan = document.createElement("span")
     titleSpan.className = "bs-capsule-title"
-    titleSpan.textContent = t(
-      `台词长图 · ${this.frames.length} 张`,
-      `Subtitle Stitch · ${this.frames.length}`,
-      locale
-    )
+    titleSpan.textContent = ultraNarrow
+      ? t(`长图 · ${this.frames.length} 张`, `Stitch · ${this.frames.length}`, locale)
+      : t(
+          `台词长图 · ${this.frames.length} 张`,
+          `Subtitle Stitch · ${this.frames.length}`,
+          locale
+        )
     const editCue = document.createElement("span")
     editCue.className = "bs-capsule-edit-cue"
     editCue.append(
@@ -2872,8 +4000,8 @@ export class StitchWorkbenchController {
     modeBtn.dataset.role = "stitch-capture-mode-btn"
     modeBtn.setAttribute("aria-expanded", String(this.capturePanelOpen))
     modeBtn.title = t(
-      "补回错过的画面，或按播放器字幕自动截图",
-      "Back-capture missed moments or auto-capture by player subtitles",
+      "补回错过的画面，或按播放器字幕 / 画面字幕自动截图",
+      "Back-capture missed moments or auto-capture player & on-screen subtitles",
       locale
     )
     modeBtn.append(
@@ -2928,8 +4056,13 @@ export class StitchWorkbenchController {
         const waitingSub = document.createElement("span")
         waitingSub.className = "bs-status-sub"
         waitingSub.dataset.role = "auto-waiting-sub"
-        waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
-        waitingSub.hidden = this.currentVisibleCcText.length > 0
+        if (this.autoCcPriorityActive) {
+          waitingSub.textContent = t("等待下一句播放器字幕", "Waiting for next player subtitle", locale)
+          waitingSub.hidden = this.currentVisibleCcText.length > 0
+        } else {
+          waitingSub.textContent = t("正在监测画面字幕变化", "Watching on-screen subtitle changes", locale)
+          waitingSub.hidden = false
+        }
         left.appendChild(waitingSub)
       }
 
@@ -2990,6 +4123,7 @@ export class StitchWorkbenchController {
     }
 
     this.capsuleEl.appendChild(shell)
+    this.syncOverlayPositioning()
 
     // Zero-overflow runtime guard for English / large system fonts / tight player containers
     this.ensureCapsuleZeroOverflow(shell, addBtn, modeBtn, splitCta, locale)
@@ -3015,6 +4149,7 @@ export class StitchWorkbenchController {
       this.capsuleEl.appendChild(hint)
     }
     restoreCapsuleFocus()
+    this.deps.onOverlayPanelStateChange?.()
   }
 
   // ---- WYSIWYG Single-Canvas Editor (03 & 03B) ----
@@ -3031,6 +4166,27 @@ export class StitchWorkbenchController {
       this.wysiwygRenderAbort.abort()
       this.wysiwygRenderAbort = null
     }
+  }
+
+  private cancelScheduledSliceRefresh(): void {
+    if (this.sliceRefreshRafId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.sliceRefreshRafId)
+      this.sliceRefreshRafId = null
+    }
+  }
+
+  private scheduleSliceCanvasesRefresh(): void {
+    if (!this.modalOpen || !this.modalEl) return
+    if (typeof window.requestAnimationFrame !== "function") {
+      this.refreshSliceCanvasesInPlace()
+      return
+    }
+    if (this.sliceRefreshRafId !== null) return
+    this.sliceRefreshRafId = window.requestAnimationFrame(() => {
+      this.sliceRefreshRafId = null
+      if (!this.modalOpen || !this.modalEl) return
+      this.refreshSliceCanvasesInPlace()
+    })
   }
 
   private computeSliceHeightPx(frame: StitchFrame): number {
@@ -3301,7 +4457,7 @@ export class StitchWorkbenchController {
       this.editRevision++
       this.persistCropDefaultsDebounced()
       this.syncToolbarControls()
-      this.refreshSliceCanvasesInPlace()
+      this.scheduleSliceCanvasesRefresh()
     })
     hWrap.append(hLabel, hInput, hVal)
 
@@ -3325,7 +4481,7 @@ export class StitchWorkbenchController {
       this.editRevision++
       this.persistCropDefaultsDebounced()
       this.syncToolbarControls()
-      this.refreshSliceCanvasesInPlace()
+      this.scheduleSliceCanvasesRefresh()
     })
     oWrap.append(oLabel, oInput, oVal)
 
@@ -3504,13 +4660,13 @@ export class StitchWorkbenchController {
     this.syncToolbarControls()
   }
 
-  private updateHeaderBadges(): void {
+  private updateHeaderBadges(precomputedLayout?: StitchLayoutResult): void {
     if (!this.modalEl) return
     const locale = getUiLocale()
     const metaBadge = this.modalEl.querySelector<HTMLElement>('[data-role="workbench-meta-badge"]')
     const warnBadge = this.modalEl.querySelector<HTMLElement>('[data-role="warn-badge"]')
     const undoBtn = this.modalEl.querySelector<HTMLButtonElement>('[data-role="undo-edit-btn"]')
-    const layout = computeStitchLayout(this.frames, this.config)
+    const layout = precomputedLayout ?? computeStitchLayout(this.frames, this.config)
 
     if (metaBadge) {
       metaBadge.textContent =
@@ -3558,9 +4714,10 @@ export class StitchWorkbenchController {
    */
   public refreshSliceCanvasesInPlace(): void {
     if (!this.modalEl) return
-    this.updateHeaderBadges()
-    const sheet = this.modalEl.querySelector<HTMLElement>(".bs-wysiwyg-sheet")
+    this.cancelScheduledSliceRefresh()
     const layout = computeStitchLayout(this.frames, this.config)
+    this.updateHeaderBadges(layout)
+    const sheet = this.modalEl.querySelector<HTMLElement>(".bs-wysiwyg-sheet")
     if (sheet) {
       sheet.style.gap = `${layout.gapPx}px`
       sheet.style.background = this.config.gapStyle === "card" ? "#0d0b0e" : "#18151b"
@@ -3586,7 +4743,14 @@ export class StitchWorkbenchController {
       }
       if (canvas) {
         tasks.push(() =>
-          renderSingleFrameSliceToCanvas(frame, this.config, canvas, 680, renderCtrl.signal)
+          renderSingleFrameSliceToCanvas(
+            frame,
+            this.config,
+            canvas,
+            680,
+            renderCtrl.signal,
+            this.bitmapCache
+          )
         )
       }
     })
@@ -3727,7 +4891,8 @@ export class StitchWorkbenchController {
           this.config,
           sliceCanvas,
           680,
-          renderCtrl.signal
+          renderCtrl.signal,
+          this.bitmapCache
         )
       )
 
@@ -3788,8 +4953,8 @@ export class StitchWorkbenchController {
         )
       }
       const editSubBtn = makeBtn(
-        t("修改字幕", "Edit CC", locale),
-        t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player CC overlay only", locale),
+        t("修改字幕", "Edit subtitle", locale),
+        t("仅修改播放器外挂字幕，不会擦除画面里原有的文字", "Edits player subtitle overlay only", locale),
         () => this.openInlineSubtitleEditor(sliceEl, frame),
         "accent-text"
       )
@@ -3797,21 +4962,21 @@ export class StitchWorkbenchController {
       btnGroup.appendChild(editSubBtn)
 
       const isLocked = this.isCrossVideoLocked()
-      btnGroup.appendChild(
-        makeBtn(
-          t(`重截 ${formatDisplayTime(frame.timestampSec)}`, `Recapture`, locale),
-          isLocked
-            ? t("回到原视频可重新截图", "Return to original video to recapture", locale)
-            : t(
-                `回到 ${formatDisplayTime(frame.timestampSec)} 重新截这张`,
-                `Jump to ${formatDisplayTime(frame.timestampSec)} and recapture`,
-                locale
-              ),
-          () => void this.recaptureFrame(frame.id),
-          "",
-          isLocked
-        )
+      const recaptureBtn = makeBtn(
+        t(`重截 ${formatDisplayTime(frame.timestampSec)}`, `Recapture`, locale),
+        isLocked
+          ? t("回到原视频可重新截图", "Return to original video to recapture", locale)
+          : t(
+              `回到 ${formatDisplayTime(frame.timestampSec)} 重新截这张`,
+              `Jump to ${formatDisplayTime(frame.timestampSec)} and recapture`,
+              locale
+            ),
+        () => void this.recaptureFrame(frame.id),
+        "",
+        isLocked || this.exportInFlight
       )
+      recaptureBtn.dataset.role = "slice-recapture-btn"
+      btnGroup.appendChild(recaptureBtn)
 
       if (!frame.isMain && frame.customCrop) {
         btnGroup.appendChild(
@@ -3956,10 +5121,9 @@ export class StitchWorkbenchController {
               // ignore
             }
 
-            const onMove = (moveEvent: PointerEvent) => {
-              if (moveEvent.pointerId !== pointerId) return
-              didMove = true
-              const deltaPct = ((moveEvent.clientY - startY) / fullImageHeightPx) * 100
+            let latestClientY = startY
+            const applyLatestDragState = () => {
+              const deltaPct = ((latestClientY - startY) / fullImageHeightPx) * 100
               let nextTop = initialRange.topPct
               let nextBottom = initialRange.bottomPct
               if (edge === "top") {
@@ -3985,18 +5149,26 @@ export class StitchWorkbenchController {
                 this.syncSeamAria(pair.bottom, frame, "bottom")
                 pair.pxLabel.textContent = `${this.computeSliceHeightPx(frame)} px`
               }
-              this.updateHeaderBadges()
+            }
+
+            const onMove = (moveEvent: PointerEvent) => {
+              if (moveEvent.pointerId !== pointerId) return
+              didMove = true
+              latestClientY = moveEvent.clientY
+              applyLatestDragState()
               if (!redrawScheduled) {
                 redrawScheduled = true
                 window.requestAnimationFrame(() => {
                   redrawScheduled = false
                   if (dragRenderCtrl.signal.aborted) return
+                  this.updateHeaderBadges()
                   void renderSingleFrameSliceToCanvas(
                     frame,
                     this.config,
                     sliceCanvas,
                     680,
-                    dragRenderCtrl.signal
+                    dragRenderCtrl.signal,
+                    this.bitmapCache
                   )
                 })
               }
@@ -4006,8 +5178,18 @@ export class StitchWorkbenchController {
               this.cleanupActivePointer()
               sliceEl.draggable = true
               if (didMove) {
+                applyLatestDragState()
                 this.editRevision++
-                this.refreshSliceCanvasesInPlace()
+                this.updateHeaderBadges()
+                void renderSingleFrameSliceToCanvas(
+                  frame,
+                  this.config,
+                  sliceCanvas,
+                  680,
+                  undefined,
+                  this.bitmapCache
+                )
+                this.requestMiniPreviewRender()
               }
             }
 
@@ -4171,12 +5353,12 @@ export class StitchWorkbenchController {
     head.className = "bs-inline-sub-head"
     const badge = document.createElement("span")
     badge.className = "bs-cc-edit-badge"
-    badge.textContent = t("CC 改字", "Edit CC", locale)
+    badge.textContent = t("修改字幕", "Edit subtitle", locale)
     const note = document.createElement("span")
     note.className = "bs-sub-note"
     note.textContent = t(
-      "仅外挂 CC 可改字 · 硬字幕请用红线裁切",
-      "Edits player CC overlay only · crop burned-in text with red lines",
+      "仅播放器字幕可改字 · 硬字幕请用红线裁切",
+      "Edits player subtitle overlay only · crop burned-in text with red lines",
       locale
     )
     head.append(badge, note)
@@ -4213,6 +5395,7 @@ export class StitchWorkbenchController {
       this.pushEditUndo()
       frame.subtitleText = textarea.value.trim()
       frame.subtitleEnabled = frame.subtitleText.length > 0
+      frame.userDisabledSubtitle = frame.subtitleText.length === 0
       this.editRevision++
       editorBar.remove()
       restoreFocusInsideModal()
@@ -4291,6 +5474,7 @@ export class StitchWorkbenchController {
     }
 
     const [removed] = this.frames.splice(idx, 1)
+    this.bitmapCache.evict(removed.id)
     this.lastEditUndo = null
     this.editRevision++
 
@@ -4346,6 +5530,13 @@ export class StitchWorkbenchController {
 
   private async recaptureFrame(frameId: string): Promise<void> {
     const locale = getUiLocale()
+    if (this.exportInFlight) {
+      this.deps.showToast(
+        t("正在导出长图，请稍候再重截", "Export in progress; please wait before recapturing.", locale),
+        "info"
+      )
+      return
+    }
     if (this.isCrossVideoLocked()) {
       this.deps.showToast(
         t("回到原视频可重新截图", "Return to the original video to recapture this frame.", locale),
@@ -4357,42 +5548,125 @@ export class StitchWorkbenchController {
     const video = this.deps.getVideo()
     if (!frame || !video) return
 
+    this.cancelActiveRecaptureTx("superseded")
+    const tx: NonNullable<StitchWorkbenchController["activeRecaptureTx"]> = {
+      invalidationReason: "none",
+      startedAtExportGen: this.exportGeneration,
+      abortCtrl: new AbortController()
+    }
+    this.activeRecaptureTx = tx
+
     const gen = this.queueGeneration
     const expectedVideoKey = this.sourceVideoKey
-    const prevTime = video.currentTime
+    const preSrc = video.currentSrc || video.src || ""
+    const rawPrevTime = video.currentTime
+    const clampedPrevTime = Math.max(
+      0,
+      Math.min(
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : rawPrevTime,
+        rawPrevTime
+      )
+    )
+    const rawTarget = Math.max(0, frame.timestampSec)
+    let actualSeekTarget = rawTarget
+    let ownSeekIssued = false
+    let awaitingOwnSeeking = false
     let newUrl: string | null = null
+    let snap: CapturedFrameBlobSnapshot | null = null
+    let bitmapCommitted = false
+
+    const isTxStillCommitValid = (): boolean => {
+      if (
+        tx.invalidationReason !== "none" ||
+        tx.startedAtExportGen !== this.exportGeneration ||
+        this.activeRecaptureTx !== tx ||
+        this.destroyed ||
+        this.exportInFlight ||
+        this.retroInFlight ||
+        gen !== this.queueGeneration
+      ) {
+        return false
+      }
+      const curVideo = this.deps.getVideo()
+      if (curVideo !== video) return false
+      const curSrc = curVideo.currentSrc || curVideo.src || ""
+      if (preSrc ? curSrc !== preSrc : Boolean(curSrc)) return false
+      if (getVideoMetadata().videoKey !== expectedVideoKey) return false
+      if (!this.frames.includes(frame)) return false
+      return true
+    }
+
+    const onSeeking = () => {
+      if (awaitingOwnSeeking && Math.abs(video.currentTime - actualSeekTarget) < 0.08) {
+        awaitingOwnSeeking = false
+        return
+      }
+      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+        tx.invalidationReason = "manual-seek"
+        tx.abortCtrl.abort()
+      }
+    }
+    const onSourceInvalidated = () => {
+      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+        tx.invalidationReason = "source-change"
+        tx.abortCtrl.abort()
+      }
+    }
+    video.addEventListener("seeking", onSeeking)
+    video.addEventListener("emptied", onSourceInvalidated)
+    video.addEventListener("loadedmetadata", onSourceInvalidated)
 
     try {
-      await seekVideoAndWait(video, frame.timestampSec)
-      if (gen !== this.queueGeneration || getVideoMetadata().videoKey !== expectedVideoKey) {
+      await seekVideoAndWait(video, rawTarget, tx.abortCtrl.signal, (clampedTarget) => {
+        actualSeekTarget = clampedTarget
+        ownSeekIssued = true
+        awaitingOwnSeeking = true
+      })
+      awaitingOwnSeeking = false
+      if (!isTxStillCommitValid()) {
         return
       }
-      const captured = captureVideoFrame(video, { overlaySubtitle: false })
-      const blob = await canvasToBlob(captured.canvas, "png")
+      snap = captureVideoFrameSnapshot(video, "png", 92, {
+        overlaySubtitle: false,
+        retainBitmap: true
+      })
+      const blob = await snap.blobPromise
 
-      if (
-        gen !== this.queueGeneration ||
-        getVideoMetadata().videoKey !== expectedVideoKey ||
-        !this.frames.includes(frame)
-      ) {
+      if (!isTxStillCommitValid()) {
         return
       }
 
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
+      if (!isTxStillCommitValid()) {
+        retainedBmp?.close()
+        return
+      }
+
+      this.bitmapCache.evict(frame.id)
       newUrl = URL.createObjectURL(blob)
       URL.revokeObjectURL(frame.objectUrl)
       frame.blob = blob
       frame.objectUrl = newUrl
       newUrl = null
-      frame.width = captured.width
-      frame.height = captured.height
-      frame.timestampSec = captured.currentTimeSec
-      if (!frame.subtitleText && captured.detectedSubtitle) {
-        frame.subtitleText = captured.detectedSubtitle
+      frame.width = snap.width
+      frame.height = snap.height
+      frame.timestampSec = snap.currentTimeSec
+      const recapSubRoot = resolvePlayerSubtitleRoot(video)
+      const effectiveRecapSub =
+        this.getExplicitPlayerCcControlState(recapSubRoot, video) === "off"
+          ? ""
+          : snap.detectedSubtitle
+      if (!frame.subtitleText && effectiveRecapSub) {
+        frame.subtitleText = effectiveRecapSub
         frame.subtitleEnabled = true
       }
-      this.editRevision++
 
-      void seekVideoAndWait(video, prevTime).catch(() => {})
+      if (retainedBmp) {
+        this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
+      }
+
+      this.editRevision++
 
       if (this.modalOpen) {
         this.refreshSliceCanvasesInPlace()
@@ -4404,8 +5678,44 @@ export class StitchWorkbenchController {
       )
     } catch (err) {
       if (newUrl) URL.revokeObjectURL(newUrl)
-      const f = toFriendlyImageError(err, "capture", locale)
-      this.deps.showToast(f.summary, "error", { detail: f.detail })
+      if (tx.invalidationReason === "none" && !this.destroyed) {
+        const f = toFriendlyImageError(err, "capture", locale)
+        this.deps.showToast(f.summary, "error", { detail: f.detail })
+      }
+    } finally {
+      video.removeEventListener("seeking", onSeeking)
+      video.removeEventListener("emptied", onSourceInvalidated)
+      video.removeEventListener("loadedmetadata", onSourceInvalidated)
+      if (this.activeRecaptureTx === tx) {
+        this.activeRecaptureTx = null
+      }
+      if (!bitmapCommitted && snap) {
+        snap.disposeBitmap()
+      }
+      // R3-P2-4, R4-P2-3 & R5-P2-2: Restore `clampedPrevTime` in unified `finally` on normal completion
+      // OR when preempted by export (`invalidationReason === "export"`), while NEVER overriding a user
+      // manual seek, source/route change, or superseding recapture!
+      const shouldRestorePrevTime =
+        tx.invalidationReason === "none" || tx.invalidationReason === "export"
+      const curVideo = this.deps.getVideo()
+      const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+      const sameSrc = preSrc ? curSrc === preSrc : !curSrc
+      if (
+        ownSeekIssued &&
+        shouldRestorePrevTime &&
+        !this.destroyed &&
+        !this.retroInFlight &&
+        curVideo === video &&
+        sameSrc &&
+        getVideoMetadata().videoKey === expectedVideoKey &&
+        Math.abs(video.currentTime - clampedPrevTime) > 0.05
+      ) {
+        let restoreTarget = clampedPrevTime
+        await seekVideoAndWait(video, clampedPrevTime, undefined, (clamped) => {
+          restoreTarget = clamped
+          void restoreTarget
+        }).catch(() => {})
+      }
     }
   }
 }

@@ -287,7 +287,8 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(290px, calc(100vw - 16px));
+  min-width: min(204px, calc(100vw - 24px));
+  max-width: min(290px, calc(100vw - 24px));
 }
 
 .bs-onboard-tip .bs-dot {
@@ -303,7 +304,9 @@ textarea:focus-visible,
 .bs-onboard-tip > span:not(.bs-dot) {
   min-width: 0;
   flex: 1 1 auto;
-  overflow-wrap: anywhere;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .bs-onboard-tip button {
@@ -792,9 +795,39 @@ textarea:focus-visible,
   display: none !important;
 }
 
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-result-card {
+  gap: 6px;
+  padding: 6px 7px 6px 6px;
+}
+
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-thumb-wrap {
-  width: 56px;
-  height: 38px;
+  width: 48px;
+  height: 34px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-title {
+  font-size: 12px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-capsule-edit-cue {
+  font-size: 11px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-cap-slot-btn {
+  padding: 0 6px;
+  font-size: 11px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-split-cta-main {
+  padding: 0 7px;
+  font-size: 11px;
+  gap: 3px;
+}
+
+.bs-capsule-shell.is-ultra-narrow .bs-split-cta-caret {
+  width: 22px;
 }
 
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-top-actions {
@@ -808,6 +841,18 @@ textarea:focus-visible,
 
 .bs-capsule-shell.is-ultra-narrow .bs-capsule-collapse-btn .bs-icon-slot {
   display: none !important;
+}
+
+.bs-capsule-shell.is-stacked-actions .bs-capsule-main-row {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.bs-capsule-shell.is-stacked-actions .bs-capsule-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.25;
 }
 
 /* Unique Sakura Split Primary CTA: [Copy | v] */
@@ -2072,6 +2117,35 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 5px;
+  overflow: hidden;
+}
+
+/* R3-P2-3: 3-zone ClipBar layout — pinned header (Dock/Close) + scrollable middle body + pinned primary Save/Cancel bar */
+.bs-clip-head {
+  flex-shrink: 0;
+}
+
+.bs-clip-scroll-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.bs-clip-primary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.bs-clip-bar .bs-seg-well {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .bs-clip-bar.bs-clip-external {
@@ -2079,8 +2153,7 @@ textarea:focus-visible,
   transform: none;
   width: min(740px, calc(100vw - 24px));
   max-height: calc(100vh - 16px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
   padding: 9px 12px;
   gap: 6px;
   z-index: 2147483001;
@@ -2090,8 +2163,11 @@ textarea:focus-visible,
   width: min(740px, calc(100% - 16px));
   padding: 6px 9px;
   gap: 4px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-scroll-body {
+  gap: 4px;
 }
 
 .bs-clip-bar.bs-clip-compact .bs-clip-controls-row,
@@ -2107,6 +2183,51 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-compact .bs-time-input {
   width: 58px;
   padding: 3px 4px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow {
+  padding: 5px 7px;
+  gap: 4px;
+  max-width: calc(100vw - 16px);
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-amber-pill {
+  display: none;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-head-right,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-scroll-body,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-controls-row,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-points,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-foot {
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-seg-btn {
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-primary-bar {
+  padding-top: 3px;
+  border-top: 1px solid var(--bs-border);
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-stream {
+  font-size: 10.5px;
+  padding: 2px 6px;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-select {
+  font-size: 11px;
+  padding: 2px 18px 2px 7px;
 }
 
 /* P2-R5-3 & P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles):
@@ -2130,8 +2251,7 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro {
   padding: 5px 10px;
   gap: 5px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
 }
 
 .bs-clip-bar.bs-clip-micro .bs-micro-range-pill {
@@ -2149,6 +2269,14 @@ textarea:focus-visible,
   overflow: hidden;
 }
 
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-scroll-body {
+  display: none !important;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-primary-bar {
+  display: contents;
+}
+
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-title {
   font-size: 12px;
   white-space: nowrap;
@@ -2163,6 +2291,8 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-amber-pill,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-stream-group,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) [data-role="clip-toggle-engine-btn"],
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) [data-role="clip-loop-btn"],
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-film-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-seg-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
@@ -2177,7 +2307,13 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-actions {
+  flex: 0 0 auto;
+  width: auto;
   gap: 5px;
+}
+
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-actions .bs-btn.primary {
+  margin-left: 0;
 }
 
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-btn.primary,
@@ -2190,6 +2326,85 @@ textarea:focus-visible,
   flex: 1 0 100%;
   padding: 4px 8px;
   gap: 3px;
+}
+
+/* R4-P2-5: Ultra-narrow + ultra-short fullscreen micro ribbon (e.g. 295x235):
+   strictly <= 56px total height across max 2 crisp rows while keeping A-B summary,
+   Dock, Expand, Close, Preview, and Save clip (MP4) 100% visible & hit-testable! */
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) {
+  padding: 3px 6px;
+  gap: 2px 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title > svg,
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title-text {
+  display: none;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-head {
+  flex: 1 1 100%;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-height: 20px;
+  min-width: 0;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-micro-range-pill {
+  display: block;
+  flex: 0 1 auto;
+  font-size: 9.5px;
+  padding: 1px 4px;
+  line-height: 1.25;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-head-right {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-link-btn {
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 1px 2px;
+  white-space: nowrap;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) [data-role="clip-close-btn"] {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-actions {
+  flex: 1 1 100%;
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-micro.bs-clip-ultra-narrow:not(.is-micro-expanded) .bs-clip-actions .bs-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.2;
+  min-height: 21px;
+  white-space: nowrap;
 }
 
 .bs-clip-bar.bs-clip-micro .bs-film-well {
@@ -2207,15 +2422,19 @@ textarea:focus-visible,
 
 .bs-clip-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .bs-clip-title {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
   font-weight: 700;
   color: var(--bs-text-primary);
@@ -2499,8 +2718,16 @@ textarea:focus-visible,
 
 .bs-clip-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.bs-clip-actions .bs-btn.primary {
+  margin-left: auto;
 }
 
 .bs-clip-foot {
@@ -2597,6 +2824,23 @@ textarea:focus-visible,
   font-size: 12px;
 }
 
+.bs-clip-compliance-card .bs-clip-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bs-clip-compliance-card .bs-clip-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.bs-clip-compliance-card [data-role="clip-close-btn"] {
+  flex-shrink: 0;
+}
+
 .bs-compliance-banner {
   display: flex;
   align-items: flex-start;
@@ -2608,6 +2852,14 @@ textarea:focus-visible,
   color: var(--bs-amber);
   font-size: 12px;
   line-height: 1.5;
+  min-width: 0;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.bs-compliance-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .bs-clip-details {

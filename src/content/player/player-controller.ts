@@ -1,12 +1,11 @@
 import {
   buildScreenshotFilename,
-  canvasToBlob,
   copyPngPromiseToClipboard,
   downloadBlob,
   isEditableEvent
 } from "../../core/exporter"
 import {
-  captureVideoFrame,
+  captureVideoFrameSnapshot,
   extractBvidFromUrl,
   getVideoKeyFromUrl,
   getVideoMetadata
@@ -235,6 +234,7 @@ export class BiliShotPlayerController {
 
   private destroyed = false
   private observer: MutationObserver | null = null
+  private observedRootEl: HTMLElement | null = null
   private domObserverRafId: number | null = null
   private unsubscribeSettings: (() => void) | null = null
   private unwatchSystemTheme: (() => void) | null = null
@@ -274,6 +274,9 @@ export class BiliShotPlayerController {
           this.clipController.close()
         }
         return true
+      },
+      onOverlayPanelStateChange: () => {
+        this.positionOnboardingTip()
       }
     })
 
@@ -288,6 +291,11 @@ export class BiliShotPlayerController {
           this.stitchController.closeWorkbenchForOtherPanel()
         }
         this.stitchController.setCompactMode(isOpen)
+        this.positionOnboardingTip()
+      },
+      onDockLayoutChange: (info) => {
+        this.stitchController.onClipBarDockLayoutChanged(info)
+        this.positionOnboardingTip()
       }
     })
   }
@@ -420,10 +428,17 @@ export class BiliShotPlayerController {
 
     if (hadPreviousVideo) {
       this.drmDetectedOnCurrentMedia = false
-      this.stitchController.onVideoSourceInvalidated()
+      const liveKey = getVideoKeyFromUrl(window.location.href)
+      if (liveKey && liveKey !== this.currentVideoKey) {
+        this.checkRouteChange()
+      } else {
+        this.stitchController.onSameRouteVideoReplaced(video)
+      }
       this.clipController.onDrmOrMediaInvalidated(
         t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
       )
+    } else if (video) {
+      this.stitchController.onSameRouteVideoReplaced(video)
     }
 
     if (video) {
@@ -453,7 +468,12 @@ export class BiliShotPlayerController {
       this.boundVideoEl &&
         (this.boundVideoEl as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys
     )
-    this.stitchController.onVideoSourceInvalidated()
+    const liveKey = getVideoKeyFromUrl(window.location.href)
+    if (liveKey && liveKey !== this.currentVideoKey) {
+      this.checkRouteChange()
+      return
+    }
+    this.stitchController.onSameRouteVideoReplaced(this.findVideo())
     this.clipController.onDrmOrMediaInvalidated(
       t("视频已切换，请重新选择片段", "Video changed. Please reselect the clip.")
     )
@@ -650,40 +670,111 @@ export class BiliShotPlayerController {
     }
   }
 
+  private resolvePreferredObserveRoot(): HTMLElement | null {
+    return (
+      document.querySelector<HTMLElement>("#bilibili-player") ||
+      document.querySelector<HTMLElement>(".bpx-player-container") ||
+      document.body
+    )
+  }
+
+  private maybeNarrowObserverScope(): void {
+    if (!this.observer || this.destroyed) return
+    const preferred = this.resolvePreferredObserveRoot()
+    if (!preferred || preferred === this.observedRootEl) return
+    if (this.observedRootEl && this.observedRootEl !== document.body && this.observedRootEl.isConnected) {
+      return
+    }
+    this.observer.disconnect()
+    this.observedRootEl = preferred
+    this.observer.observe(preferred, { childList: true, subtree: true })
+  }
+
+  private hasRelevantDomMutation(records: readonly MutationRecord[]): boolean {
+    if (
+      !this.splitWrapEl ||
+      !this.splitWrapEl.isConnected ||
+      !this.boundVideoEl ||
+      !this.boundVideoEl.isConnected
+    ) {
+      return true
+    }
+    if (this.overlayHost && !this.overlayHost.isConnected) {
+      return true
+    }
+    const controlRight = this.splitWrapEl.parentElement
+    const videoParent = this.boundVideoEl.parentElement
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]
+      const target = rec.target
+      if (target === controlRight || target === videoParent) {
+        return true
+      }
+      const added = rec.addedNodes
+      for (let j = 0; j < added.length; j++) {
+        const node = added[j]
+        if (node && node.nodeType === 1) {
+          const el = node as Element
+          if (
+            el.tagName === "VIDEO" ||
+            el.id === "bilibili-player" ||
+            el.classList?.contains("bpx-player-control-bottom-right") ||
+            el.classList?.contains("bpx-player-video-wrap") ||
+            el.querySelector?.("video, .bpx-player-control-bottom-right")
+          ) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
   private startDomObserver(): void {
     if (this.destroyed) return
-    const scheduleCheck = () => {
+    const runScheduledCheck = () => {
+      if (this.destroyed) return
+      this.maybeNarrowObserverScope()
+      this.ensureInjected()
+      this.checkRouteChange()
+      if (this.onboardTipEl) {
+        this.positionOnboardingTip()
+      }
+    }
+
+    const scheduleCheck = (records?: MutationRecord[]) => {
       if (this.destroyed || this.domObserverRafId !== null) return
+      // Re-scope immediately from document.body down to #bilibili-player once player mounts
+      if (this.observedRootEl === document.body) {
+        this.maybeNarrowObserverScope()
+      }
+      if (records && records.length > 0 && !this.hasRelevantDomMutation(records)) {
+        return
+      }
       if (typeof window.requestAnimationFrame !== "function") {
-        this.ensureInjected()
-        this.checkRouteChange()
-        if (this.onboardTipEl) {
-          this.positionOnboardingTip()
-        }
+        runScheduledCheck()
         return
       }
       this.domObserverRafId = window.requestAnimationFrame(() => {
         this.domObserverRafId = null
-        if (this.destroyed) return
-        this.ensureInjected()
-        this.checkRouteChange()
-        if (this.onboardTipEl) {
-          this.positionOnboardingTip()
-        }
+        runScheduledCheck()
       })
     }
 
     this.observer = new MutationObserver(scheduleCheck)
-    const observeRoot =
-      document.querySelector<HTMLElement>("#bilibili-player") || document.body
+    const observeRoot = this.resolvePreferredObserveRoot()
     if (observeRoot) {
+      this.observedRootEl = observeRoot
       this.observer.observe(observeRoot, { childList: true, subtree: true })
     }
 
     this.routePollTimer = window.setInterval(() => {
       if (this.destroyed) return
+      this.maybeNarrowObserverScope()
       this.checkRouteChange()
-      this.ensureInjected()
+      if (!this.splitWrapEl?.isConnected || !this.boundVideoEl?.isConnected) {
+        this.ensureInjected()
+      }
     }, 1500)
   }
 
@@ -842,6 +933,20 @@ export class BiliShotPlayerController {
     })
   }
 
+  private getVisibleViewportSize(): { width: number; height: number } {
+    const rawW = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 0
+    const rawH = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 0
+    const docEl = typeof document !== "undefined" ? document.documentElement : null
+    const clientW =
+      docEl && typeof docEl.clientWidth === "number" && docEl.clientWidth > 0 ? docEl.clientWidth : 0
+    const clientH =
+      docEl && typeof docEl.clientHeight === "number" && docEl.clientHeight > 0 ? docEl.clientHeight : 0
+    return {
+      width: rawW > 0 && clientW > 0 ? Math.min(rawW, clientW) : clientW || rawW,
+      height: rawH > 0 && clientH > 0 ? Math.min(rawH, clientH) : clientH || rawH
+    }
+  }
+
   private positionOnboardingTip(anchorEl: HTMLElement | null = this.onboardAnchorEl): void {
     if (this.destroyed) return
     const tip = this.onboardTipEl
@@ -857,9 +962,14 @@ export class BiliShotPlayerController {
       this.teardownOnboardingTipUi()
       return
     }
+    // R3-P2-3: Hide onboarding tip whenever ClipBar, Stitch modal, Settings modal, or micro-menu
+    // is open so first-run guidance NEVER overlaps or blocks Close / Dock / Save controls!
     if (
       this.isNativeVideoFullscreen() ||
-      (this.microMenuEl && this.microMenuEl.isConnected)
+      (this.microMenuEl && this.microMenuEl.isConnected) ||
+      this.clipController.isOpen() ||
+      this.stitchController.hasActivePanel() ||
+      Boolean(this.settingsModalEl && this.settingsModalEl.isConnected)
     ) {
       tip.hidden = true
       return
@@ -876,21 +986,26 @@ export class BiliShotPlayerController {
       container && container !== document.body && typeof container.getBoundingClientRect === "function"
         ? container.getBoundingClientRect()
         : null
-    const viewport = { width: window.innerWidth, height: window.innerHeight }
+    const viewport = this.getVisibleViewportSize()
     const bounds = computeOnboardingTipBounds(cRect, viewport)
     if (!bounds.canFit) {
       tip.hidden = true
       return
     }
 
-    // Apply constrained maxWidth FIRST so text wraps inside narrow players before measuring final size
+    // R3-P2-3: Reset `left`/`top`/`right` to top-left BEFORE measuring `getBoundingClientRect()`!
+    // Otherwise a previous wide-screen `left` (e.g. 200px) compresses `position: fixed` against a
+    // narrowed 280px `clientWidth` into an 80px 1-character-per-line vertical strip!
+    tip.style.left = `${ONBOARD_TIP_EDGE_PX}px`
+    tip.style.top = `${ONBOARD_TIP_EDGE_PX}px`
+    tip.style.right = "auto"
     tip.style.maxWidth = `${bounds.maxWidth}px`
     tip.hidden = false
     const tipRect = tip.getBoundingClientRect()
 
     const pos = computeOnboardingTipPosition({
       anchorRect: rect,
-      tipSize: { width: tipRect.width || 260, height: tipRect.height || 38 },
+      tipSize: { width: tipRect.width || Math.min(260, bounds.maxWidth), height: tipRect.height || 38 },
       containerRect: cRect,
       viewport
     })
@@ -975,30 +1090,34 @@ export class BiliShotPlayerController {
       ".bpx-player-ctrl-setting",
       `.bpx-player-ctrl-btn:not([${CONTROL_BTN_ATTR}="1"])`
     ]
-    const siblings: HTMLElement[] = []
+    let refSibling: HTMLElement | null = null
+    let measuredHeight = 0
     for (const sel of preferredSelectors) {
+      if (refSibling) break
       const found = parent.querySelectorAll<HTMLElement>(sel)
-      for (const el of Array.from(found)) {
-        if (el !== wrap && !el.hasAttribute(CONTROL_BTN_ATTR) && !siblings.includes(el)) {
-          siblings.push(el)
+      for (let i = 0; i < found.length; i++) {
+        const sib = found[i]
+        if (sib === wrap || sib.isConnected === false || sib.hasAttribute(CONTROL_BTN_ATTR)) {
+          continue
+        }
+        const rectH =
+          typeof sib.getBoundingClientRect === "function"
+            ? sib.getBoundingClientRect().height
+            : 0
+        let h = rectH
+        if (!(h >= 16 && h <= 48) && typeof window.getComputedStyle === "function") {
+          const cssH = Number.parseFloat(window.getComputedStyle(sib).height)
+          if (Number.isFinite(cssH)) h = cssH
+        }
+        if (Number.isFinite(h) && h >= 16 && h <= 48) {
+          refSibling = sib
+          measuredHeight = h
+          break
         }
       }
     }
 
-    const heights: number[] = []
-    let refSibling: HTMLElement | null = null
-    for (const sib of siblings) {
-      const rectH = typeof sib.getBoundingClientRect === "function" ? sib.getBoundingClientRect().height : 0
-      const cs = typeof window.getComputedStyle === "function" ? window.getComputedStyle(sib) : null
-      const cssH = cs ? Number.parseFloat(cs.height) : 0
-      const h = rectH > 0 ? rectH : cssH
-      if (Number.isFinite(h) && h >= 16 && h <= 48) {
-        heights.push(h)
-        if (!refSibling) refSibling = sib
-      }
-    }
-
-    const targetH = resolveControlButtonHeight(heights, 22)
+    const targetH = resolveControlButtonHeight(measuredHeight > 0 ? [measuredHeight] : [], 22)
     wrap.style.height = `${targetH}px`
     wrap.style.lineHeight = `${targetH}px`
     wrap.style.width = "auto"
@@ -1338,14 +1457,15 @@ export class BiliShotPlayerController {
     const menuW = menuRect.width || 248
     const naturalH = menuRect.height || 248
 
+    const vp = this.getVisibleViewportSize()
     const edge = 8
     const gapTarget = 4
     const availAbove = Math.floor(btnRect.top - gapTarget - edge)
-    const availBelow = Math.floor(window.innerHeight - btnRect.bottom - gapTarget - edge)
+    const availBelow = Math.floor(vp.height - btnRect.bottom - gapTarget - edge)
 
     let left = Math.max(
       edge,
-      Math.min(window.innerWidth - menuW - edge, btnRect.left + btnRect.width / 2 - menuW / 2)
+      Math.min(vp.width - menuW - edge, btnRect.left + btnRect.width / 2 - menuW / 2)
     )
     let top: number
     let allowBridge = false
@@ -1599,6 +1719,7 @@ export class BiliShotPlayerController {
     const closeModal = () => {
       backdrop.remove()
       this.settingsModalEl = null
+      this.positionOnboardingTip()
       const target =
         this.settingsModalReturnEl && this.settingsModalReturnEl.isConnected
           ? this.settingsModalReturnEl
@@ -1968,6 +2089,7 @@ export class BiliShotPlayerController {
     backdrop.appendChild(modal)
     root.appendChild(backdrop)
     this.settingsModalEl = backdrop
+    this.positionOnboardingTip()
     if (typeof options?.restoreScrollTop === "number" && options.restoreScrollTop > 0) {
       body.scrollTop = options.restoreScrollTop
     }
@@ -1997,17 +2119,22 @@ export class BiliShotPlayerController {
       return
     }
     try {
-      const captured = captureVideoFrame(video, {
-        overlaySubtitle: this.settings.includeExternalSubtitle,
-        subtitleStyle: this.settings.subtitleRenderStyle
-      })
-      const blob = await canvasToBlob(captured.canvas, format, this.settings.jpegQuality)
+      const snap = captureVideoFrameSnapshot(
+        video,
+        format,
+        this.settings.jpegQuality,
+        {
+          overlaySubtitle: this.settings.includeExternalSubtitle,
+          subtitleStyle: this.settings.subtitleRenderStyle
+        }
+      )
+      const blob = await snap.blobPromise
       const meta = getVideoMetadata()
       const filename = buildScreenshotFilename({
         template: this.settings.filenameTemplate,
         title: meta.title,
         bvid: meta.bvid,
-        currentTimeSec: captured.currentTimeSec,
+        currentTimeSec: snap.currentTimeSec,
         format
       })
       downloadBlob(blob, filename)
@@ -2015,7 +2142,7 @@ export class BiliShotPlayerController {
         t(`截图已交给浏览器保存：${filename}`, `Sent screenshot to browser downloads: ${filename}`, locale),
         "success",
         {
-          detail: `${captured.width}×${captured.height} · ${format.toUpperCase()}`
+          detail: `${snap.width}×${snap.height} · ${format.toUpperCase()}`
         }
       )
     } catch (err) {
@@ -2033,12 +2160,12 @@ export class BiliShotPlayerController {
       return
     }
     try {
-      const captured = captureVideoFrame(video, {
+      const snap = captureVideoFrameSnapshot(video, "png", 92, {
         overlaySubtitle: this.settings.includeExternalSubtitle,
         subtitleStyle: this.settings.subtitleRenderStyle
       })
       const meta = getVideoMetadata()
-      const pngBlobPromise = canvasToBlob(captured.canvas, "png")
+      const pngBlobPromise = snap.blobPromise
 
       const saveCapturedFrame = () => {
         void pngBlobPromise
@@ -2047,7 +2174,7 @@ export class BiliShotPlayerController {
               template: this.settings.filenameTemplate,
               title: meta.title,
               bvid: meta.bvid,
-              currentTimeSec: captured.currentTimeSec,
+              currentTimeSec: snap.currentTimeSec,
               format: "png"
             })
             downloadBlob(blob, filename)
@@ -2232,6 +2359,7 @@ export class BiliShotPlayerController {
 
     this.observer?.disconnect()
     this.observer = null
+    this.observedRootEl = null
     this.themeAttrObserver?.disconnect()
     this.themeAttrObserver = null
     this.unwatchSystemTheme?.()

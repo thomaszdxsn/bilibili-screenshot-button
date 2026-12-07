@@ -6,7 +6,11 @@ import {
   type LanguageMode,
   type ThemeMode
 } from "../shared/settings"
-import { attachClipFetchPortHandler } from "./clip-port-handler"
+import {
+  attachClipFetchPortHandler,
+  createDnrLeaseManager,
+  getClipPortStageDiagnostics
+} from "./clip-port-handler"
 import {
   cancelWaiterInFlight,
   settleWaiterFlight,
@@ -45,104 +49,39 @@ async function hasClipPermissions(): Promise<boolean> {
   })
 }
 
-// ---- Lease-based DNR Referer Rule Management ----
-const activeDnrLeases = new Set<string>()
+// ---- Lease-based DNR Referer Rule Management (`R2-P1-2` & `R2-P2-1`) ----
+const DNR_RULE_OP_TIMEOUT_MS = 1_500
 const activeAbortRegistry = new Map<string, AbortController>()
-let dnrInstalled = false
-let dnrOpQueue: Promise<void> = Promise.resolve()
 
-function runDnrSerialized(op: () => Promise<void>): Promise<void> {
-  const next = dnrOpQueue.then(op, op)
-  dnrOpQueue = next.catch(() => {})
-  return next
-}
-
-async function removeDnrSessionRule(): Promise<void> {
-  if (!chrome.declarativeNetRequest?.updateSessionRules) return
-  try {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_REFERER_RULE_ID]
-    })
-    dnrInstalled = false
-  } catch (err) {
-    console.error("[BiliShot] Failed to remove DNR session rule:", err)
+// Sanitized stage telemetry hook for MV3 integration verification (never stores signed URLs)
+;(
+  globalThis as unknown as {
+    __bilishotGetClipStageDiagnostics?: typeof getClipPortStageDiagnostics
   }
-}
+).__bilishotGetClipStageDiagnostics = getClipPortStageDiagnostics
 
-void runDnrSerialized(async () => {
-  if (activeDnrLeases.size === 0) {
-    await removeDnrSessionRule()
+const dnrLeaseManager = createDnrLeaseManager({
+  ruleId: DNR_REFERER_RULE_ID,
+  runtimeId: chrome.runtime.id,
+  timeoutMs: DNR_RULE_OP_TIMEOUT_MS,
+  getDnrApi: () => chrome.declarativeNetRequest,
+  onErrorLog: (err) => {
+    console.error("[BiliShot] Failed to remove DNR session rule:", err)
   }
 })
 
-async function acquireDnrLease(leaseId: string): Promise<void> {
-  return runDnrSerialized(async () => {
-    activeDnrLeases.add(leaseId)
-    if (dnrInstalled) return
-    if (!chrome.declarativeNetRequest?.updateSessionRules) {
-      activeDnrLeases.delete(leaseId)
-      throw new Error("当前浏览器不支持按需 Referer 规则配置")
-    }
-    try {
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [DNR_REFERER_RULE_ID],
-        addRules: [
-          {
-            id: DNR_REFERER_RULE_ID,
-            priority: 1,
-            action: {
-              type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
-              requestHeaders: [
-                {
-                  header: "Referer",
-                  operation: chrome.declarativeNetRequest.HeaderOperation.SET,
-                  value: "https://www.bilibili.com/"
-                }
-              ]
-            },
-            condition: {
-              initiatorDomains: [chrome.runtime.id],
-              requestDomains: ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
-              resourceTypes: [
-                chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
-                chrome.declarativeNetRequest.ResourceType.OTHER
-              ]
-            }
-          }
-        ]
-      })
-      dnrInstalled = true
-    } catch (err) {
-      activeDnrLeases.delete(leaseId)
-      throw new Error(
-        err instanceof Error ? `安装防盗链规则失败：${err.message}` : "安装防盗链规则失败"
-      )
-    }
-  })
-}
-
-async function releaseDnrLease(leaseId: string): Promise<void> {
-  return runDnrSerialized(async () => {
-    activeDnrLeases.delete(leaseId)
-    if (activeDnrLeases.size > 0 || !dnrInstalled) return
-    await removeDnrSessionRule()
-  })
-}
-
-function revokeAllLeasesAndClearDnr(): void {
-  for (const ctrl of activeAbortRegistry.values()) {
-    ctrl.abort()
-  }
-  activeAbortRegistry.clear()
-  void runDnrSerialized(async () => {
-    activeDnrLeases.clear()
-    await removeDnrSessionRule()
-  })
-}
+void dnrLeaseManager.clearIdleRuleOnBoot()
 
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(() => {
-    revokeAllLeasesAndClearDnr()
+    dnrLeaseManager.resetUnavailableFlag()
+    dnrLeaseManager.revokeAllLeasesAndClearRule(activeAbortRegistry)
+  })
+}
+
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(() => {
+    dnrLeaseManager.resetUnavailableFlag()
   })
 }
 
@@ -449,9 +388,10 @@ chrome.runtime.onConnect.addListener((port) => {
         frameId: port.sender?.frameId,
         url: port.sender?.url
       }),
-    acquireDnrLease,
-    releaseDnrLease,
+    acquireDnrLease: dnrLeaseManager.acquireDnrLease,
+    releaseDnrLease: dnrLeaseManager.releaseDnrLease,
     registerActiveAbort: (leaseId, ctrl) => activeAbortRegistry.set(leaseId, ctrl),
-    unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId)
+    unregisterActiveAbort: (leaseId) => activeAbortRegistry.delete(leaseId),
+    allowDelegatedFallbackOnForbidden: true
   })
 })

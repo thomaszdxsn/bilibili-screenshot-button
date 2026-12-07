@@ -148,7 +148,7 @@ export function buildClipFilename(
 }
 
 export function canvasToBlob(
-  canvas: HTMLCanvasElement,
+  canvas: HTMLCanvasElement | OffscreenCanvas,
   format: ImageFormat,
   jpegQualityPct = 90
 ): Promise<Blob> {
@@ -158,8 +158,13 @@ export function canvasToBlob(
       ? Math.min(0.98, Math.max(0.7, jpegQualityPct / 100))
       : undefined
 
+  const maybeOffscreen = canvas as OffscreenCanvas
+  if (typeof maybeOffscreen.convertToBlob === "function") {
+    return maybeOffscreen.convertToBlob({ type: mimeType, quality })
+  }
+
   return new Promise((resolve, reject) => {
-    canvas.toBlob(
+    ;(canvas as HTMLCanvasElement).toBlob(
       (blob) => {
         if (!blob) {
           reject(new Error("Canvas 导出失败，请重试"))

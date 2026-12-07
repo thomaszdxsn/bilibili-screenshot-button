@@ -57,9 +57,7 @@ export interface SelectedSegmentRange {
 export function readUint32BE(buf: Uint8Array, offset: number): number {
   return (
     ((buf[offset] << 24) >>> 0) +
-    ((buf[offset + 1] << 16) >>> 0) +
-    ((buf[offset + 2] << 8) >>> 0) +
-    buf[offset + 3]
+    ((buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3])
   )
 }
 

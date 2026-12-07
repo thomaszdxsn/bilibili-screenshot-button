@@ -53,6 +53,13 @@ export interface MediaIdentitySnapshot {
   routeGeneration: number
 }
 
+export interface ClipBarDockLayoutInfo {
+  open: boolean
+  dockEdge: "top" | "bottom" | "external"
+  topPx: number
+  bottomPx: number
+}
+
 export interface ClipControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getMediaSnapshot: () => MediaIdentitySnapshot
@@ -64,6 +71,7 @@ export interface ClipControllerDeps {
     options?: ToastOptions
   ) => void
   onOpenStateChange?: (isOpen: boolean) => void
+  onDockLayoutChange?: (info: ClipBarDockLayoutInfo) => void
   /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
@@ -264,7 +272,7 @@ export class ClipBarController {
   constructor(private readonly deps: ClipControllerDeps) {}
 
   public isOpen(): boolean {
-    return this.open
+    return this.open || Boolean(this.complianceBlockedBanner && this.complianceBlockedBanner.isConnected)
   }
 
   public isBusy(): boolean {
@@ -449,7 +457,7 @@ export class ClipBarController {
   }
 
   public toggle(): void {
-    if (this.open) {
+    if (this.isOpen()) {
       this.close()
       return
     }
@@ -499,21 +507,85 @@ export class ClipBarController {
     void this.refreshQuickSavePermissionHint()
   }
 
-  private removeComplianceBlockedBanner(): void {
+  private removeComplianceBlockedBanner(notifyStateChange = true): void {
     if (this.complianceBlockedBanner) {
       this.complianceBlockedBanner.remove()
       this.complianceBlockedBanner = null
+      if (!this.open) {
+        this.detachLayoutObservers()
+        if (notifyStateChange) {
+          this.deps.onOpenStateChange?.(false)
+        }
+      }
     }
+  }
+
+  private updateComplianceBannerLayout(): void {
+    const bar = this.complianceBlockedBanner
+    if (!bar || !bar.isConnected || typeof bar.getBoundingClientRect !== "function") return
+    const container = this.resolvePlayerContainerElement()
+    if (!container || typeof container.getBoundingClientRect !== "function") return
+    const cRect = container.getBoundingClientRect()
+    if (cRect.width <= 0 || cRect.height <= 0) return
+
+    const rawInnerW =
+      typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0
+        ? window.innerWidth
+        : 0
+    const rawDocClientW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    const vw =
+      rawInnerW > 0 && rawDocClientW > 0
+        ? Math.min(rawInnerW, rawDocClientW)
+        : rawDocClientW || rawInnerW
+    const visLeft = vw > 0 ? Math.max(0, cRect.left) : cRect.left
+    const visRight = vw > 0 ? Math.min(vw, cRect.right) : cRect.right
+    const visWidth = vw > 0 ? Math.max(168, Math.floor(visRight - visLeft)) : cRect.width
+    const effectiveAvailWidth = Math.min(cRect.width, visWidth)
+    const isClipped = vw > 0 && (cRect.right > vw + 0.5 || cRect.left < -0.5)
+
+    bar.classList.toggle("bs-clip-compact", effectiveAvailWidth < 560 || cRect.height < 420)
+    bar.classList.toggle("bs-clip-ultra-narrow", effectiveAvailWidth < 430)
+
+    if (!isClipped) {
+      bar.style.width = ""
+      bar.style.left = ""
+      bar.style.right = ""
+      bar.style.transform = ""
+      return
+    }
+    const sideMarginPx = 8
+    const clampedW = Math.max(
+      168,
+      Math.min(
+        740,
+        Math.floor(cRect.width - sideMarginPx * 2),
+        Math.floor(visWidth - sideMarginPx * 2)
+      )
+    )
+    const relVisLeft = Math.max(0, -cRect.left)
+    const centeredLeft =
+      relVisLeft + Math.max(sideMarginPx, Math.floor((visWidth - clampedW) / 2))
+    const maxAllowedLeft = Math.max(0, Math.floor(cRect.width - clampedW - sideMarginPx))
+    bar.style.width = `${clampedW}px`
+    bar.style.left = `${Math.min(centeredLeft, maxAllowedLeft)}px`
+    bar.style.right = "auto"
+    bar.style.transform = "none"
   }
 
   private showComplianceBlockedBanner(
     compliance: ComplianceCheckResult,
     locale: "zh" | "en"
   ): void {
-    this.removeComplianceBlockedBanner()
+    this.removeComplianceBlockedBanner(false)
     const root = this.deps.getOverlayRoot()
     const bar = document.createElement("div")
-    bar.className = "bs-clip-bar"
+    bar.className = "bs-clip-bar bs-clip-compliance-card"
     bar.dataset.role = "clip-compliance-banner"
     bar.setAttribute("role", "status")
     bar.addEventListener("keydown", (e) => {
@@ -539,6 +611,7 @@ export class ClipBarController {
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
+    closeBtn.dataset.role = "clip-close-btn"
     closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
     closeBtn.appendChild(createIconElement("close", 14))
     closeBtn.addEventListener("click", (e) => {
@@ -565,6 +638,9 @@ export class ClipBarController {
     bar.append(head, banner)
     root.appendChild(bar)
     this.complianceBlockedBanner = bar
+    this.attachLayoutObservers()
+    this.deps.onOpenStateChange?.(true)
+    this.updateComplianceBannerLayout()
   }
 
   private resolvePlayerContainerElement(): HTMLElement | null {
@@ -593,15 +669,29 @@ export class ClipBarController {
   }
 
   private scheduleDockLayoutUpdate(): void {
-    if (!this.open || !this.barEl) return
+    const hasOpenBar = Boolean(this.open && this.barEl)
+    const hasComplianceBanner = Boolean(
+      this.complianceBlockedBanner && this.complianceBlockedBanner.isConnected
+    )
+    if (!hasOpenBar && !hasComplianceBanner) return
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       if (this.dockLayoutRafId !== null) return
       this.dockLayoutRafId = window.requestAnimationFrame(() => {
         this.dockLayoutRafId = null
-        this.updateBarDockingLayout()
+        if (this.open && this.barEl) {
+          this.updateBarDockingLayout()
+        }
+        if (this.complianceBlockedBanner) {
+          this.updateComplianceBannerLayout()
+        }
       })
     } else {
-      this.updateBarDockingLayout()
+      if (this.open && this.barEl) {
+        this.updateBarDockingLayout()
+      }
+      if (this.complianceBlockedBanner) {
+        this.updateComplianceBannerLayout()
+      }
     }
   }
 
@@ -747,7 +837,56 @@ export class ClipBarController {
       }
     }
 
-    const isCompactViewport = cRect.width < 560 || cRect.height < 420
+    // R3-P2-3: Respect `document.documentElement.clientWidth` so desktop vertical scrollbars (~15px)
+    // never clip the right edge of ClipBar or its buttons!
+    const rawInnerW =
+      typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 0
+    const rawDocClientW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    const vw =
+      rawInnerW > 0 && rawDocClientW > 0
+        ? Math.min(rawInnerW, rawDocClientW)
+        : rawDocClientW || rawInnerW
+    const visLeft = vw > 0 ? Math.max(0, cRect.left) : cRect.left
+    const visRight = vw > 0 ? Math.min(vw, cRect.right) : cRect.right
+    const visWidth = vw > 0 ? Math.max(168, Math.floor(visRight - visLeft)) : cRect.width
+    const effectiveAvailWidth = Math.min(cRect.width, visWidth)
+    const isHorizontalViewportClipped =
+      vw > 0 && (cRect.right > vw + 0.5 || cRect.left < -0.5)
+    const applyHorizontalViewportClamp = (sideMarginPx: number, maxBarWidth = 740) => {
+      if (!this.barEl) return
+      if (!isHorizontalViewportClipped) {
+        this.barEl.style.width = ""
+        this.barEl.style.left = ""
+        this.barEl.style.right = ""
+        this.barEl.style.transform = ""
+        return
+      }
+      const clampedW = Math.max(
+        168,
+        Math.min(
+          maxBarWidth,
+          Math.floor(cRect.width - sideMarginPx * 2),
+          Math.floor(visWidth - sideMarginPx * 2)
+        )
+      )
+      const relVisLeft = Math.max(0, -cRect.left)
+      const centeredLeft =
+        relVisLeft + Math.max(sideMarginPx, Math.floor((visWidth - clampedW) / 2))
+      const maxAllowedLeft = Math.max(0, Math.floor(cRect.width - clampedW - sideMarginPx))
+      this.barEl.style.width = `${clampedW}px`
+      this.barEl.style.left = `${Math.min(centeredLeft, maxAllowedLeft)}px`
+      this.barEl.style.right = "auto"
+      this.barEl.style.transform = "none"
+    }
+
+    const isCompactViewport = effectiveAvailWidth < 560 || cRect.height < 420
+    const isUltraNarrowViewport = effectiveAvailWidth < 430
     const subRect = this.measureVisibleSubtitleRect(container)
     const bottomLimit = cRect.bottom - bottomOffsetPx
     const topMargin = isCompactViewport || cRect.height < 300 ? 6 : 12
@@ -760,7 +899,7 @@ export class ClipBarController {
       : Math.floor(bottomLimit - topBarTop - 6)
     const canDockInternally = cRect.height >= 300 && cRect.width >= 260
 
-    // Measure natural bar height after applying/removing compact styling when docking internally
+    // Measure natural bar height after applying/removing compact & horizontal clamp styling when docking internally
     if (canDockInternally) {
       this.barEl.classList.remove("bs-clip-external")
       this.barEl.classList.remove("bs-clip-micro")
@@ -769,12 +908,24 @@ export class ClipBarController {
         this.refs.microExpandBtn.hidden = true
       }
       this.barEl.classList.toggle("bs-clip-compact", isCompactViewport)
-      this.barEl.style.left = ""
+      this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
+      applyHorizontalViewportClamp(8)
       this.barEl.style.maxHeight = ""
 
+      const scrollBodyEl = this.barEl.querySelector<HTMLElement>(".bs-clip-scroll-body")
+      const headEl = this.barEl.querySelector<HTMLElement>(".bs-clip-head")
+      const primaryBarEl = this.barEl.querySelector<HTMLElement>(".bs-clip-primary-bar")
+      const unclippedNaturalH =
+        scrollBodyEl && headEl && primaryBarEl
+          ? headEl.scrollHeight + scrollBodyEl.scrollHeight + primaryBarEl.scrollHeight + 22
+          : 0
       const measuredH = Math.max(
         110,
-        this.barEl.scrollHeight || this.barEl.getBoundingClientRect().height || barRect.height || 175
+        unclippedNaturalH ||
+          this.barEl.scrollHeight ||
+          this.barEl.getBoundingClientRect().height ||
+          barRect.height ||
+          175
       )
       const maxBottomH = Math.max(48, Math.floor(bottomLimit - cRect.top - 12))
       const effectiveBottomH = Math.min(measuredH, maxBottomH)
@@ -804,23 +955,35 @@ export class ClipBarController {
 
       this.currentDockEdge = dockEdge
       this.barEl.dataset.dockEdge = dockEdge
+      const isInternalMicro =
+        dockEdge === "top" ? maxTopH < 105 : maxBottomH < 105
+      this.barEl.classList.toggle("bs-clip-micro", isInternalMicro)
+      this.barEl.classList.toggle("is-micro-expanded", isInternalMicro && this.microExpanded)
+      if (this.refs?.microExpandBtn) {
+        this.refs.microExpandBtn.hidden = !isInternalMicro
+        this.refs.microExpandBtn.setAttribute(
+          "aria-expanded",
+          String(isInternalMicro && this.microExpanded)
+        )
+        this.refs.microExpandBtn.textContent =
+          isInternalMicro && this.microExpanded
+            ? t("收起微调", "Collapse", getUiLocale())
+            : t("展开微调", "Expand", getUiLocale())
+      }
+      applyHorizontalViewportClamp(8, isInternalMicro && !this.microExpanded ? 880 : 740)
+
       if (dockEdge === "top") {
-        if (maxTopH < 105) {
-          this.barEl.classList.add("bs-clip-micro")
-        }
         this.barEl.style.top = `${topMargin}px`
         this.barEl.style.bottom = "auto"
         this.barEl.style.maxHeight = `${maxTopH}px`
       } else {
-        if (maxBottomH < 105) {
-          this.barEl.classList.add("bs-clip-micro")
-        }
         this.barEl.style.top = "auto"
         this.barEl.style.bottom = `${bottomOffsetPx}px`
         this.barEl.style.maxHeight = `${maxBottomH}px`
       }
       this.syncDockToggleLabel()
       this.syncThumbSplay()
+      this.emitDockLayoutInfo(cRect, false)
       return
     }
 
@@ -836,13 +999,18 @@ export class ClipBarController {
 
       if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
         this.barEl.classList.remove("bs-clip-compact")
+        this.barEl.classList.remove("bs-clip-ultra-narrow")
         this.barEl.classList.remove("bs-clip-micro")
         this.barEl.classList.add("bs-clip-external")
-        const barW = Math.min(720, Math.max(260, window.innerWidth - 24))
+        this.barEl.style.right = ""
+        this.barEl.style.transform = ""
+        const extVw = vw > 0 ? vw : cRect.width
+        const barW = Math.min(720, Math.max(180, extVw - 16))
+        this.barEl.style.width = `${Math.round(barW)}px`
         const left = clampNumber(
-          cRect.left + (cRect.width - barW) / 2,
-          12,
-          Math.max(12, window.innerWidth - barW - 12)
+          visLeft + (visWidth - barW) / 2,
+          8,
+          Math.max(8, extVw - barW - 8)
         )
         const dockBelow = availBelow >= naturalBarH || availBelow >= availAbove
         this.barEl.style.left = `${Math.round(left)}px`
@@ -858,6 +1026,7 @@ export class ClipBarController {
           this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
         }
         this.syncThumbSplay()
+        this.emitDockLayoutInfo(cRect, true)
         return
       }
     }
@@ -866,7 +1035,7 @@ export class ClipBarController {
     // subtitle rect AND native progress bar, AND honor `dockPreference` when no subtitle blocks bottom!
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
-    this.barEl.style.left = ""
+    this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
 
     let useBottomBand: boolean
     let strictMaxH: number
@@ -889,6 +1058,13 @@ export class ClipBarController {
     const isMicro = strictMaxH < 130 || cRect.height < 280
     this.barEl.classList.toggle("bs-clip-micro", isMicro)
     this.barEl.classList.toggle("is-micro-expanded", isMicro && this.microExpanded)
+    applyHorizontalViewportClamp(8, isMicro && !this.microExpanded ? 880 : 740)
+    if (this.refs?.microSummaryEl) {
+      const spanSec = Math.max(0, this.endSec - this.startSec)
+      this.refs.microSummaryEl.textContent = isUltraNarrowViewport
+        ? `${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)}`
+        : `A ${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)} · ${formatDisplayTime(spanSec)}`
+    }
     if (this.refs?.microExpandBtn) {
       this.refs.microExpandBtn.hidden = !isMicro
       this.refs.microExpandBtn.setAttribute("aria-expanded", String(isMicro && this.microExpanded))
@@ -913,6 +1089,29 @@ export class ClipBarController {
     }
     this.syncDockToggleLabel()
     this.syncThumbSplay()
+    this.emitDockLayoutInfo(cRect, false)
+  }
+
+  private emitDockLayoutInfo(cRect: DOMRect, isExternal: boolean): void {
+    if (!this.deps.onDockLayoutChange || !this.barEl) return
+    if (isExternal) {
+      this.deps.onDockLayoutChange({
+        open: true,
+        dockEdge: "external",
+        topPx: 0,
+        bottomPx: 0
+      })
+      return
+    }
+    const r = this.barEl.getBoundingClientRect()
+    const topPx = Math.max(0, Math.round(r.top - cRect.top))
+    const bottomPx = Math.max(topPx, Math.round(r.bottom - cRect.top))
+    this.deps.onDockLayoutChange({
+      open: true,
+      dockEdge: this.currentDockEdge,
+      topPx,
+      bottomPx
+    })
   }
 
   /**
@@ -1143,7 +1342,8 @@ export class ClipBarController {
   }
 
   public close(options: { restorePreview?: boolean } = {}): void {
-    this.removeComplianceBlockedBanner()
+    const hadComplianceBanner = Boolean(this.complianceBlockedBanner)
+    this.removeComplianceBlockedBanner(false)
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
     this.detachLayoutObservers()
@@ -1160,7 +1360,15 @@ export class ClipBarController {
       this.barEl = null
       this.refs = null
     }
-    if (wasOpen) {
+    if (wasOpen || hadComplianceBanner) {
+      if (wasOpen) {
+        this.deps.onDockLayoutChange?.({
+          open: false,
+          dockEdge: "bottom",
+          topPx: 0,
+          bottomPx: 0
+        })
+      }
       this.deps.onOpenStateChange?.(false)
     }
   }
@@ -1171,7 +1379,7 @@ export class ClipBarController {
     this.lastQualitySignature = ""
     this.verifyGeneration++
     this.stopPreview(false)
-    if (this.busy || this.open) {
+    if (this.busy || this.isOpen()) {
       this.close({ restorePreview: false })
     }
   }
@@ -1644,7 +1852,8 @@ export class ClipBarController {
         doDownload(result.blob, filename)
         const doneLocale = getUiLocale()
         const snappedNote =
-          Math.abs(result.actualStartSec - this.startSec) >= 0.8
+          Math.abs(result.actualStartSec - this.startSec) >= 0.8 ||
+          Math.abs(result.actualEndSec - this.endSec) >= 0.8
             ? t(
                 `（实际保存 ${formatDisplayTime(result.actualStartSec)} - ${formatDisplayTime(
                   result.actualEndSec
@@ -1777,6 +1986,7 @@ export class ClipBarController {
     const titleSpan = document.createElement("span")
     titleSpan.className = "bs-clip-title"
     const titleTextEl = document.createElement("span")
+    titleTextEl.className = "bs-clip-title-text"
     titleTextEl.textContent = t("保存公开视频片段", "Save public clip", locale)
     titleSpan.append(createIconElement("scissors", 15), titleTextEl)
     const limitPill = document.createElement("span")
@@ -1864,6 +2074,7 @@ export class ClipBarController {
     const closeBtn = document.createElement("button")
     closeBtn.type = "button"
     closeBtn.className = "bs-btn-icon"
+    closeBtn.dataset.role = "clip-close-btn"
     closeBtn.title = t("关闭", "Close", locale)
     closeBtn.setAttribute("aria-label", t("关闭", "Close", locale))
     closeBtn.appendChild(createIconElement("close", 14))
@@ -2115,7 +2326,7 @@ export class ClipBarController {
     })
 
     actionsDiv.append(previewBtn, loopBtn, cancelBtn, exportBtn)
-    controlsRow.append(presetWell, points, actionsDiv)
+    controlsRow.append(presetWell, points)
 
     // Secondary status line (errors, retry, pre-notice)
     const foot = document.createElement("div")
@@ -2187,7 +2398,19 @@ export class ClipBarController {
     const detailsPre = document.createElement("pre")
     detailsWrap.append(detailsSummary, detailsPre)
 
-    bar.append(head, filmWell, controlsRow, foot, progressWrap, noticeWrap, detailsWrap)
+    // R3-P2-3: 3-zone structure so Close/Dock (top) and Save/Cancel/Preview (bottom) stay 100%
+    // visible & clickable without scrolling even on 295px viewports!
+    const scrollBody = document.createElement("div")
+    scrollBody.className = "bs-clip-scroll-body"
+    scrollBody.dataset.role = "clip-scroll-body"
+    scrollBody.append(filmWell, controlsRow, foot, noticeWrap, detailsWrap)
+
+    const primaryBar = document.createElement("div")
+    primaryBar.className = "bs-clip-primary-bar"
+    primaryBar.dataset.role = "clip-primary-bar"
+    primaryBar.append(actionsDiv, progressWrap)
+
+    bar.append(head, scrollBody, primaryBar)
     root.appendChild(bar)
     this.barEl = bar
     this.refs = {
@@ -2388,7 +2611,10 @@ export class ClipBarController {
     // Range slider geometry & filmstrip ticks
     const spanSec = Math.max(0, this.endSec - this.startSec)
     r.moveGrip.textContent = formatDisplayTime(spanSec)
-    r.microSummaryEl.textContent = `A ${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)} · ${formatDisplayTime(spanSec)}`
+    const ultraNarrowBar = Boolean(this.barEl?.classList?.contains?.("bs-clip-ultra-narrow"))
+    r.microSummaryEl.textContent = ultraNarrowBar
+      ? `${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)}`
+      : `A ${formatDisplayTime(this.startSec)}–${formatDisplayTime(this.endSec)} · ${formatDisplayTime(spanSec)}`
     if (dur > 0) {
       const startPct = clampNumber((this.startSec / dur) * 100, 0, 100)
       const endPct = clampNumber((this.endSec / dur) * 100, startPct, 100)
