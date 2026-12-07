@@ -338,31 +338,106 @@ const INSTALL = `(async () => {
       saveVisible: vis(save)
     };
   };
-  const textVsForeign = (root, foreignEls) => {
-    let max = 0;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    let n;
-    while ((n = walker.nextNode())) {
-      if (!n.textContent || !n.textContent.trim()) continue;
-      if (foreignEls.some((el) => el && el.contains(n))) continue;
-      const range = document.createRange();
-      range.selectNodeContents(n);
-      const list = range.getClientRects();
-      const parentRect = root.getBoundingClientRect();
-      for (let i = 0; i < list.length; i++) {
-        const r = list[i];
-        if (r.width <= 0 || r.height <= 0) continue;
-        if (r.right > parentRect.right + 0.5 || r.left < parentRect.left - 0.5) max = Math.max(max, 1);
-        for (const el of foreignEls) {
-          if (!el || el.hidden) continue;
-          const cs = getComputedStyle(el);
-          if (cs.display === "none") continue;
-          max = Math.max(max, boxIntersect(r, el.getBoundingClientRect()));
+  const paintedEl = (el) => {
+    if (!el || el.hidden) return false;
+    const cs = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) <= 0 || box.width <= 0 || box.height <= 0) return false;
+    if (typeof el.checkVisibility === "function") {
+      return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+    }
+    return true;
+  };
+  const rowTextAudit = (owners) => {
+    const visible = owners.filter(paintedEl);
+    let lineCount = 0;
+    let overflow = 0;
+    let hit = 0;
+    let missingLines = 0;
+    for (const owner of visible) {
+      const ownerBox = owner.getBoundingClientRect();
+      const walker = document.createTreeWalker(owner, NodeFilter.SHOW_TEXT);
+      let n;
+      let ownerLines = 0;
+      while ((n = walker.nextNode())) {
+        if (!n.textContent || !n.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        const list = range.getClientRects();
+        for (let i = 0; i < list.length; i++) {
+          const r = list[i];
+          if (r.width <= 0 || r.height <= 0) continue;
+          ownerLines++;
+          lineCount++;
+          if (r.left < ownerBox.left - 0.5 || r.right > ownerBox.right + 0.5 || r.top < ownerBox.top - 0.5 || r.bottom > ownerBox.bottom + 0.5) overflow++;
+          for (const other of visible) {
+            if (other === owner) continue;
+            hit = Math.max(hit, boxIntersect(r, other.getBoundingClientRect()));
+          }
         }
       }
+      if (ownerLines === 0) missingLines++;
     }
-    return Math.round(max * 100) / 100;
+    return { lineCount, overflow, hit: Math.round(hit * 100) / 100, missingLines };
   };
+  const hitCenters = (els, shadow) => {
+    const host = document.getElementById("bilishot-overlay-host");
+    return els.filter(paintedEl).map((el) => {
+      const visOk = typeof el.checkVisibility === "function"
+        ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) !== false
+        : true;
+      const b = el.getBoundingClientRect();
+      let cx = b.left + b.width / 2;
+      let cy = b.top + b.height / 2;
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let n;
+      let best = 0;
+      while ((n = walker.nextNode())) {
+        if (!n.textContent || !n.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        const list = range.getClientRects();
+        for (let i = 0; i < list.length; i++) {
+          const r = list[i];
+          const area = r.width * r.height;
+          if (area > best) {
+            best = area;
+            cx = r.left + r.width / 2;
+            cy = r.top + r.height / 2;
+          }
+        }
+      }
+      cx = Math.min(Math.max(cx, b.left + 1), b.right - 1);
+      cy = Math.min(Math.max(cy, b.top + 1), b.bottom - 1);
+      cx = Math.min(Math.max(cx, 1), window.innerWidth - 1);
+      cy = Math.min(Math.max(cy, 1), window.innerHeight - 1);
+      const inner = shadow.elementFromPoint(cx, cy);
+      const outer = document.elementFromPoint(cx, cy);
+      const innerOk = Boolean(
+        inner &&
+          (inner === el ||
+            el.contains(inner) ||
+            boxIntersect(b, inner.getBoundingClientRect()) === 0)
+      );
+      const outerOk = Boolean(
+        outer &&
+          (outer === el ||
+            el.contains(outer) ||
+            outer.contains(el) ||
+            outer === host ||
+            (host && (host === outer || host.contains(outer) || outer.contains(host))))
+      );
+      return {
+        role: el.dataset.role || el.className,
+        visOk,
+        innerOk,
+        outerOk,
+        innerRole: inner && ((inner.dataset && inner.dataset.role) || inner.className || inner.nodeName),
+        ok: visOk && innerOk && outerOk
+      };
+    });
+  };
+
   const capSnap = (shadow) => {
     const painted = (el) => {
       if (!el || el.hidden) return false;
@@ -425,7 +500,7 @@ const INSTALL = `(async () => {
 
   window.__cap = {
     setLanguageMode, makeCtrl, mount, q, grantOf, track, maxPairIntersection, maxTextIntersect,
-    kidGeom, pairActions, capSnap, textVsForeign, player,
+    kidGeom, pairActions, capSnap, rowTextAudit, hitCenters, player,
     grantGuest: grantOf([80, 64, 32, 16], [track(32, 852, 480, "480P")]),
     grantTrue480: grantOf([32, 16], [track(32, 852, 480, "480P")]),
     grantSingleCap: grantOf([80, 64, 32], [track(32, 852, 480, "480P")]),
@@ -752,11 +827,13 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             const preview = C.q(m.shadow, "clip-preview-btn");
             const loop = C.q(m.shadow, "clip-loop-btn");
             const switchBtn = C.q(m.shadow, "clip-quality-cap-switch");
-            const restore = C.q(m.shadow, "clip-frame-preview-restore-btn");
+            const capTextEl = C.q(m.shadow, "clip-quality-cap-text");
+            const note = C.q(m.shadow, "clip-quality-cap-note");
             const pairs = C.pairActions(actions);
             const snap = C.capSnap(m.shadow);
-            const row4TextHit = C.textVsForeign(status, [switchBtn, restore, preview, loop, save, perm]);
-            const row5TextHit = C.textVsForeign(actions, [preview, loop, save]);
+            const row4Audit = C.rowTextAudit([capTextEl, switchBtn]);
+            const row5Audit = C.rowTextAudit([perm, preview, loop, save]);
+            const hits = C.hitCenters([note, switchBtn, perm, preview, loop, save], m.shadow);
             return {
               width: ${width},
               lang: "${lang}",
@@ -766,8 +843,9 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
               overflow: bar.scrollWidth > bar.clientWidth + 0.5,
               statusIntersect: C.maxPairIntersection(status),
               textIntersect: C.maxTextIntersect(status),
-              row4TextHit,
-              row5TextHit,
+              row4Audit,
+              row5Audit,
+              hits,
               noteVisible: snap.noteVisible,
               switchVisible: snap.switchVisible,
               statusKids: C.kidGeom(status),
@@ -870,7 +948,19 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__busy = { ctrl, ...m }; })()"
         )
         await typeInput("bs-clip-end", "not-a-time")
-        await new Promise((r) => setTimeout(r, 170))
+        const opDeadline = Date.now() + 800
+        while (Date.now() < opDeadline) {
+          await evalInPage(`(async () => {
+            const el = document.getElementById("bilishot-overlay-host").shadowRoot.querySelector('[data-role="clip-export-btn"]');
+            const anims = typeof el.getAnimations === "function" ? el.getAnimations() : [];
+            if (anims.length) await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+          })()`)
+          const op = await evalInPage<number>(
+            `Number(getComputedStyle(document.getElementById("bilishot-overlay-host").shadowRoot.querySelector('[data-role="clip-export-btn"]')).opacity)`
+          )
+          if (op <= 0.55) break
+          await new Promise((r) => setTimeout(r, 20))
+        }
         const snap = await evalInPage(`window.__cap.capSnap(window.__busy.shadow)`)
         await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
         return snap
@@ -906,10 +996,12 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
               noteH: snap.noteH,
               ctaGap: pairs.ctaGap,
               sameRow: pairs.sameRow,
-              row4TextHit: C.textVsForeign(status, [switchBtn, preview, loop, save, perm]),
-              row5TextHit: C.textVsForeign(actions, [preview, loop, save]),
+              row4Audit: C.rowTextAudit([C.q(m.shadow, "clip-quality-cap-text"), switchBtn]),
+              row5Audit: C.rowTextAudit([perm, preview, loop, save]),
+              hits: C.hitCenters([C.q(m.shadow, "clip-quality-cap-note"), switchBtn, perm, preview, loop, save], m.shadow),
               permVisible: pairs.permVisible,
-              noteVisible: snap.noteVisible
+              noteVisible: snap.noteVisible,
+              switchVisible: snap.switchVisible
             };
           })()`)
         const waitCompact = async (want: boolean) => {
@@ -928,14 +1020,17 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
         await setViewport(520, 900)
         await waitCompact(true)
         const at520 = await snapAt()
+        await setViewport(1365, 900)
+        await waitCompact(false)
+        const from520 = await snapAt()
         await setViewport(390, 900)
         await waitCompact(true)
         const at390 = await snapAt()
         await setViewport(1365, 900)
         await waitCompact(false)
-        const wideBack = await snapAt()
+        const from390 = await snapAt()
         await evalInPage(`window.__liveResize.ctrl.destroy(); window.__liveResize.host.remove();`)
-        return { wideOpen, at520, at390, wideBack }
+        return { wideOpen, at520, from520, at390, from390 }
       }
       const liveEn = await runLiveResize("en")
       const liveZh = await runLiveResize("zh")
@@ -1016,9 +1111,19 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       expect(row.overflow, `${row.width}-${row.lang} overflow`).toBe(false)
       expect(row.statusIntersect, `${row.width}-${row.lang} intersect`).toBe(0)
       expect(row.textIntersect, `${row.width}-${row.lang} text`).toBe(0)
-      expect(row.row4TextHit, `${row.width}-${row.lang} row4 text`).toBe(0)
-      expect(row.row5TextHit, `${row.width}-${row.lang} row5 text`).toBe(0)
+      expect(row.row4Audit.lineCount, `${row.width}-${row.lang} row4 lines`).toBeGreaterThan(0)
+      expect(row.row4Audit.overflow, `${row.width}-${row.lang} row4 overflow`).toBe(0)
+      expect(row.row4Audit.hit, `${row.width}-${row.lang} row4 hit`).toBe(0)
+      expect(row.row4Audit.missingLines, `${row.width}-${row.lang} row4 missing`).toBe(0)
+      expect(row.row5Audit.lineCount, `${row.width}-${row.lang} row5 lines`).toBeGreaterThan(0)
+      expect(row.row5Audit.overflow, `${row.width}-${row.lang} row5 overflow`).toBe(0)
+      expect(row.row5Audit.hit, `${row.width}-${row.lang} row5 hit`).toBe(0)
+      expect(row.row5Audit.missingLines, `${row.width}-${row.lang} row5 missing`).toBe(0)
+      for (const h of row.hits) {
+        expect(h.ok, `${row.width}-${row.lang} ${h.role} vis=${h.visOk} in=${h.innerOk} out=${h.outerOk} hit=${h.innerRole}`).toBe(true)
+      }
       expect(row.noteVisible, `${row.width}-${row.lang} note painted`).toBe(true)
+      expect(row.switchVisible, `${row.width}-${row.lang} switch`).toBe(true)
       expect(row.actionPair, `${row.width}-${row.lang} actions`).toBe(0)
       expect(row.permVisible, `${row.width}-${row.lang} perm`).toBe(true)
       expect(row.previewVisible).toBe(true)
@@ -1037,6 +1142,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     expect(results.four390zhNoRec.capText).toBe("公开最高 480P")
     expect(results.four390zhNoRec.capText.endsWith("·")).toBe(false)
     expect(results.four390zhNoRec.switchHidden).toBe(true)
+    expect(results.four390zhNoRec.switchVisible).toBe(false)
     expect(results.four390zhNoRec.toggleHidden).toBe(true)
 
     for (const [lang, pack] of [
@@ -1085,7 +1191,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     expect(results.illegalEn.endErrVisible).toBe(true)
     expect(results.illegalEn.endErrW).toBeGreaterThan(0)
     expect(results.illegalEn.endErrH).toBeGreaterThan(0)
-    expect(results.illegalEn.saveOpacity).toBeLessThan(0.9)
+    expect(results.illegalEn.saveOpacity).toBeLessThanOrEqual(0.55)
     expect(results.illegalEn.labelAria).toMatch(/record while playing/)
     expect(results.illegalZh.inputB).toBe("not-a-time")
     expect(results.illegalZh.endErr).toBe("请填写视频以内的时间，如 01:25")
@@ -1093,7 +1199,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     expect(results.illegalZh.endErrVisible).toBe(true)
     expect(results.illegalZh.endErrW).toBeGreaterThan(0)
     expect(results.illegalZh.saveDisabled).toBe(true)
-    expect(results.illegalZh.saveOpacity).toBeLessThan(0.9)
+    expect(results.illegalZh.saveOpacity).toBeLessThanOrEqual(0.55)
     expect(results.illegalZh.labelAria).toMatch(/边播边录/)
     for (const [lang, live] of [
       ["en", results.liveEn],
@@ -1101,25 +1207,38 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     ] as const) {
       expect(live.wideOpen.innerWidth, lang).toBeGreaterThanOrEqual(1200)
       expect(live.wideOpen.compact, lang).toBe(false)
-      expect(live.wideOpen.capText, lang).toMatch(/1080P/)
-      expect(live.wideOpen.capText, lang).toMatch(/switch player quality|原画/)
+      expect(live.wideOpen.capText, lang).toBe(
+        lang === "en"
+          ? "Guest Quick Save caps at 480P · For 1080P, switch player quality first"
+          : "游客公开流最高 480P（不读 B 站登录态）· 需 1080P 原画请先切播放器画质"
+      )
       expect(live.wideOpen.ctaGap, lang).toBeGreaterThanOrEqual(8)
+      expect(live.wideOpen.noteVisible, lang).toBe(true)
+      expect(live.wideOpen.switchVisible, lang).toBe(true)
       expect(live.at520.innerWidth, lang).toBe(520)
       expect(live.at520.compact, lang).toBe(true)
-      expect(live.at520.capText, lang).not.toMatch(/1080P/)
-      expect(live.at520.capText, lang).not.toMatch(/·/)
-      expect(live.at520.row4TextHit, lang).toBe(0)
-      expect(live.at520.row5TextHit, lang).toBe(0)
+      expect(live.at520.capText, lang).toBe(lang === "en" ? "Max 480P" : "公开最高 480P")
+      expect(live.at520.noteVisible, lang).toBe(true)
+      expect(live.at520.noteH, lang).toBeGreaterThan(0)
+      expect(live.at520.noteH, lang).toBeLessThanOrEqual(28)
+      expect(live.at520.switchVisible, lang).toBe(true)
+      expect(live.at520.row4Audit.hit, lang).toBe(0)
+      expect(live.at520.row5Audit.hit, lang).toBe(0)
+      expect(live.from520.innerWidth, lang).toBeGreaterThanOrEqual(1200)
+      expect(live.from520.compact, lang).toBe(false)
+      expect(live.from520.capText, lang).toBe(live.wideOpen.capText)
+      expect(live.from520.ctaGap, lang).toBeGreaterThanOrEqual(8)
       expect(live.at390.innerWidth, lang).toBe(390)
       expect(live.at390.compact, lang).toBe(true)
-      expect(live.at390.capText, lang).not.toMatch(/1080P/)
-      expect(live.at390.capText, lang).not.toMatch(/·/)
-      expect(live.at390.row4TextHit, lang).toBe(0)
-      expect(live.wideBack.innerWidth, lang).toBeGreaterThanOrEqual(1200)
-      expect(live.wideBack.compact, lang).toBe(false)
-      expect(live.wideBack.capText, lang).toMatch(/1080P/)
-      expect(live.wideBack.capText, lang).toMatch(/switch player quality|原画/)
-      expect(live.wideBack.ctaGap, lang).toBeGreaterThanOrEqual(8)
+      expect(live.at390.capText, lang).toBe(lang === "en" ? "Max 480P" : "公开最高 480P")
+      expect(live.at390.noteVisible, lang).toBe(true)
+      expect(live.at390.noteH, lang).toBeGreaterThan(0)
+      expect(live.at390.noteH, lang).toBeLessThanOrEqual(28)
+      expect(live.at390.switchVisible, lang).toBe(true)
+      expect(live.from390.innerWidth, lang).toBeGreaterThanOrEqual(1200)
+      expect(live.from390.compact, lang).toBe(false)
+      expect(live.from390.capText, lang).toBe(live.wideOpen.capText)
+      expect(live.from390.ctaGap, lang).toBeGreaterThanOrEqual(8)
     }
   }, 180_000)
 
