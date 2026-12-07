@@ -948,9 +948,13 @@ describe("Real Headless Chromium E2E: Onboarding Dot, English Capsule Zero-Overf
       expect(results.clipQualityCheck.exportedVideoId).toBe(16)
       expect(results.clipQualityCheck.capNoteEn).toContain("480P")
       expect(results.clipQualityCheck.capNoteEn).toContain("1080P")
+      expect(results.clipQualityCheck.capNoteEn).toContain("Guest Quick Save caps at")
+      expect(results.clipQualityCheck.capNoteEn).toContain("Record while playing →")
       expect(/[\u4e00-\u9fff]/.test(results.clipQualityCheck.capNoteEn)).toBe(false)
       expect(results.clipQualityCheck.capNoteZh).toContain("480P")
       expect(results.clipQualityCheck.capNoteZh).toContain("1080P")
+      expect(results.clipQualityCheck.capNoteZh).toContain("游客公开流最高")
+      expect(results.clipQualityCheck.capNoteZh).toContain("改用边播边录 →")
       expect(results.clipQualityCheck.titleEn).toContain("Save public clip")
       expect(results.clipQualityCheck.titleZh).toContain("保存公开视频片段")
 

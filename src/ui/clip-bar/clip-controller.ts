@@ -31,6 +31,13 @@ import {
   groupBestDashVideoQualities,
   selectBestDashStreams
 } from "../../core/clipper/sidx-parser"
+import {
+  formatFirstQuickSavePermissionHint,
+  formatPublicQualityCapBannerText,
+  formatPublicQualityCapControlHint,
+  formatPublicQualityCapSwitchLabel,
+  resolvePublicQualityCap
+} from "../../core/clipper/public-quality-cap"
 import type { ClipProgress, DashStreamInfo } from "../../core/clipper/types"
 import {
   formatComplianceReason,
@@ -180,7 +187,11 @@ interface ClipBarRefs {
   streamDot: HTMLSpanElement
   streamText: HTMLSpanElement
   qualitySelectEl: HTMLSelectElement
+  qualityCapLabelEl: HTMLButtonElement
+  qualityCapLabelTextEl: HTMLSpanElement
   qualityCapNoteEl: HTMLSpanElement
+  qualityCapTextEl: HTMLSpanElement
+  qualityCapSwitchBtn: HTMLButtonElement
   preset15Btn: HTMLButtonElement
   preset30Btn: HTMLButtonElement
   presetFromNowBtn: HTMLButtonElement
@@ -217,6 +228,8 @@ interface ClipBarRefs {
   framePreviewTextEl: HTMLSpanElement
   framePreviewRestoreBtn: HTMLButtonElement
   preNoticeEl: HTMLSpanElement
+  permHintEl: HTMLSpanElement
+  permHintTextEl: HTMLSpanElement
   exportBtn: HTMLButtonElement
   cancelBtn: HTMLButtonElement
   progressWrap: HTMLDivElement
@@ -2772,29 +2785,28 @@ export class ClipBarController {
     return t(`快速保存${safeH}`, `Quick Save${safeH}`, locale)
   }
 
-  private getQualityCapExplanation(locale: "zh" | "en"): string | null {
+  private switchToRecorderEngine(): void {
+    if (this.preferredEngine === "recorder") return
+    this.preferredEngine = "recorder"
+    this.setNoticeSource(null)
+    this.syncDom()
+  }
+
+  private getPublicQualityCapState(locale: "zh" | "en") {
     const grant = this.getVerifiedGrant()
     if (!grant || !grant.hasDash || !grant.playInfo?.dash || this.preferredEngine === "recorder") {
       return null
     }
     const qualities = this.getAvailableQualities()
     if (qualities.length === 0) return null
-    const maxPublicTrack = qualities[0]
-    const maxPublicHeight = maxPublicTrack.height ?? 0
-    const maxPublicLabel = formatDashQualityLabel(maxPublicTrack)
-    const playerHeight = this.deps.getVideo()?.videoHeight ?? 0
-
-    // Show calm explanation when player is currently playing higher resolution than what
-    // unauthenticated public playurl returned (e.g. player 1080P vs guest stream 480P/720P).
-    if (maxPublicHeight > 0 && playerHeight > maxPublicHeight + 60) {
-      const playerLabel = `${playerHeight}P`
-      return t(
-        `公开快速保存不读取账号登录态，本视频最高提供 ${maxPublicLabel}；如需按当前 ${playerLabel} 画面保存，可改用边播边录`,
-        `Guest Quick Save caps at ${maxPublicLabel} here (no account access). Switch to Record while playing for current ${playerLabel}.`,
-        locale
-      )
-    }
-    return null
+    return resolvePublicQualityCap(
+      {
+        maxPublicTrack: qualities[0],
+        acceptQualities: grant.playInfo.dash.acceptQualities,
+        playerHeight: this.deps.getVideo()?.videoHeight ?? 0
+      },
+      locale
+    )
   }
 
   private isJobOwner(
@@ -3324,7 +3336,24 @@ export class ClipBarController {
         this.setSelectedQualityId(nextId)
       }
     })
-    streamGroup.append(streamBadge, qualitySelectEl)
+    const qualityCapLabelEl = document.createElement("button")
+    qualityCapLabelEl.type = "button"
+    qualityCapLabelEl.className = "bs-clip-quality-cap-label"
+    qualityCapLabelEl.dataset.role = "clip-quality-cap-label"
+    qualityCapLabelEl.hidden = true
+    const qualityCapLabelTextEl = document.createElement("span")
+    qualityCapLabelTextEl.dataset.role = "clip-quality-cap-label-text"
+    qualityCapLabelEl.append(qualityCapLabelTextEl, createIconElement("info", 12))
+    qualityCapLabelEl.addEventListener("click", (e) => {
+      e.stopPropagation()
+      if (!this.refs || this.refs.qualityCapNoteEl.hidden) return
+      this.refs.qualityCapNoteEl.classList.add("is-highlighted")
+      this.refs.qualityCapSwitchBtn.focus()
+      if (typeof this.refs.qualityCapNoteEl.scrollIntoView === "function") {
+        this.refs.qualityCapNoteEl.scrollIntoView({ block: "nearest", inline: "nearest" })
+      }
+    })
+    streamGroup.append(streamBadge, qualitySelectEl, qualityCapLabelEl)
 
     const toggleEngineBtn = document.createElement("button")
     toggleEngineBtn.type = "button"
@@ -3702,7 +3731,14 @@ export class ClipBarController {
       void this.startExport(false)
     })
 
-    actionsDiv.append(previewBtn, loopBtn, cancelBtn, exportBtn)
+    const permHintEl = document.createElement("span")
+    permHintEl.className = "bs-clip-perm-hint"
+    permHintEl.dataset.role = "clip-perm-pre-notice"
+    permHintEl.hidden = true
+    const permHintTextEl = document.createElement("span")
+    permHintTextEl.dataset.role = "clip-perm-pre-notice-text"
+    permHintEl.append(createIconElement("lock", 11), permHintTextEl)
+    actionsDiv.append(previewBtn, loopBtn, cancelBtn, permHintEl, exportBtn)
     controlsRow.append(presetWell, points)
 
     // Secondary status line (errors, retry, pre-notice)
@@ -3744,9 +3780,21 @@ export class ClipBarController {
     preNoticeEl.className = "bs-sub-note"
     preNoticeEl.hidden = true
     const qualityCapNoteEl = document.createElement("span")
-    qualityCapNoteEl.className = "bs-clip-quality-cap-note"
+    qualityCapNoteEl.className = "bs-clip-quality-cap-banner"
     qualityCapNoteEl.dataset.role = "clip-quality-cap-note"
     qualityCapNoteEl.hidden = true
+    const qualityCapTextEl = document.createElement("span")
+    qualityCapTextEl.className = "bs-clip-quality-cap-text"
+    qualityCapTextEl.dataset.role = "clip-quality-cap-text"
+    const qualityCapSwitchBtn = document.createElement("button")
+    qualityCapSwitchBtn.type = "button"
+    qualityCapSwitchBtn.className = "bs-clip-quality-cap-switch"
+    qualityCapSwitchBtn.dataset.role = "clip-quality-cap-switch"
+    qualityCapSwitchBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.switchToRecorderEngine()
+    })
+    qualityCapNoteEl.append(createIconElement("info", 12), qualityCapTextEl, qualityCapSwitchBtn)
     statusDiv.append(
       framePreviewPillEl,
       framePreviewRestoreBtn,
@@ -3824,7 +3872,11 @@ export class ClipBarController {
       streamDot,
       streamText,
       qualitySelectEl,
+      qualityCapLabelEl,
+      qualityCapLabelTextEl,
       qualityCapNoteEl,
+      qualityCapTextEl,
+      qualityCapSwitchBtn,
       preset15Btn,
       preset30Btn,
       presetFromNowBtn,
@@ -3861,6 +3913,8 @@ export class ClipBarController {
       framePreviewTextEl,
       framePreviewRestoreBtn,
       preNoticeEl,
+      permHintEl,
+      permHintTextEl,
       exportBtn,
       cancelBtn,
       progressWrap,
@@ -4081,20 +4135,25 @@ export class ClipBarController {
         )
       }
       r.qualitySelectEl.value = String(activeQualityId)
-      r.qualitySelectEl.hidden = false
-      r.qualitySelectEl.disabled = this.busy || qualities.length <= 1
     } else {
-      r.qualitySelectEl.hidden = true
       r.qualitySelectEl.disabled = true
     }
-
-    const capNote = !this.busy && grant && validation.valid ? this.getQualityCapExplanation(locale) : null
-    if (capNote) {
-      r.qualityCapNoteEl.hidden = false
-      r.qualityCapNoteEl.textContent = capNote
+    const showQualitySelect = qualities.length >= 2 && activeQualityId !== null
+    const showQualityLabel = qualities.length === 1 && activeQualityId !== null
+    r.qualitySelectEl.hidden = !showQualitySelect
+    r.qualitySelectEl.disabled = this.busy || !showQualitySelect
+    if (showQualityLabel) {
+      const maxPublicLabel = formatDashQualityLabel(qualities[0])
+      const hint = formatPublicQualityCapControlHint(locale, maxPublicLabel)
+      r.qualityCapLabelEl.hidden = false
+      r.qualityCapLabelTextEl.textContent = maxPublicLabel
+      r.qualityCapLabelEl.title = hint
+      r.qualityCapLabelEl.setAttribute("aria-label", hint)
     } else {
-      r.qualityCapNoteEl.hidden = true
-      r.qualityCapNoteEl.textContent = ""
+      r.qualityCapLabelEl.hidden = true
+      r.qualityCapLabelTextEl.textContent = ""
+      r.qualityCapLabelEl.title = ""
+      r.qualityCapLabelEl.setAttribute("aria-label", "")
     }
     r.preset15Btn.classList.toggle("active", this.activePreset === "last15")
     r.preset30Btn.classList.toggle("active", this.activePreset === "last30")
@@ -4208,6 +4267,28 @@ export class ClipBarController {
       r.framePreviewRestoreBtn.hidden = true
     }
 
+    const framePreviewActive =
+      (isStartFramePreview || isEndFramePreview) && Boolean(this.previewRestore)
+    const capState =
+      !this.busy && grant && validation.valid ? this.getPublicQualityCapState(locale) : null
+    if (capState?.capped) {
+      r.qualityCapNoteEl.hidden = false
+      r.qualityCapNoteEl.classList.toggle("is-compact", framePreviewActive)
+      r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
+        maxPublicLabel: capState.maxPublicLabel,
+        higherLabel: capState.higherLabel,
+        compact: framePreviewActive
+      })
+      r.qualityCapSwitchBtn.hidden = !canRecord
+      r.qualityCapSwitchBtn.textContent = formatPublicQualityCapSwitchLabel(locale)
+      r.qualityCapSwitchBtn.disabled = this.busy || !canRecord
+    } else {
+      r.qualityCapNoteEl.hidden = true
+      r.qualityCapNoteEl.classList.remove("is-compact", "is-highlighted")
+      r.qualityCapTextEl.textContent = ""
+      r.qualityCapSwitchBtn.hidden = true
+    }
+
     r.previewBtn.disabled = this.busy || !validation.valid
     r.previewBtn.replaceChildren(
       createIconElement(this.previewing ? "stop" : "play", 12),
@@ -4240,17 +4321,17 @@ export class ClipBarController {
       r.toggleEngineBtn.hidden = true
     }
 
-    // Pre-notice (tell user BEFORE clicking what will happen)
+    // Pre-notice: first-auth lives next to Save; recorder hint stays on the status row.
     if (!this.busy && grant && validation.valid) {
       if (!isRecorder && this.hasQuickSavePerm === false) {
-        r.preNoticeEl.hidden = false
-        r.preNoticeEl.textContent = t(
-          "首次快速保存需要浏览器授权",
-          "First Quick Save asks for browser permission",
-          locale
-        )
+        r.permHintEl.hidden = false
+        r.permHintTextEl.textContent = formatFirstQuickSavePermissionHint(locale)
+        r.preNoticeEl.hidden = true
+        r.preNoticeEl.textContent = ""
       } else if (isRecorder && canRecord) {
         const secs = Math.max(1, Math.round(validation.durationSec))
+        r.permHintEl.hidden = true
+        r.permHintTextEl.textContent = ""
         r.preNoticeEl.hidden = false
         r.preNoticeEl.textContent = t(
           `当前使用边播边录：将播放一遍所选区间（约 ${secs} 秒）并在本机导出，无需额外权限`,
@@ -4258,9 +4339,13 @@ export class ClipBarController {
           locale
         )
       } else {
+        r.permHintEl.hidden = true
+        r.permHintTextEl.textContent = ""
         r.preNoticeEl.hidden = true
       }
     } else {
+      r.permHintEl.hidden = true
+      r.permHintTextEl.textContent = ""
       r.preNoticeEl.hidden = true
     }
 
