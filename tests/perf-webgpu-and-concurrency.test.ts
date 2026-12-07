@@ -4,6 +4,7 @@ import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { gunzipSync } from "node:zlib"
 import * as esbuild from "esbuild"
 import { describe, expect, it } from "vitest"
 import {
@@ -47,9 +48,11 @@ import {
   analyzeSubtitleStripGeometry,
   buildSubtitleGlyphMask,
   computeGlyphMaskDice,
+  computeGlyphSwapTemporalCounts,
   computeGlyphSwapTemporalStability,
   computeSubtitleStripBounds,
   downsampleFineLuma2xBox,
+  isGlyphTemporalStableCounts,
   isTileGlyphMutated,
   rgba2xBoxToGrayscaleLuma,
   rgbaToGrayscaleLuma,
@@ -7560,13 +7563,17 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
             shortSeekDeltaSec: number
             shortSeekKeptOrigBlob: boolean
             shortSeekPreservedUserTime: number
+            shortSeekDistinctInstance: boolean
+            shortSeekRejectedBmpCloseCount: number
             abaExportBefore: boolean
             abaExportDuring: boolean
             abaExportAfterSaveBeforeResume: boolean
             abaGenerationIncremented: boolean
             abaKeptOrigBlob: boolean
             abaKeptOrigCachedSourceBlob: boolean
-            abaBitmapCloses: number
+            abaDistinctInstance: boolean
+            abaRejectedBmpCloseCount: number
+            origFrame0BmpCloseCountBeforeDestroy: number
             abaRestoredPrevTime: number
           }>(`(async () => {
             const { BiliShotPlayerController } = window.__R5Aba;
@@ -7582,6 +7589,28 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
             const origAnchorClick = HTMLAnchorElement.prototype.click;
             HTMLAnchorElement.prototype.click = function () {};
 
+            // R7-N2: Track exact per-instance ImageBitmap lifecycle (creation from <video> vs .close() count)
+            const origCreateImageBitmap = window.createImageBitmap.bind(window);
+            const origBmpClose = ImageBitmap.prototype.close;
+            const bmpCloseCounts = new Map();
+            let capturePhase = "init";
+            let origFrame0Bmp = null;
+            let shortSeekRejectedBmp = null;
+            let abaRejectedBmp = null;
+            window.createImageBitmap = async function (src, ...args) {
+              const bmp = await origCreateImageBitmap(src, ...args);
+              if (src === v) {
+                if (capturePhase === "init") origFrame0Bmp = bmp;
+                else if (capturePhase === "short-seek") shortSeekRejectedBmp = bmp;
+                else if (capturePhase === "aba") abaRejectedBmp = bmp;
+              }
+              return bmp;
+            };
+            ImageBitmap.prototype.close = function () {
+              bmpCloseCounts.set(this, (bmpCloseCounts.get(this) ?? 0) + 1);
+              return origBmpClose.call(this);
+            };
+
             const ctrl = new BiliShotPlayerController();
             await ctrl.init();
             const stitchCtrl = ctrl.stitchController;
@@ -7593,6 +7622,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
 
             // --- Sub-case 1: < 0.6s short user manual seek (0.25s -> 0.50s, delta = 0.25s < 0.6s) ---
             await seekWait(1.90);
+            capturePhase = "short-seek";
             const origWorkerPost = Worker.prototype.postMessage;
             let shortSeekDeltaSec = -1;
             let hookedShortSeek = false;
@@ -7619,12 +7649,7 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
 
             // --- Sub-case 2: Complete fast-export false -> true -> false ABA race across recaptureFrame ---
             await seekWait(2.15);
-            const origBmpClose = ImageBitmap.prototype.close;
-            let abaBitmapCloses = 0;
-            ImageBitmap.prototype.close = function () {
-              abaBitmapCloses++;
-              return origBmpClose.call(this);
-            };
+            capturePhase = "aba";
             let abaExportBefore = true;
             let abaExportDuring = false;
             let abaExportAfterSaveBeforeResume = true;
@@ -7649,6 +7674,8 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
               return origWorkerPost.call(this, msg, transfer);
             };
             await stitchCtrl.recaptureFrame(frame0.id);
+            capturePhase = "done";
+            window.createImageBitmap = origCreateImageBitmap;
             ImageBitmap.prototype.close = origBmpClose;
             Worker.prototype.postMessage = origWorkerPost;
             HTMLAnchorElement.prototype.click = origAnchorClick;
@@ -7658,38 +7685,64 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
             const abaKeptOrigCachedSourceBlob = cachedEntry ? cachedEntry.blob === origBlob : false;
             const abaRestoredPrevTime = v.currentTime;
 
+            const shortSeekDistinctInstance = Boolean(
+              shortSeekRejectedBmp && shortSeekRejectedBmp !== origFrame0Bmp
+            );
+            const shortSeekRejectedBmpCloseCount = shortSeekRejectedBmp
+              ? (bmpCloseCounts.get(shortSeekRejectedBmp) ?? 0)
+              : -1;
+            const abaDistinctInstance = Boolean(
+              abaRejectedBmp &&
+                abaRejectedBmp !== origFrame0Bmp &&
+                abaRejectedBmp !== shortSeekRejectedBmp
+            );
+            const abaRejectedBmpCloseCount = abaRejectedBmp
+              ? (bmpCloseCounts.get(abaRejectedBmp) ?? 0)
+              : -1;
+            const origFrame0BmpCloseCountBeforeDestroy = origFrame0Bmp
+              ? (bmpCloseCounts.get(origFrame0Bmp) ?? 0)
+              : -1;
+
             ctrl.destroy();
             return {
               shortSeekDeltaSec,
               shortSeekKeptOrigBlob,
               shortSeekPreservedUserTime,
+              shortSeekDistinctInstance,
+              shortSeekRejectedBmpCloseCount,
               abaExportBefore,
               abaExportDuring,
               abaExportAfterSaveBeforeResume,
               abaGenerationIncremented,
               abaKeptOrigBlob,
               abaKeptOrigCachedSourceBlob,
-              abaBitmapCloses,
+              abaDistinctInstance,
+              abaRejectedBmpCloseCount,
+              origFrame0BmpCloseCountBeforeDestroy,
               abaRestoredPrevTime
             };
           })()`)
         }
       )
 
-      // Sub-case 1 (< 0.6s short manual seek): NOT swallowed as initial seek tolerance, does NOT yank playhead back to 1.90s!
+      // Sub-case 1 (< 0.6s short manual seek): NOT swallowed as initial seek tolerance, closes exact rejected ImageBitmap once, does NOT yank playhead!
       expect(out.shortSeekDeltaSec).toBeGreaterThan(0)
       expect(out.shortSeekDeltaSec).toBeLessThan(0.6)
       expect(out.shortSeekKeptOrigBlob).toBe(true)
+      expect(out.shortSeekDistinctInstance).toBe(true)
+      expect(out.shortSeekRejectedBmpCloseCount).toBe(1)
       expect(Math.abs(out.shortSeekPreservedUserTime - 0.5)).toBeLessThan(0.18)
 
-      // Sub-case 2 (Complete false -> true -> false ABA fast export): drops stale blob/bitmap commit, closes rejected ImageBitmap, AND restores 2.15s playhead!
+      // Sub-case 2 (Complete false -> true -> false ABA fast export): drops stale blob/bitmap commit, closes exact rejected ImageBitmap once while keeping origFrame0Bmp open, AND restores 2.15s playhead!
       expect(out.abaExportBefore).toBe(false)
       expect(out.abaExportDuring).toBe(true)
       expect(out.abaExportAfterSaveBeforeResume).toBe(false)
       expect(out.abaGenerationIncremented).toBe(true)
       expect(out.abaKeptOrigBlob).toBe(true)
       expect(out.abaKeptOrigCachedSourceBlob).toBe(true)
-      expect(out.abaBitmapCloses).toBeGreaterThanOrEqual(1)
+      expect(out.abaDistinctInstance).toBe(true)
+      expect(out.abaRejectedBmpCloseCount).toBe(1)
+      expect(out.origFrame0BmpCloseCountBeforeDestroy).toBe(0)
       expect(Math.abs(out.abaRestoredPrevTime - 2.15)).toBeLessThan(0.2)
     } finally {
       server.close()
@@ -8950,6 +9003,259 @@ describe("Round 5 Review Remediation Suite: R5-P2-1, R5-P2-2 & R5-N Standalone R
       expect(out.gpuExactCount).toBe(out.phasesTested)
       expect(out.parityCount).toBe(out.phasesTested)
       expect(out.vecCpuExactCount).toBe(out.phasesTested)
+    } finally {
+      server.close()
+    }
+  }, 45_000)
+
+  it("R7-P2-1 & R7-N1: 640x360 production-sampler dual-backend recall on Track 3->8 (18px, motion 0) & ON 3->8 (16px, motion 3) plus exact 27/75 integer temporal-stability boundary parity", async () => {
+    // 1) Pure Node R7-N1 integer cross-multiplication boundary & R7-P2-1 symmetric tile witness checks
+    expect(isGlyphTemporalStableCounts(27, 75)).toBe(true)
+    expect(isGlyphTemporalStableCounts(26, 75)).toBe(false)
+    expect(isGlyphTemporalStableCounts(54, 150)).toBe(true)
+    expect(isGlyphTemporalStableCounts(63, 175)).toBe(true)
+    expect(isGlyphTemporalStableCounts(0, 0)).toBe(false)
+    // R7-P2-1 exact 640x360 tile stats: Track 3<->8 (18px, m0) & ON 3<->8 (16px, m3) pass symmetrically;
+    // opposite-sign hand occlusion (cA=17>cB=8 while oA=22<oB=25) remains strictly rejected!
+    expect(isTileGlyphMutated(1, 6, 10, 4, 18, 14)).toBe(true)
+    expect(isTileGlyphMutated(1, 6, 4, 10, 14, 18)).toBe(true)
+    expect(isTileGlyphMutated(1, 8, 16, 8, 23, 20)).toBe(true)
+    expect(isTileGlyphMutated(1, 8, 8, 16, 20, 23)).toBe(true)
+    expect(isTileGlyphMutated(1, 9, 17, 8, 22, 25)).toBe(false)
+    expect(isTileGlyphMutated(1, 9, 8, 17, 25, 22)).toBe(false)
+
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    // Exact SHA-pinned r4Corpus 128x32 witness buffers for Track 3->8 (18px, m0) and ON 3->8 (16px, m3)
+    const r7WitnessGzB64 =
+      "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"
+    const r7Raw = gunzipSync(Buffer.from(r7WitnessGzB64, "base64"))
+    const r7SamplesJson = JSON.stringify([
+      Array.from(r7Raw.subarray(0, 4096)),
+      Array.from(r7Raw.subarray(4096, 8192)),
+      Array.from(r7Raw.subarray(8192, 12288)),
+      Array.from(r7Raw.subarray(12288, 16384))
+    ])
+
+    const bundle = await esbuild.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          export * from "./src/core/subtitle-change-detector.ts";
+        `,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "R7Mod",
+      write: false
+    })
+    const bundleJs = bundle.outputFiles[0].text
+
+    const server = createServer((req, res) => {
+      if ((req.url || "") === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" })
+        res.end(bundleJs)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end('<!doctype html><html><head><meta charset="utf-8"><script src="/bundle.js"></script></head><body></body></html>')
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      const out = await withCustomChromePage(
+        chromePath,
+        ["--enable-unsafe-webgpu"],
+        `http://127.0.0.1:${port}/`,
+        async (evalInPage) => {
+          return await evalInPage<{
+            initialized: boolean
+            pinned640: Array<{ name: string; cpu: string[]; gpu: string[] }>
+            live640: Array<{ name: string; cpu: string[]; gpu: string[] }>
+            r27: { counts: { agree: number; total: number }; seqCpu: string[]; seqGpu: Array<string | null> }
+            r26: { counts: { agree: number; total: number }; seqCpu: string[]; seqGpu: Array<string | null> }
+          }>(`(async () => {
+            const M = window.R7Mod;
+            const witness = ${r7SamplesJson};
+            const sampler = new M.VideoSubtitleSampler();
+            const gpu = new M.WebGpuSubtitleDetector();
+            const initialized = await gpu.init();
+
+            const c640 = document.createElement("canvas"); c640.width = 640; c640.height = 360;
+            const ctx640 = c640.getContext("2d");
+            ctx640.fillStyle = "#696969"; ctx640.fillRect(0, 0, 640, 360);
+            ctx640.imageSmoothingEnabled = true;
+            const b640 = M.computeSubtitleStripBounds(640, 360);
+            const r128 = document.createElement("canvas"); r128.width = 128; r128.height = 32;
+            const rctx = r128.getContext("2d");
+            const im128 = rctx.createImageData(128, 32);
+
+            const evalPair640 = async (s0, s1) => {
+              const cpu = new M.SubtitleChangeDetector();
+              if (initialized) gpu.reset();
+              const cpuSeq = [], gpuSeq = [];
+              for (const [vals, t] of [[s0, 1000], [s0, 1300], [s1, 1800], [s1, 2160], [s1, 2500]]) {
+                for (let j = 0; j < 4096; j++) {
+                  const i = j * 4;
+                  im128.data[i] = im128.data[i + 1] = im128.data[i + 2] = vals[j];
+                  im128.data[i + 3] = 255;
+                }
+                rctx.putImageData(im128, 0, 0);
+                ctx640.drawImage(r128, b640.sx, b640.sy, b640.sw, b640.sh);
+                const sb = sampler.sampleBands(c640);
+                cpuSeq.push(cpu.evaluate(sb.subtitleLuma, t, 64, 16, null, sb.fineLuma));
+                if (initialized) {
+                  const g = await gpu.evaluateFrame(c640, t);
+                  gpuSeq.push(g);
+                }
+              }
+              return { cpu: cpuSeq, gpu: gpuSeq };
+            };
+
+            const pinned640 = [
+              { name: "Track 3->8 (18px,m0)", ...(await evalPair640(witness[0], witness[1])) },
+              { name: "Track 8->3 (18px,m0)", ...(await evalPair640(witness[1], witness[0])) },
+              { name: "ON 3->8 (16px,m3)", ...(await evalPair640(witness[2], witness[3])) },
+              { name: "ON 8->3 (16px,m3)", ...(await evalPair640(witness[3], witness[2])) }
+            ];
+
+            // Also verify live font rendering on 640x360 with cross-platform DejaVu Sans / Arial
+            const fineC = document.createElement("canvas"); fineC.width = 512; fineC.height = 128;
+            const fctx = fineC.getContext("2d", { willReadFrequently: true });
+            const lowC = document.createElement("canvas"); lowC.width = 128; lowC.height = 32;
+            const lctx = lowC.getContext("2d", { willReadFrequently: true }); lctx.imageSmoothingQuality = "high";
+            const makeLive = (txt, size, motion, ph) => {
+              const im = lctx.createImageData(128, 32);
+              for (let y = 0; y < 32; y++) for (let x = 0; x < 128; x++) {
+                const k = x + ph * motion * 9;
+                const v = motion ? Math.round(105 + Math.min(motion * 11, 33) * Math.sin(k * 0.27 + y * 0.39) + 11 * Math.cos(k * 0.15 - y * 0.65)) : 105;
+                const n = (y * 128 + x) * 4;
+                im.data[n] = im.data[n + 1] = im.data[n + 2] = v; im.data[n + 3] = 255;
+              }
+              lctx.putImageData(im, 0, 0);
+              fctx.drawImage(lowC, 0, 0, 512, 128);
+              fctx.font = "600 " + (size * 4) + "px DejaVu Sans, Arial, sans-serif";
+              fctx.textAlign = "center"; fctx.textBaseline = "middle";
+              fctx.strokeStyle = "#0f0f0f"; fctx.lineWidth = 8; fctx.lineJoin = "round";
+              fctx.fillStyle = "#f8f8f8";
+              fctx.strokeText(txt, 256, 64); fctx.fillText(txt, 256, 64);
+              lctx.drawImage(fineC, 0, 0, 128, 32);
+              return Array.from(lctx.getImageData(0, 0, 128, 32).data).filter((_, n) => n % 4 === 0);
+            };
+            const live640 = [
+              { name: "live Track 3->8 (18px,m0)", ...(await evalPair640(makeLive("Track 3", 18, 0, 0), makeLive("Track 8", 18, 0, 1))) },
+              { name: "live ON 3->8 (16px,m3)", ...(await evalPair640(makeLive("ON 3", 16, 3, 0), makeLive("ON 8", 16, 3, 1))) }
+            ];
+
+            // R7-N1 end-to-end CPU === WebGPU rational boundary test: agree=27, total=75 (exact 0.72) vs agree=26, total=75
+            const buildRationalCase = (targetAgree) => {
+              const numTiles = targetAgree === 27 ? 11 : 12;
+              const makeBlank = () => {
+                const f = new Uint8Array(4096).fill(105);
+                for (let t = 2; t < 2 + numTiles; t++) {
+                  const bx = t * 8;
+                  for (let y = 12; y <= 19; y++) {
+                    for (let dx = 0; dx < 8; dx++) f[y * 128 + bx + dx] = 20;
+                    f[y * 128 + bx + 0] = 240;
+                  }
+                  f[12 * 128 + bx + 4] = 240;
+                  f[15 * 128 + bx + 4] = 240;
+                  f[19 * 128 + bx + 4] = 240;
+                }
+                return f;
+              };
+              const lastF = makeBlank(), pendF = makeBlank(), curF = makeBlank();
+              const slotCoords = [[13, 2], [13, 5], [14, 2], [14, 5], [17, 2], [17, 5]];
+              let remCurOnly = 38 - targetAgree;
+              let remPendOnly = 37 - targetAgree;
+              for (let k = 0; k < numTiles; k++) {
+                const bx = (2 + k) * 8;
+                const sh = k < (targetAgree - 2 * numTiles) ? 3 : 2;
+                const co = remCurOnly > 0 ? 1 : 0; remCurOnly -= co;
+                const po = remPendOnly > 0 ? 1 : 0; remPendOnly -= po;
+                let idx = 0;
+                for (let i = 0; i < sh; i++, idx++) {
+                  const [ry, rx] = slotCoords[idx];
+                  pendF[ry * 128 + bx + rx] = 240;
+                  curF[ry * 128 + bx + rx] = 240;
+                }
+                for (let i = 0; i < co; i++, idx++) {
+                  const [ry, rx] = slotCoords[idx];
+                  curF[ry * 128 + bx + rx] = 240;
+                }
+                for (let i = 0; i < po; i++, idx++) {
+                  const [ry, rx] = slotCoords[idx];
+                  pendF[ry * 128 + bx + rx] = 240;
+                }
+              }
+              return { lastF, pendF, curF };
+            };
+
+            const c160 = document.createElement("canvas"); c160.width = 160; c160.height = 160;
+            const ctx160 = c160.getContext("2d");
+            ctx160.fillStyle = "#696969"; ctx160.fillRect(0, 0, 160, 160);
+            const paint160 = (f) => {
+              for (let i = 0; i < 4096; i++) {
+                im128.data[i * 4] = im128.data[i * 4 + 1] = im128.data[i * 4 + 2] = f[i];
+                im128.data[i * 4 + 3] = 255;
+              }
+              ctx160.putImageData(im128, 16, 125);
+              return sampler.sampleBands(c160);
+            };
+            const evalRational = async (targetAgree) => {
+              const { lastF, pendF, curF } = buildRationalCase(targetAgree);
+              const bLast = paint160(lastF), bPend = paint160(pendF), bCur = paint160(curF);
+              const geom = M.analyzeSubtitleStripGeometry(bCur.subtitleLuma, 64, 16);
+              const counts = M.computeGlyphSwapTemporalCounts(
+                M.buildSubtitleGlyphMask(bCur.fineLuma, 128, 32),
+                M.buildSubtitleGlyphMask(bLast.fineLuma, 128, 32),
+                M.buildSubtitleGlyphMask(bPend.fineLuma, 128, 32),
+                128,
+                32,
+                geom.bestBandY
+              );
+              const cpu = new M.SubtitleChangeDetector();
+              if (initialized) gpu.reset();
+              const seqCpu = [], seqGpu = [];
+              for (const [f, t] of [[lastF, 1000], [lastF, 1300], [pendF, 1800], [curF, 2160]]) {
+                const b = paint160(f);
+                seqCpu.push(cpu.evaluate(b.subtitleLuma, t, 64, 16, null, b.fineLuma));
+                seqGpu.push(initialized ? await gpu.evaluateFrame(c160, t) : null);
+              }
+              return { counts, seqCpu, seqGpu };
+            };
+
+            const r27 = await evalRational(27);
+            const r26 = await evalRational(26);
+            sampler.dispose();
+            gpu.destroy();
+            return { initialized, pinned640, live640, r27, r26 };
+          })()`)
+        }
+      )
+
+      if (process.platform === "darwin") {
+        expect(out.initialized).toBe(true)
+      }
+      for (const item of [...out.pinned640, ...out.live640]) {
+        expect(item.cpu).toEqual(["pending", "capture", "pending", "capture", "idle"])
+        if (out.initialized) {
+          expect(item.gpu).toEqual(["pending", "capture", "pending", "capture", "idle"])
+        }
+      }
+      expect(out.r27.counts).toEqual({ agree: 27, total: 75 })
+      expect(out.r27.seqCpu).toEqual(["pending", "capture", "pending", "capture"])
+      expect(out.r26.counts).toEqual({ agree: 26, total: 75 })
+      expect(out.r26.seqCpu).toEqual(["pending", "capture", "pending", "pending"])
+      if (out.initialized) {
+        expect(out.r27.seqGpu).toEqual(["pending", "capture", "pending", "capture"])
+        expect(out.r26.seqGpu).toEqual(["pending", "capture", "pending", "pending"])
+      }
     } finally {
       server.close()
     }

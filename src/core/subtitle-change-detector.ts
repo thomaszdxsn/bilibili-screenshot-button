@@ -8,10 +8,10 @@ export const SUBTITLE_FINE_SAMPLE_COUNT =
 export const WEBGPU_STATS_BYTE_LENGTH = 32
 
 const GLYPH_MIN_ACTIVE_CELLS = 30
-const GLYPH_SAME_CUE_DICE_THRESHOLD = 0.65
-const GLYPH_STEADY_PEND_DICE_THRESHOLD = 0.72
+const GLYPH_SAME_CUE_DICE_PCT = 65
+const GLYPH_STEADY_PEND_DICE_PCT = 72
 const GLYPH_PEND_MAX_TILE_SWAP = 3
-const GLYPH_SWAP_STABILITY_THRESHOLD = 0.72
+const GLYPH_SWAP_STABILITY_PCT = 72
 
 export interface LumaDiffMetrics {
   /** Mean Absolute Difference across pixels (0..255) */
@@ -575,15 +575,20 @@ export function isTileGlyphMutated(
   if (swap12 >= 6 && outlineSum >= 16 && 2 * coreXor >= coreSum) return true
   if (swap12 >= 4 && oA >= 6 && oB >= 6 && outlineSum >= 14) return true
   if (swap12 >= 2 && oA >= 6 && oB >= 6 && outlineSum >= 14 && 9 * coreXor >= coreSum) return true
+  const hasBidirStrokeExchange =
+    coreXor + coreA >= coreB + 4 && coreXor + coreB >= coreA + 4
+  const hasOutlinedLoopAddition =
+    (coreA >= coreB + 4 && oA >= oB + 3) || (coreB >= coreA + 4 && oB >= oA + 3)
   if (
     swap12 >= 1 &&
     coreA >= 2 &&
     coreB >= 2 &&
     coreXor >= 3 &&
-    oA >= 16 &&
-    oB >= 16 &&
+    oA >= 14 &&
+    oB >= 14 &&
+    outlineSum >= 30 &&
     10 * coreXor >= 3 * coreSum &&
-    (coreSum <= 12 || (coreXor + coreA >= coreB + 4 && coreXor + coreB >= coreA + 4))
+    (coreSum <= 12 || hasBidirStrokeExchange || hasOutlinedLoopAddition)
   ) {
     return true
   }
@@ -697,14 +702,14 @@ export function computeGlyphMaskDice(
   }
 }
 
-export function computeGlyphSwapTemporalStability(
+export function computeGlyphSwapTemporalCounts(
   curMask: Uint8Array,
   lastMask: Uint8Array,
   pendMask: Uint8Array,
   width: number,
   height: number,
   bestBandY: number
-): number {
+): { agree: number; total: number } {
   const xPad = Math.max(1, Math.floor((width * 12) / 128))
   const yPad = Math.max(1, Math.floor((height * 4) / 32))
   const { y0, y1 } = resolveFineBandRows(height, yPad, bestBandY)
@@ -782,10 +787,37 @@ export function computeGlyphSwapTemporalStability(
   }
   const swDenom = mutTilesLast > 0 ? swCurMut + swPendMut : swCurAll + swPendAll
   const swAgree = mutTilesLast > 0 ? swAgreeMut : swAgreeAll
-  if (swDenom > 0) return (2 * swAgree) / swDenom
+  if (swDenom > 0) return { agree: swAgree, total: swDenom }
   const muDenom = mutTilesLast > 0 ? mutCurMutated + mutPendMutated : mutCurAll + mutPendAll
   const muAgree = mutTilesLast > 0 ? mutAgreeMutated : mutAgreeAll
-  return muDenom > 0 ? (2 * muAgree) / muDenom : 0
+  return { agree: muAgree, total: muDenom }
+}
+
+/**
+ * Exact float-free integer cross-multiplication (`100 * 2 * agree >= 72 * total`) matching
+ * `SUBTITLE_DIFF_WGSL` bit-for-bit at rational boundaries such as `agree=27, total=75` (`R7-N1`).
+ */
+export function isGlyphTemporalStableCounts(agree: number, total: number): boolean {
+  return total > 0 && 100 * 2 * agree >= GLYPH_SWAP_STABILITY_PCT * total
+}
+
+export function computeGlyphSwapTemporalStability(
+  curMask: Uint8Array,
+  lastMask: Uint8Array,
+  pendMask: Uint8Array,
+  width: number,
+  height: number,
+  bestBandY: number
+): number {
+  const { agree, total } = computeGlyphSwapTemporalCounts(
+    curMask,
+    lastMask,
+    pendMask,
+    width,
+    height,
+    bestBandY
+  )
+  return total > 0 ? (2 * agree) / total : 0
 }
 
 // Calibrated scale factors mapping raw 4-row center-band stroke MAD (`13.8` change / `7.8` settle) to option defaults (`12.0` / `5.5`)
@@ -941,10 +973,12 @@ export class SubtitleChangeDetector {
           geom.bestBandY
         )
         localGlyphMutatedVsLast = gs.mutatedTileCount > 0
+        const gsDenom = gs.activeA + gs.activeB
         globalDiceHighVsLast =
           gs.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
           gs.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
-          gs.dice >= GLYPH_SAME_CUE_DICE_THRESHOLD
+          gsDenom > 0 &&
+          100 * 2 * gs.matched >= GLYPH_SAME_CUE_DICE_PCT * gsDenom
         strongPinnedCharSwap = globalDiceHighVsLast && localGlyphMutatedVsLast
         if (globalDiceHighVsLast && !localGlyphMutatedVsLast) {
           this.clearPending()
@@ -1036,8 +1070,8 @@ export class SubtitleChangeDetector {
         this.lastCapturedGlyphW === curGlyphInfo.w &&
         this.lastCapturedGlyphH === curGlyphInfo.h
       ) {
-        // R4-P2-1 & R5-P2-1: Require local glyph core mutations vs `last` to remain temporally pinned across pending->cur
-        const swapStab = computeGlyphSwapTemporalStability(
+        // R4-P2-1, R5-P2-1 & R7-N1: Require local glyph mutations vs `last` to remain temporally pinned across pending->cur via exact integer cross-multiplication
+        const stabCounts = computeGlyphSwapTemporalCounts(
           curGlyphInfo.mask,
           this.lastCapturedGlyphMask,
           this.pendingGlyphMask,
@@ -1045,15 +1079,17 @@ export class SubtitleChangeDetector {
           curGlyphInfo.h,
           geom.bestBandY
         )
-        if (swapStab < GLYPH_SWAP_STABILITY_THRESHOLD) {
+        if (!isGlyphTemporalStableCounts(stabCounts.agree, stabCounts.total)) {
           forceResetPending = true
         }
       }
+      const gpDenom = gp.activeA + gp.activeB
       steadyGlyphPend =
         !forceResetPending &&
         gp.activeA >= GLYPH_MIN_ACTIVE_CELLS &&
         gp.activeB >= GLYPH_MIN_ACTIVE_CELLS &&
-        gp.dice >= GLYPH_STEADY_PEND_DICE_THRESHOLD &&
+        gpDenom > 0 &&
+        100 * 2 * gp.matched >= GLYPH_STEADY_PEND_DICE_PCT * gpDenom &&
         gp.maxTileSwap12 < GLYPH_PEND_MAX_TILE_SWAP &&
         gp.mutatedTileCount === 0
     }
@@ -1252,15 +1288,18 @@ fn isTileMutatedWgsl(s12: u32, cx: u32, cA: u32, cB: u32, oA: u32, oB: u32) -> b
   if (s12 >= 2u && oA >= 6u && oB >= 6u && oSum >= 14u && 9u * cx >= cSum) {
     return true;
   }
+  let bidirExchange = (cx + cA >= cB + 4u) && (cx + cB >= cA + 4u);
+  let outlinedLoopAdd = (cA >= cB + 4u && oA >= oB + 3u) || (cB >= cA + 4u && oB >= oA + 3u);
   if (
     s12 >= 1u &&
     cA >= 2u &&
     cB >= 2u &&
     cx >= 3u &&
-    oA >= 16u &&
-    oB >= 16u &&
+    oA >= 14u &&
+    oB >= 14u &&
+    oSum >= 30u &&
     10u * cx >= 3u * cSum &&
-    (cSum <= 12u || (cx + cA >= cB + 4u && cx + cB >= cA + 4u))
+    (cSum <= 12u || bidirExchange || outlinedLoopAdd)
   ) {
     return true;
   }
@@ -1710,23 +1749,29 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let swAgree = select(swAgreeAll, swAgreeMut, mutTilesLast > 0u);
     let muDenom = select(mutCurAll + mutPendAll, mutCurMutated + mutPendMutated, mutTilesLast > 0u);
     let muAgree = select(mutAgreeAll, mutAgreeMutated, mutTilesLast > 0u);
-    let stabDenomF = f32(select(muDenom, swDenom, swDenom > 0u));
-    let stabAgreeF = f32(select(muAgree, swAgree, swDenom > 0u));
+    let stabDenom = select(muDenom, swDenom, swDenom > 0u);
+    let stabAgree = select(muAgree, swAgree, swDenom > 0u);
+
+    let actCurU = u32(actCur);
+    let actLastU = u32(actLast);
+    let matchLastU = u32(matchLast);
+    let actPendU = u32(actPend);
+    let matchPendU = u32(matchPend);
 
     let localMutated = mutTilesLast > 0u;
     let globalHighLast =
       !smallTex &&
       params.hasLast != 0u &&
-      actCur >= 30.0 &&
-      actLast >= 30.0 &&
-      (2.0 * matchLast) >= 0.65 * (actCur + actLast);
+      actCurU >= 30u &&
+      actLastU >= 30u &&
+      (100u * 2u * matchLastU) >= (65u * (actCurU + actLastU));
 
     wgSameGlyphLast = select(0u, 1u, globalHighLast && !localMutated);
     wgStrongLocalLast = select(0u, 1u, globalHighLast && localMutated);
 
     let swapStable =
-      stabDenomF > 0.0 &&
-      (2.0 * stabAgreeF) >= 0.72 * stabDenomF &&
+      stabDenom > 0u &&
+      (100u * 2u * stabAgree) >= (72u * stabDenom) &&
       maxTileSwapPend < 3u &&
       mutTilesPend == 0u;
     let resetPendMidChange =
@@ -1741,9 +1786,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       !smallTex &&
         params.hasPending != 0u &&
         wgForceResetPend == 0u &&
-        actCur >= 30.0 &&
-        actPend >= 30.0 &&
-        (2.0 * matchPend) >= 0.72 * (actCur + actPend) &&
+        actCurU >= 30u &&
+        actPendU >= 30u &&
+        (100u * 2u * matchPendU) >= (72u * (actCurU + actPendU)) &&
         maxTileSwapPend < 3u &&
         mutTilesPend == 0u
     );
