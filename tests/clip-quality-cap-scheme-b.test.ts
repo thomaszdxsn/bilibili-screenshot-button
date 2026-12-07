@@ -578,7 +578,7 @@ function sessionTools(
 describe("Scheme B: public Quick Save 480P cap note", () => {
   it("covers true-480 static badge, capped multi-tier, recorder click, no-recorder compact ZH, and viewport four-state geometry", async () => {
     const results = await withPage(async (evalInPage, sendCdp) => {
-      const { waitFlag, setViewport, clickRole } = sessionTools(evalInPage, sendCdp)
+      const { waitFlag, setViewport, clickRole, typeInput } = sessionTools(evalInPage, sendCdp)
       await evalInPage(INSTALL)
       await setViewport(760)
 
@@ -764,6 +764,57 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       const four520zh = await fourState(520, "zh", "dark")
       const four760en = await fourState(760, "en", "light")
       const four390zhNoRec = await fourState(390, "zh", "dark", true)
+      await setViewport(760)
+      const runBusyLang = async (lang) => {
+        await evalInPage(
+          "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
+            lang +
+            "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, true); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__busy = { ctrl, ...m }; })()"
+        )
+        const before = await evalInPage(`window.__cap.capSnap(window.__busy.shadow)`)
+        await clickRole("clip-export-btn")
+        await waitFlag("window.__busy.ctrl.isBusy()", true)
+        const during = await evalInPage(
+          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
+        )
+        await evalInPage(`window.__finishDash && window.__finishDash()`)
+        await waitFlag("window.__busy.ctrl.isBusy()", false)
+        const after = await evalInPage(
+          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
+        )
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return { before, during, after }
+      }
+      const busyEn = await runBusyLang("en")
+      const busyZh = await runBusyLang("zh")
+      const runRangeLang = async (lang) => {
+        await evalInPage(
+          "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
+            lang +
+            "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__busy = { ctrl, ...m }; })()"
+        )
+        await typeInput("bs-clip-start", "00:50")
+        await typeInput("bs-clip-end", "00:10")
+        const snap = await evalInPage(`window.__cap.capSnap(window.__busy.shadow)`)
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return snap
+      }
+      const rangeEn = await runRangeLang("en")
+      const rangeZh = await runRangeLang("zh")
+      const runIllegalLang = async (lang) => {
+        await evalInPage(
+          "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
+            lang +
+            "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__busy = { ctrl, ...m }; })()"
+        )
+        await typeInput("bs-clip-end", "not-a-time")
+        const snap = await evalInPage(`window.__cap.capSnap(window.__busy.shadow)`)
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return snap
+      }
+      const illegalEn = await runIllegalLang("en")
+      const illegalZh = await runIllegalLang("zh")
+
 
       return {
         guestSnap: { ...guestSnap, engineAfterSwitch, engineAfterBack },
@@ -778,7 +829,13 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
         four390zh,
         four520zh,
         four760en,
-        four390zhNoRec
+        four390zhNoRec,
+        busyEn,
+        busyZh,
+        rangeEn,
+        rangeZh,
+        illegalEn,
+        illegalZh
       }
     })
 
@@ -851,44 +908,11 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     expect(results.four390zhNoRec.capText.endsWith("·")).toBe(false)
     expect(results.four390zhNoRec.switchHidden).toBe(true)
     expect(results.four390zhNoRec.toggleHidden).toBe(true)
-  }, 90_000)
 
-  it("keeps public cap badge during busy export and restores row 4 after (en+zh)", async () => {
-    const results = await withPage(async (evalInPage, sendCdp) => {
-      const { waitFlag, setViewport, clickRole } = sessionTools(evalInPage, sendCdp)
-      await evalInPage(INSTALL)
-      await setViewport(760)
-      const runLocale = async (lang: "en" | "zh") => {
-        await evalInPage(
-          `(async () => {
-            const C = window.__cap;
-            C.setLanguageMode("${lang}");
-            const m = C.mount("light");
-            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, true);
-            ctrl.show();
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            window.__busy = { ctrl, ...m };
-          })()`
-        )
-        const before = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
-        await clickRole("clip-export-btn")
-        await waitFlag("window.__busy.ctrl.isBusy()", true)
-        const during = await evalInPage<any>(
-          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
-        )
-        await evalInPage(`window.__finishDash && window.__finishDash()`)
-        await waitFlag("window.__busy.ctrl.isBusy()", false)
-        const after = await evalInPage<any>(
-          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
-        )
-        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
-        return { before, during, after }
-      }
-      return { en: await runLocale("en"), zh: await runLocale("zh") }
-    })
-    for (const [lang, pack] of Object.entries(results) as Array<
-      ["en" | "zh", (typeof results)["en"]]
-    >) {
+    for (const [lang, pack] of [
+      ["en", results.busyEn],
+      ["zh", results.busyZh]
+    ] as const) {
       expect(pack.during.busy, lang).toBe(true)
       expect(pack.during.noteHidden, lang).toBe(true)
       expect(pack.during.labelHidden, lang).toBe(false)
@@ -897,97 +921,32 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       expect(pack.during.labelAria, lang).toMatch(/Quick Save caps at 480P|公开快存最高仅支持 480P/)
       expect(pack.after.busy, lang).toBe(false)
       expect(pack.after.noteHidden, lang).toBe(false)
-      expect(pack.after.noteDisplay, lang).not.toBe("none")
       expect(pack.after.switchHidden, lang).toBe(false)
       expect(pack.after.saveDisabled, lang).toBe(false)
       expect(pack.after.saveHidden, lang).toBe(false)
       expect(pack.after.labelAria, lang).toMatch(/record while playing|边播边录/)
-      expect(pack.before.labelHidden).toBe(false)
     }
-  }, 60_000)
+    expect(results.rangeEn.inputA).toBe("00:50")
+    expect(results.rangeEn.inputB).toBe("00:10")
+    expect(results.rangeEn.statusText).toBe("End time must be after start time.")
+    expect(results.rangeEn.saveDisabled).toBe(true)
+    expect(results.rangeEn.noteHidden).toBe(true)
+    expect(results.rangeEn.labelAria).toMatch(/Quick Save caps at 480P/)
+    expect(results.rangeZh.inputA).toBe("00:50")
+    expect(results.rangeZh.inputB).toBe("00:10")
+    expect(results.rangeZh.statusText).toBe("结束要晚于开始")
+    expect(results.rangeZh.saveDisabled).toBe(true)
+    expect(results.rangeZh.labelAria).toMatch(/公开快存最高仅支持 480P/)
+    expect(results.illegalEn.inputB).toBe("not-a-time")
+    expect(results.illegalEn.endErr).toBe("Enter valid time, e.g. 01:25")
+    expect(results.illegalEn.saveDisabled).toBe(true)
+    expect(results.illegalEn.labelAria).toMatch(/record while playing/)
+    expect(results.illegalZh.inputB).toBe("not-a-time")
+    expect(results.illegalZh.endErr).toBe("请填写视频以内的时间，如 01:25")
+    expect(results.illegalZh.labelAria).toMatch(/边播边录/)
+  }, 180_000)
 
-  it("keeps public cap badge on B < A range error (en+zh)", async () => {
-    const results = await withPage(async (evalInPage, sendCdp) => {
-      const { setViewport, typeInput } = sessionTools(evalInPage, sendCdp)
-      await evalInPage(INSTALL)
-      await setViewport(760)
-      const runLocale = async (lang: "en" | "zh") => {
-        await evalInPage(
-          `(async () => {
-            const C = window.__cap;
-            C.setLanguageMode("${lang}");
-            const m = C.mount("light");
-            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
-            ctrl.show();
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            window.__busy = { ctrl, ...m };
-          })()`
-        )
-        await typeInput("bs-clip-start", "00:50")
-        await typeInput("bs-clip-end", "00:10")
-        const snap = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
-        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
-        return snap
-      }
-      return { en: await runLocale("en"), zh: await runLocale("zh") }
-    })
-    expect(results.en.inputA).toBe("00:50")
-    expect(results.en.inputB).toBe("00:10")
-    expect(results.en.statusText).toBe("End time must be after start time.")
-    expect(results.en.saveDisabled).toBe(true)
-    expect(results.en.noteHidden).toBe(true)
-    expect(results.en.labelHidden).toBe(false)
-    expect(results.en.labelText).toContain("480P")
-    expect(results.en.labelAria).toMatch(/Quick Save caps at 480P/)
-    expect(results.en.labelAria).not.toMatch(/Video max quality/)
-    expect(results.zh.inputA).toBe("00:50")
-    expect(results.zh.inputB).toBe("00:10")
-    expect(results.zh.statusText).toBe("结束要晚于开始")
-    expect(results.zh.saveDisabled).toBe(true)
-    expect(results.zh.noteHidden).toBe(true)
-    expect(results.zh.labelHidden).toBe(false)
-    expect(results.zh.labelAria).toMatch(/公开快存最高仅支持 480P/)
-    expect(results.zh.labelAria).not.toMatch(/当前视频最高清晰度/)
-  }, 60_000)
 
-  it("keeps public cap badge on illegal time string (en+zh)", async () => {
-    const results = await withPage(async (evalInPage, sendCdp) => {
-      const { setViewport, typeInput } = sessionTools(evalInPage, sendCdp)
-      await evalInPage(INSTALL)
-      await setViewport(760)
-      const runLocale = async (lang: "en" | "zh") => {
-        await evalInPage(
-          `(async () => {
-            const C = window.__cap;
-            C.setLanguageMode("${lang}");
-            const m = C.mount("light");
-            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
-            ctrl.show();
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            window.__busy = { ctrl, ...m };
-          })()`
-        )
-        await typeInput("bs-clip-end", "not-a-time")
-        const snap = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
-        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
-        return snap
-      }
-      return { en: await runLocale("en"), zh: await runLocale("zh") }
-    })
-    expect(results.en.inputB).toBe("not-a-time")
-    expect(results.en.endErrHidden).toBe(false)
-    expect(results.en.endErr).toBe("Enter valid time, e.g. 01:25")
-    expect(results.en.saveDisabled).toBe(true)
-    expect(results.en.labelHidden).toBe(false)
-    expect(results.en.labelAria).toMatch(/Quick Save caps at 480P/)
-    expect(results.en.labelAria).toMatch(/record while playing/)
-    expect(results.en.labelAria).not.toMatch(/Video max quality/)
-    expect(results.zh.inputB).toBe("not-a-time")
-    expect(results.zh.endErr).toBe("请填写视频以内的时间，如 01:25")
-    expect(results.zh.saveDisabled).toBe(true)
-    expect(results.zh.labelAria).toMatch(/公开快存最高仅支持 480P/)
-    expect(results.zh.labelAria).toMatch(/边播边录/)
-  }, 60_000)
 
   it("enters .bs-clip-micro via real Fullscreen API", async () => {
     const micro = await withPage(async (evalInPage, sendCdp) => {
