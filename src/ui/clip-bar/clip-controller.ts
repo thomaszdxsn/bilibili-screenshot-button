@@ -43,7 +43,10 @@ import {
 import { createIconElement } from "../../shared/icons"
 import { clampNumber, type ClipDockPreference } from "../../shared/settings"
 import type { ToastOptions } from "../../content/player/player-controller"
-import type { VideoTxIdleOutcome } from "../stitch-drawer/stitch-controller"
+import {
+  schedulePostYieldMediaAttemptEviction,
+  type VideoTxIdleOutcome
+} from "../stitch-drawer/stitch-controller"
 
 export interface MediaIdentitySnapshot {
   videoEl: HTMLVideoElement | null
@@ -1631,13 +1634,7 @@ export class ClipBarController {
     targetTime?: number
   ): ClipMediaActionAttempt {
     const attemptId = this.nextMediaAttemptId++
-    let timerId: ReturnType<typeof globalThis.setTimeout> | null = null
-    const clearTimer = () => {
-      if (timerId !== null) {
-        globalThis.clearTimeout(timerId)
-        timerId = null
-      }
-    }
+    let cancelFallback: (() => void) | null = null
     const attempt: ClipMediaActionAttempt = {
       attemptId,
       kind,
@@ -1647,7 +1644,11 @@ export class ClipBarController {
       invalidated: false,
       consumed: false,
       cleanup: () => {
-        clearTimer()
+        if (cancelFallback) {
+          const fn = cancelFallback
+          cancelFallback = null
+          fn()
+        }
         attempt.invalidated = true
         const idx = this.mediaActionAttempts.indexOf(attempt)
         if (idx >= 0) {
@@ -1656,33 +1657,12 @@ export class ClipBarController {
       }
     }
     this.mediaActionAttempts.push(attempt)
-
-    // P2-R2-1: Non-wall-clock post-yield fallback cleanup.
-    // Never starts eviction countdown until the event loop has genuinely yielded across at least
-    // two macrotask turns (so synchronous main-thread stalls of 650ms/1500ms+ consume zero budget),
-    // and confirms `!video.seeking` before evicting an unanswered seek attempt.
-    let seekCheckRetries = 0
-    const schedulePostYieldEviction = () => {
-      timerId = globalThis.setTimeout(() => {
-        timerId = null
-        if (attempt.consumed || attempt.invalidated) return
-        if (attempt.kind === "seek" && attempt.video.seeking && seekCheckRetries < 8) {
-          seekCheckRetries++
-          schedulePostYieldEviction()
-          return
-        }
-        attempt.cleanup()
-      }, 80)
-    }
-    timerId = globalThis.setTimeout(() => {
-      timerId = globalThis.setTimeout(() => {
-        timerId = null
-        if (!attempt.consumed && !attempt.invalidated) {
-          schedulePostYieldEviction()
-        }
-      }, 0)
-    }, 0)
-
+    cancelFallback = schedulePostYieldMediaAttemptEviction({
+      kind,
+      video,
+      isSettled: () => attempt.consumed || attempt.invalidated,
+      onEvict: () => attempt.cleanup()
+    })
     return attempt
   }
 
@@ -2084,8 +2064,11 @@ export class ClipBarController {
     if (this.consumeMatchingMediaAttempt("pause", video)) {
       return
     }
-    this.invalidateMediaAttemptsByKind("pause")
-    this.invalidateMediaAttemptsByKind("play")
+    this.userActionEpoch++
+    this.invalidateAllMediaAttempts()
+    if (this.deferredPreviewRequest !== null) {
+      this.cancelDeferredPreview()
+    }
   }
 
   private handleVideoPlayEvent(ev: Event): void {
@@ -2215,8 +2198,8 @@ export class ClipBarController {
         ) {
           return
         }
-        // P1-R2-1: Only apply deferred preview if Stitch completed & restored origin cleanly
-        // AND zero newer native user seek/Play actions intervened while queued.
+        // P1-R2-1 & P1-R3-1: Only apply deferred preview if Stitch completed & restored origin cleanly
+        // AND zero newer native user seek/Play/Pause actions intervened while queued.
         if (txOutcome !== "completed-restored") {
           this.cancelDeferredPreview()
           return

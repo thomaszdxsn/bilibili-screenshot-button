@@ -3378,4 +3378,1028 @@ document.removeEventListener = ((type: string, listener: EventListenerOrEventLis
       rmSync(tmpDir, { recursive: true, force: true })
     }
   }, 120_000)
+
+  it("PR #10 R4 Real Native <video> Pause Preemption, Bidirectional Play/Pause Ownership, Retro/Preview-to-Still Controls, Reverse Listener Order & Queued Teardown Regressions", async () => {
+    const chromePath = findChromeBinary()
+    if (!chromePath) return
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "bilishot-pr10-r4-native-"))
+    const webmPath = join(tmpDir, "real-40s-24fps-r4.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24:duration=40",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "12",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+        "-b:v",
+        "160k",
+        "-cues_to_front",
+        "1",
+        "-reserve_index_space",
+        "50k",
+        "-an",
+        webmPath
+      ],
+      { stdio: "pipe" }
+    )
+    const webmBuf = readFileSync(webmPath)
+
+    const bundle = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { evaluateClipCompliance } from "./src/core/clipper/compliance.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+const activeDocCaptureListeners: Array<{ type: string; listener: EventListenerOrEventListenerObject }> = [];
+const origDocAdd = document.addEventListener.bind(document);
+const origDocRemove = document.removeEventListener.bind(document);
+document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+  const isCap = typeof options === "boolean" ? options : Boolean(options?.capture);
+  if (isCap && (type === "pointerdown" || type === "keydown")) {
+    if (!activeDocCaptureListeners.some((e) => e.type === type && e.listener === listener)) {
+      activeDocCaptureListeners.push({ type, listener });
+    }
+  }
+  return origDocAdd(type, listener, options);
+}) as typeof document.addEventListener;
+document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+  const isCap = typeof options === "boolean" ? options : Boolean(options?.capture);
+  if (isCap && (type === "pointerdown" || type === "keydown")) {
+    const idx = activeDocCaptureListeners.findIndex((e) => e.type === type && e.listener === listener);
+    if (idx >= 0) activeDocCaptureListeners.splice(idx, 1);
+  }
+  return origDocRemove(type, listener, options);
+}) as typeof document.removeEventListener;
+
+(window as unknown as Record<string, unknown>).__getDocCaptureListenerCount = () =>
+  activeDocCaptureListeners.length;
+
+(window as unknown as { __bootR4Suite: () => Promise<void> }).__bootR4Suite = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    clipController: {
+      getComplianceStatus: () => unknown;
+      verifyCurrentMediaNow: () => Promise<unknown>;
+      refreshQuickSavePermissionHint: () => Promise<void>;
+    };
+  };
+  priv.clipController.getComplianceStatus = function () {
+    const v = document.querySelector("video") as HTMLVideoElement | null;
+    return evaluateClipCompliance({
+      url: "https://www.bilibili.com" + window.location.pathname + window.location.search,
+      hasMediaKeys: false,
+      isDrmFlag: false,
+      hasPlayableVideo: Boolean(v && v.readyState >= 1)
+    });
+  };
+  priv.clipController.verifyCurrentMediaNow = async function () {
+    const snap = (this as unknown as { deps: { getMediaSnapshot: () => { bvid: string } } }).deps.getMediaSnapshot();
+    const grant = {
+      ok: true,
+      grantId: "gr_r4_live",
+      bvid: snap.bvid || "BV1xx411c7mD",
+      cid: 1004,
+      authoritativeDurationSec: 40,
+      isPublicUgc: true,
+      hasDash: true,
+      rawHadAudio: true,
+      playInfo: {
+        pageUrl: window.location.href,
+        bvid: snap.bvid || "BV1xx411c7mD",
+        cid: 1004,
+        routeGeneration: 0,
+        durationSec: 40,
+        isDrm: false,
+        capturedAt: Date.now(),
+        dash: {
+          durationSec: 40,
+          rawHadAudio: true,
+          video: [{ id: 80, baseUrl: "https://upos.bilivideo.com/v.m4s", codecs: "avc1.640032", mimeType: "video/mp4", width: 1280, height: 720 }],
+          audio: [{ id: 30280, baseUrl: "https://upos.bilivideo.com/a.m4s", codecs: "mp4a.40.2", mimeType: "audio/mp4" }]
+        }
+      }
+    };
+    (this as unknown as { verifiedMedia: unknown; preferredEngine: string }).verifiedMedia = { snapshot: snap, grant };
+    (this as unknown as { preferredEngine: string }).preferredEngine = "dash";
+    return grant;
+  };
+  priv.clipController.refreshQuickSavePermissionHint = async function () {
+    (this as unknown as { hasQuickSavePerm: boolean }).hasQuickSavePerm = true;
+  };
+
+  await ctrl.init();
+  (window as unknown as Record<string, unknown>).__ctrl = ctrl;
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8">
+      <style>
+        html, body { margin: 0; padding: 0; background: #111; color: #eee; font-family: sans-serif; }
+        #pageWrap { width: 960px; margin: 20px auto 600px; }
+        #playerWrap { position: relative; width: 760px; }
+        #bilibili-player { position: relative; width: 760px; height: 460px; background: #000; }
+        .bpx-player-video-wrap, .bpx-player-video-wrap video { width: 760px; height: 416px; display: block; }
+        .bpx-player-control-bottom { position: absolute; left: 0; right: 0; bottom: 0; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+        .bpx-player-ctrl-btn-test { height: 26px; padding: 0 10px; background: #222; color: #fff; border: 1px solid #555; cursor: pointer; }
+        .bpx-player-control-bottom-right { margin-left: auto; display: flex; align-items: center; height: 35px; }
+        .video-toolbar-container { height: 52px; margin-top: 12px; background: #1d2129; display: flex; align-items: center; padding: 0 16px; }
+      </style>
+    </head><body>
+      <div id="pageWrap">
+        <div id="playerWrap">
+          <div id="bilibili-player" class="bpx-player-container">
+            <div class="bpx-player-video-wrap"><video id="nativeVideo" src="/media/video.webm?v=1" muted preload="auto"></video></div>
+            <div class="bpx-player-control-bottom">
+              <button type="button" class="bpx-player-ctrl-btn-test" id="nativePlayBtn">Play/Pause</button>
+              <div class="bpx-player-control-bottom-right">
+                <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="video-toolbar-container" id="likeToolbar">点赞 · 投币 · 收藏</div>
+      </div>
+      <script>
+        document.getElementById("nativePlayBtn").addEventListener("click", () => {
+          const v = document.getElementById("nativeVideo");
+          if (v.paused) v.play();
+          else v.pause();
+        });
+      </script>
+    </body></html>`
+
+    const server = createServer((req, res) => {
+      const pathname = (req.url || "/").split("?")[0]
+      if (pathname === "/media/video.webm") {
+        const range = req.headers.range
+        if (range) {
+          const m = /^bytes=(\d+)-(\d*)$/.exec(range)
+          const start = m ? Number(m[1]) : 0
+          const end = m && m[2] ? Math.min(webmBuf.length - 1, Number(m[2])) : webmBuf.length - 1
+          res.writeHead(206, {
+            "Content-Type": "video/webm",
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${webmBuf.length}`,
+            "Content-Length": end - start + 1
+          })
+          res.end(webmBuf.subarray(start, end + 1))
+          return
+        }
+        res.writeHead(200, {
+          "Content-Type": "video/webm",
+          "Accept-Ranges": "bytes",
+          "Content-Length": webmBuf.length
+        })
+        res.end(webmBuf)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const port = (server.address() as { port: number }).port
+    const url = `http://127.0.0.1:${port}/video/BV1xx411c7mD/`
+
+    try {
+      await runChromeHarness(
+        chromePath,
+        url,
+        async (evalInPage, cdp) => {
+          await cdp("Emulation.setDeviceMetricsOverride", {
+            width: 1200,
+            height: 773,
+            deviceScaleFactor: 1,
+            mobile: false
+          })
+          await waitForPageReady(
+            evalInPage,
+            `(() => { const v = document.querySelector("video"); return Boolean(v && v.readyState >= 2 && v.duration >= 35); })()`
+          )
+          await evalInPage(`${bundle.outputFiles[0].text}; window.__bootR4Suite()`)
+
+          const cdpClickCenter = async (inShadow: boolean, selector: string) => {
+            const pt = await evalInPage<{ x: number; y: number } | null>(`(() => {
+              const root = ${inShadow ? 'document.getElementById("bilishot-overlay-host")?.shadowRoot' : "document"};
+              const el = root?.querySelector(${JSON.stringify(selector)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`)
+            expect(pt).not.toBeNull()
+            await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt!.x, y: pt!.y })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1
+            })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1
+            })
+          }
+
+          const cdpPressEscape = async () => {
+            await cdp("Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key: "Escape",
+              code: "Escape",
+              windowsVirtualKeyCode: 27,
+              nativeVirtualKeyCode: 27
+            })
+            await cdp("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key: "Escape",
+              code: "Escape",
+              windowsVirtualKeyCode: 27,
+              nativeVirtualKeyCode: 27
+            })
+          }
+
+          await evalInPage(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const sc = window.__ctrl.stitchController;
+            window.__seekPausedAndWait = (sec) =>
+              new Promise((resolve, reject) => {
+                v.pause();
+                if (Math.abs(v.currentTime - sec) < 0.02) { resolve(); return; }
+                const t = setTimeout(() => reject(new Error("seek timeout " + sec)), 2500);
+                v.addEventListener("seeked", () => { clearTimeout(t); resolve(); }, { once: true });
+                v.currentTime = sec;
+              });
+            window.__seekPlayingAndWait = async (sec) => {
+              await window.__seekPausedAndWait(sec);
+              await v.play();
+              const t0 = performance.now();
+              while ((v.paused || v.currentTime < sec + 0.03) && performance.now() - t0 < 2500) {
+                await new Promise((r) => setTimeout(r, 15));
+              }
+              if (v.paused) throw new Error("failed to enter playing state at " + sec);
+            };
+            const origToBlob = HTMLCanvasElement.prototype.toBlob;
+            window.__holdNextToBlob = false;
+            window.__heldToBlobRelease = null;
+            HTMLCanvasElement.prototype.toBlob = function (cb, type, quality) {
+              if (window.__holdNextToBlob) {
+                window.__holdNextToBlob = false;
+                origToBlob.call(this, (blob) => {
+                  window.__heldToBlobRelease = () => {
+                    window.__heldToBlobRelease = null;
+                    cb(blob);
+                  };
+                }, type, quality);
+                return;
+              }
+              return origToBlob.call(this, cb, type, quality);
+            };
+            await window.__seekPausedAndWait(6.0);
+            await sc.addCurrentFrame({ silent: true });
+          })()`)
+
+          const startPlayingHeldRecaptureFrom25 = async (openClipFirst = false) => {
+            await evalInPage(`(async () => {
+              const v = document.getElementById("nativeVideo");
+              const sc = window.__ctrl.stitchController;
+              const cc = window.__ctrl.clipController;
+              if (cc.isOpen()) cc.close({ restorePreview: false });
+              await window.__seekPlayingAndWait(25.0);
+              if (${openClipFirst ? "true" : "false"}) {
+                cc.show();
+              }
+              window.__holdNextToBlob = true;
+              window.__recapJob = sc.recaptureFrame(sc.frames[0].id);
+            })()`)
+            await waitForPageReady(
+              evalInPage,
+              `(() => {
+                const v = document.getElementById("nativeVideo");
+                return Boolean(window.__heldToBlobRelease && !v.paused && v.currentTime >= 6.03 && v.currentTime < 9.5);
+              })()`
+            )
+          }
+
+          const startPausedHeldRecaptureFrom25 = async () => {
+            await evalInPage(`(async () => {
+              const sc = window.__ctrl.stitchController;
+              const cc = window.__ctrl.clipController;
+              if (cc.isOpen()) cc.close({ restorePreview: false });
+              await window.__seekPausedAndWait(25.0);
+              window.__holdNextToBlob = true;
+              window.__recapJob = sc.recaptureFrame(sc.frames[0].id);
+            })()`)
+            await waitForPageReady(evalInPage, `Boolean(window.__heldToBlobRelease)`)
+          }
+
+          const releaseHeldRecapture = async () => {
+            await evalInPage(`(async () => {
+              if (window.__heldToBlobRelease) window.__heldToBlobRelease();
+              await window.__recapJob;
+            })()`)
+            await new Promise((r) => setTimeout(r, 150))
+          }
+
+          // =========================================================================
+          // (a) [P1-R3-1] Playing-state recaptureFrame + queued STILL (B +1s) & queued RANGE (Preview)
+          //     preempted by trusted native Pause (Playing -> Pause):
+          //     - immediate deferredPreviewRequest cancellation & userActionEpoch++
+          //     - txOutcome === "preempted-by-user"
+          //     - 0 pull-back to ~25s and 0 auto-seek/play to 10s or 26s on release or close
+          // =========================================================================
+          // (a.1) Playing recapture + queued STILL (B +1s) + native Playing -> Pause
+          await startPlayingHeldRecaptureFrom25(false)
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("frame")
+
+          const stillPrePauseMeta = await evalInPage<{ epoch: number; rev: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            window.__pauseAudit = { pauseTrusted: false, pausedAt: -1, seeksAfterPause: 0, playsAfterPause: 0 };
+            v.addEventListener("pause", (e) => {
+              window.__pauseAudit.pauseTrusted = e.isTrusted;
+              window.__pauseAudit.pausedAt = v.currentTime;
+            }, { once: true });
+            window.__onPostPauseSeek = () => { if (window.__pauseAudit.pausedAt >= 0) window.__pauseAudit.seeksAfterPause++; };
+            window.__onPostPausePlay = () => { if (window.__pauseAudit.pausedAt >= 0) window.__pauseAudit.playsAfterPause++; };
+            v.addEventListener("seeking", window.__onPostPauseSeek);
+            v.addEventListener("play", window.__onPostPausePlay);
+            return {
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              rev: window.__ctrl.stitchController.getEditRevision()
+            };
+          })()`)
+
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+
+          const beforeReleaseStillPause = await evalInPage<{
+            pauseTrusted: boolean
+            pausedAt: number
+            paused: boolean
+            deferredKind: string | null
+            epoch: number
+            txOutcome: string
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              pauseTrusted: window.__pauseAudit.pauseTrusted,
+              pausedAt: window.__pauseAudit.pausedAt,
+              paused: v.paused,
+              deferredKind: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome()
+            };
+          })()`)
+          expect(beforeReleaseStillPause.pauseTrusted).toBe(true)
+          expect(beforeReleaseStillPause.paused).toBe(true)
+          expect(beforeReleaseStillPause.pausedAt).toBeGreaterThan(6.0)
+          expect(beforeReleaseStillPause.pausedAt).toBeLessThan(9.8)
+          expect(beforeReleaseStillPause.deferredKind).toBeNull()
+          expect(beforeReleaseStillPause.epoch).toBe(stillPrePauseMeta.epoch + 1)
+          expect(beforeReleaseStillPause.txOutcome).toBe("preempted-by-user")
+
+          await releaseHeldRecapture()
+          const afterReleaseStillPause = await evalInPage<{
+            rev: number
+            seeksAfterPause: number
+            playsAfterPause: number
+            paused: boolean
+            framePoint: string | null
+            controlling: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              rev: window.__ctrl.stitchController.getEditRevision(),
+              seeksAfterPause: window.__pauseAudit.seeksAfterPause,
+              playsAfterPause: window.__pauseAudit.playsAfterPause,
+              paused: v.paused,
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              controlling: window.__ctrl.clipController.isControllingVideo(),
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterReleaseStillPause.rev).toBe(stillPrePauseMeta.rev)
+          expect(afterReleaseStillPause.seeksAfterPause).toBe(0)
+          expect(afterReleaseStillPause.playsAfterPause).toBe(0)
+          expect(afterReleaseStillPause.paused).toBe(true)
+          expect(afterReleaseStillPause.framePoint).toBeNull()
+          expect(afterReleaseStillPause.controlling).toBe(false)
+          expect(Math.abs(afterReleaseStillPause.videoTime - beforeReleaseStillPause.pausedAt)).toBeLessThan(0.05)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          const afterCloseStillPause = await evalInPage<{
+            paused: boolean
+            videoTime: number
+            seeksAfterPause: number
+            spacers: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            v.removeEventListener("seeking", window.__onPostPauseSeek);
+            v.removeEventListener("play", window.__onPostPausePlay);
+            return {
+              paused: v.paused,
+              videoTime: v.currentTime,
+              seeksAfterPause: window.__pauseAudit.seeksAfterPause,
+              spacers: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length
+            };
+          })()`)
+          expect(afterCloseStillPause.paused).toBe(true)
+          expect(afterCloseStillPause.seeksAfterPause).toBe(0)
+          expect(Math.abs(afterCloseStillPause.videoTime - beforeReleaseStillPause.pausedAt)).toBeLessThan(0.05)
+          expect(afterCloseStillPause.spacers).toBe(0)
+
+          // (a.2) Playing recapture + queued RANGE (Preview) + native Playing -> Pause
+          await startPlayingHeldRecaptureFrom25(false)
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+
+          const rangePrePauseEpoch = await evalInPage<number>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            window.__rangePauseAudit = { pauseTrusted: false, pausedAt: -1, seeksAfterPause: 0, playsAfterPause: 0 };
+            v.addEventListener("pause", (e) => {
+              window.__rangePauseAudit.pauseTrusted = e.isTrusted;
+              window.__rangePauseAudit.pausedAt = v.currentTime;
+            }, { once: true });
+            window.__onRangePostPauseSeek = () => { if (window.__rangePauseAudit.pausedAt >= 0) window.__rangePauseAudit.seeksAfterPause++; };
+            window.__onRangePostPausePlay = () => { if (window.__rangePauseAudit.pausedAt >= 0) window.__rangePauseAudit.playsAfterPause++; };
+            v.addEventListener("seeking", window.__onRangePostPauseSeek);
+            v.addEventListener("play", window.__onRangePostPausePlay);
+            return window.__ctrl.clipController.userActionEpoch;
+          })()`)
+
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+
+          const beforeReleaseRangePause = await evalInPage<{
+            pauseTrusted: boolean
+            pausedAt: number
+            paused: boolean
+            deferredKind: string | null
+            epoch: number
+            txOutcome: string
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              pauseTrusted: window.__rangePauseAudit.pauseTrusted,
+              pausedAt: window.__rangePauseAudit.pausedAt,
+              paused: v.paused,
+              deferredKind: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome()
+            };
+          })()`)
+          expect(beforeReleaseRangePause.pauseTrusted).toBe(true)
+          expect(beforeReleaseRangePause.paused).toBe(true)
+          expect(beforeReleaseRangePause.pausedAt).toBeGreaterThan(6.0)
+          expect(beforeReleaseRangePause.pausedAt).toBeLessThan(9.8)
+          expect(beforeReleaseRangePause.deferredKind).toBeNull()
+          expect(beforeReleaseRangePause.epoch).toBe(rangePrePauseEpoch + 1)
+          expect(beforeReleaseRangePause.txOutcome).toBe("preempted-by-user")
+
+          await releaseHeldRecapture()
+          const afterReleaseRangePause = await evalInPage<{
+            seeksAfterPause: number
+            playsAfterPause: number
+            previewing: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              seeksAfterPause: window.__rangePauseAudit.seeksAfterPause,
+              playsAfterPause: window.__rangePauseAudit.playsAfterPause,
+              previewing: window.__ctrl.clipController.previewing,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterReleaseRangePause.seeksAfterPause).toBe(0)
+          expect(afterReleaseRangePause.playsAfterPause).toBe(0)
+          expect(afterReleaseRangePause.previewing).toBe(false)
+          expect(afterReleaseRangePause.paused).toBe(true)
+          expect(Math.abs(afterReleaseRangePause.videoTime - beforeReleaseRangePause.pausedAt)).toBeLessThan(0.05)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          const afterCloseRangePause = await evalInPage<{
+            paused: boolean
+            videoTime: number
+            seeksAfterPause: number
+            playsAfterPause: number
+            spacers: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            v.removeEventListener("seeking", window.__onRangePostPauseSeek);
+            v.removeEventListener("play", window.__onRangePostPausePlay);
+            return {
+              paused: v.paused,
+              videoTime: v.currentTime,
+              seeksAfterPause: window.__rangePauseAudit.seeksAfterPause,
+              playsAfterPause: window.__rangePauseAudit.playsAfterPause,
+              spacers: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length
+            };
+          })()`)
+          expect(afterCloseRangePause.paused).toBe(true)
+          expect(afterCloseRangePause.seeksAfterPause).toBe(0)
+          expect(afterCloseRangePause.playsAfterPause).toBe(0)
+          expect(Math.abs(afterCloseRangePause.videoTime - beforeReleaseRangePause.pausedAt)).toBeLessThan(0.05)
+          expect(afterCloseRangePause.spacers).toBe(0)
+
+          // =========================================================================
+          // (b) Both native Play/Pause toggle directions (Paused -> Play AND Playing -> Pause)
+          //     on the exact same `#nativePlayBtn` preempt cleanly
+          // =========================================================================
+          await startPausedHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+          // Direction 1: Paused -> Play via `#nativePlayBtn`
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBeNull()
+          expect(
+            await evalInPage<string>(`window.__ctrl.stitchController.getLastVideoTxOutcome()`)
+          ).toBe("preempted-by-user")
+          await releaseHeldRecapture()
+          const dir1State = await evalInPage<{ paused: boolean; previewing: boolean; t: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, previewing: window.__ctrl.clipController.previewing, t: v.currentTime };
+          })()`)
+          expect(dir1State.paused).toBe(false)
+          expect(dir1State.previewing).toBe(false)
+          expect(dir1State.t).toBeLessThan(9.5)
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 80))
+          expect(await evalInPage<boolean>(`document.getElementById("nativeVideo").paused`)).toBe(false)
+
+          // =========================================================================
+          // (c) Non-regression positive controls:
+          //     (c.1) Playing recapture normal completion -> starts deferred range Preview ->
+          //           clicking `B +1s` during playing Preview uses ClipBar's OWN pause without self-cancelling ->
+          //           closing ClipBar restores ~25s AND resumes playing
+          //     (c.2) Playing `retroCaptureAt` internal pause + seek + restore play completes with 0 false preemption
+          // =========================================================================
+          await startPlayingHeldRecaptureFrom25(false)
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          const epochBeforePlayingPositive = await evalInPage<number>(
+            `window.__ctrl.clipController.userActionEpoch`
+          )
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          await releaseHeldRecapture()
+
+          const playingRangeStarted = await evalInPage<{
+            txOutcome: string
+            epoch: number
+            previewing: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              previewing: window.__ctrl.clipController.previewing,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(playingRangeStarted.txOutcome).toBe("completed-restored")
+          expect(playingRangeStarted.epoch).toBe(epochBeforePlayingPositive)
+          expect(playingRangeStarted.previewing).toBe(true)
+          expect(playingRangeStarted.paused).toBe(false)
+          expect(playingRangeStarted.videoTime).toBeGreaterThanOrEqual(10.0)
+          expect(playingRangeStarted.videoTime).toBeLessThan(13.0)
+
+          // Click `B +1s` while range preview is actively playing -> ClipBar's own performOwnVideoPause() MUST NOT self-cancel!
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await new Promise((r) => setTimeout(r, 140))
+          const afterRangeToStill = await evalInPage<{
+            epoch: number
+            previewing: boolean
+            framePoint: string | null
+            pillHidden: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const pill = shadow.querySelector('[data-role="clip-frame-preview-pill"]');
+            return {
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              previewing: window.__ctrl.clipController.previewing,
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              pillHidden: pill.hidden,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterRangeToStill.epoch).toBe(epochBeforePlayingPositive)
+          expect(afterRangeToStill.previewing).toBe(false)
+          expect(afterRangeToStill.framePoint).toBe("end")
+          expect(afterRangeToStill.pillHidden).toBe(false)
+          expect(afterRangeToStill.paused).toBe(true)
+          expect(afterRangeToStill.videoTime).toBeGreaterThan(25.8)
+          expect(afterRangeToStill.videoTime).toBeLessThan(27.0)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 140))
+          const afterRangeToStillClosed = await evalInPage<{ paused: boolean; videoTime: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, videoTime: v.currentTime };
+          })()`)
+          expect(afterRangeToStillClosed.paused).toBe(false)
+          expect(afterRangeToStillClosed.videoTime).toBeGreaterThanOrEqual(24.9)
+          expect(afterRangeToStillClosed.videoTime).toBeLessThan(26.5)
+
+          // (c.2) Playing retroCaptureAt(14.0) internal pause -> seek 14.0 -> seek ~22.0 -> internal play
+          const retroPositive = await evalInPage<{
+            ok: boolean
+            txOutcome: string
+            framesCount: number
+            pausedAfter: boolean
+            timeAfter: number
+          }>(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const sc = window.__ctrl.stitchController;
+            await window.__seekPlayingAndWait(22.0);
+            const ok = await sc.retroCaptureAt(14.0);
+            await new Promise((r) => setTimeout(r, 90));
+            return {
+              ok,
+              txOutcome: sc.getLastVideoTxOutcome(),
+              framesCount: sc.frames.length,
+              pausedAfter: v.paused,
+              timeAfter: v.currentTime
+            };
+          })()`)
+          expect(retroPositive.ok).toBe(true)
+          expect(retroPositive.txOutcome).toBe("completed-restored")
+          expect(retroPositive.framesCount).toBe(2)
+          expect(retroPositive.pausedAfter).toBe(false)
+          expect(retroPositive.timeAfter).toBeGreaterThanOrEqual(21.9)
+          expect(retroPositive.timeAfter).toBeLessThan(23.5)
+
+          // =========================================================================
+          // (d) Reverse listener registration order (`ClipController` mounted BEFORE `StitchController`):
+          //     - Shared WeakSet<Event> claims identical Event object across both listeners (`clip -> stitch`)
+          //     - Playing retroCaptureAt & playing recaptureFrame + queued still preview both succeed cleanly
+          //     - External native Pause in reverse listener order also preempts both controllers cleanly
+          // =========================================================================
+          const reverseOrderRetro = await evalInPage<{
+            ok: boolean
+            txOutcome: string
+            epochBefore: number
+            epochAfter: number
+            framesCount: number
+            totalClaimedEvents: number
+            sharedEventsClaimedTwice: number
+            clipRanBeforeStitchCount: number
+            pausedAfter: boolean
+          }>(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const sc = window.__ctrl.stitchController;
+            const cc = window.__ctrl.clipController;
+            if (cc.isOpen()) cc.close({ restorePreview: false });
+            await window.__seekPlayingAndWait(24.0);
+            // Mount ClipController's video listeners FIRST!
+            cc.show();
+            const epochBefore = cc.userActionEpoch;
+
+            const eventIds = new WeakMap();
+            let nextEvId = 1;
+            const claimsByEv = new Map();
+            const origIsInternal = sc.isInternalVideoEvent.bind(sc);
+            sc.isInternalVideoEvent = (ev, vid) => {
+              let id = eventIds.get(ev);
+              if (!id) { id = nextEvId++; eventIds.set(ev, id); }
+              const stack = String(new Error().stack || "");
+              const caller = stack.includes("handleVideo") ? "clip" : "stitch";
+              const res = origIsInternal(ev, vid);
+              const list = claimsByEv.get(id) || [];
+              list.push({ type: ev.type, caller, res });
+              claimsByEv.set(id, list);
+              return res;
+            };
+
+            try {
+              const ok = await sc.retroCaptureAt(16.5);
+              await new Promise((r) => setTimeout(r, 90));
+              let totalClaimedEvents = 0;
+              let sharedEventsClaimedTwice = 0;
+              let clipRanBeforeStitchCount = 0;
+              for (const entries of claimsByEv.values()) {
+                if (entries.length >= 1 && entries.every((e) => e.res === true)) {
+                  totalClaimedEvents++;
+                }
+                if (entries.length >= 2 && entries.every((e) => e.res === true)) {
+                  sharedEventsClaimedTwice++;
+                  if (entries[0].caller === "clip" && entries[1].caller === "stitch") {
+                    clipRanBeforeStitchCount++;
+                  }
+                }
+              }
+              const out = {
+                ok,
+                txOutcome: sc.getLastVideoTxOutcome(),
+                epochBefore,
+                epochAfter: cc.userActionEpoch,
+                framesCount: sc.frames.length,
+                totalClaimedEvents,
+                sharedEventsClaimedTwice,
+                clipRanBeforeStitchCount,
+                pausedAfter: v.paused
+              };
+              cc.close({ restorePreview: false });
+              return out;
+            } finally {
+              sc.isInternalVideoEvent = origIsInternal;
+            }
+          })()`)
+          expect(reverseOrderRetro.ok).toBe(true)
+          expect(reverseOrderRetro.txOutcome).toBe("completed-restored")
+          expect(reverseOrderRetro.epochAfter).toBe(reverseOrderRetro.epochBefore)
+          expect(reverseOrderRetro.framesCount).toBe(3)
+          // 3 co-listened in-tx events (pause + forward seek + return seek) claimed by clip -> stitch,
+          // plus post-tx async restore `play` claimed by co-listening ClipController = 4 total internal events!
+          expect(reverseOrderRetro.totalClaimedEvents).toBe(4)
+          expect(reverseOrderRetro.sharedEventsClaimedTwice).toBe(3)
+          expect(reverseOrderRetro.clipRanBeforeStitchCount).toBe(3)
+          expect(reverseOrderRetro.pausedAfter).toBe(false)
+
+          // Reverse listener order (`clip` mounted BEFORE `recaptureFrame`) + external native Pause preemption
+          await startPlayingHeldRecaptureFrom25(true)
+          await new Promise((r) => setTimeout(r, 50))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+          const revPauseCheck = await evalInPage<{
+            deferredKind: string | null
+            txOutcome: string
+            paused: boolean
+            pausedAt: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              deferredKind: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+              txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+              paused: v.paused,
+              pausedAt: v.currentTime
+            };
+          })()`)
+          expect(revPauseCheck.deferredKind).toBeNull()
+          expect(revPauseCheck.txOutcome).toBe("preempted-by-user")
+          expect(revPauseCheck.paused).toBe(true)
+          await releaseHeldRecapture()
+          expect(
+            Math.abs(
+              (await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)) -
+                revPauseCheck.pausedAt
+            )
+          ).toBeLessThan(0.05)
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 80))
+
+          // =========================================================================
+          // (e) Queued `deferredPreviewRequest` teardown:
+          //     (e.1) Close button (`×`) while queued -> queue cleared, 0 spacer, 0 late seek on release
+          //     (e.2) Trusted `Escape` key while queued -> queue cleared, 0 spacer, 0 late seek on release
+          //     (e.3) Real `<video>` source swap (`emptied`) while queued -> queue cleared, `source-changed`, 0 pull-back
+          //     (e.4) Standalone post-yield eviction timing + `destroy()` while queued (foreign spacer + capture listeners >0 -> 0)
+          // =========================================================================
+          // (e.1) Close button (`×`) while range preview is queued
+          await startPausedHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 60))
+          const afterQueuedX = await evalInPage<{ open: boolean; deferred: string | null; spacers: number }>(`({
+            open: window.__ctrl.clipController.isOpen(),
+            deferred: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+            spacers: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length
+          })`)
+          expect(afterQueuedX.open).toBe(false)
+          expect(afterQueuedX.deferred).toBeNull()
+          expect(afterQueuedX.spacers).toBe(0)
+          await releaseHeldRecapture()
+          const afterQueuedXRelease = await evalInPage<{ paused: boolean; t: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, t: v.currentTime };
+          })()`)
+          expect(afterQueuedXRelease.paused).toBe(true)
+          expect(afterQueuedXRelease.t).toBeCloseTo(25.0, 1)
+
+          // (e.2) Trusted `Escape` key while still preview is queued
+          await startPausedHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("frame")
+          await cdpPressEscape()
+          await new Promise((r) => setTimeout(r, 60))
+          const afterQueuedEsc = await evalInPage<{ open: boolean; deferred: string | null; spacers: number }>(`({
+            open: window.__ctrl.clipController.isOpen(),
+            deferred: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+            spacers: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length
+          })`)
+          expect(afterQueuedEsc.open).toBe(false)
+          expect(afterQueuedEsc.deferred).toBeNull()
+          expect(afterQueuedEsc.spacers).toBe(0)
+          await releaseHeldRecapture()
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(25.0, 1)
+
+          // (e.3) Real `<video>.src` swap (`emptied`) while range preview is queued
+          await startPausedHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+          await evalInPage(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const emptiedP = new Promise((r) => v.addEventListener("emptied", r, { once: true }));
+            v.src = "/media/video.webm?v=2";
+            v.load();
+            await emptiedP;
+          })()`)
+          await waitForPageReady(
+            evalInPage,
+            `(() => { const v = document.getElementById("nativeVideo"); return Boolean(v && v.readyState >= 2); })()`
+          )
+          const afterSrcSwapBeforeRelease = await evalInPage<{
+            deferred: string | null
+            txOutcome: string
+            videoTime: number
+          }>(`({
+            deferred: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+            txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          })`)
+          expect(afterSrcSwapBeforeRelease.deferred).toBeNull()
+          expect(afterSrcSwapBeforeRelease.txOutcome).toBe("source-changed")
+          expect(afterSrcSwapBeforeRelease.videoTime).toBeCloseTo(0, 1)
+          await releaseHeldRecapture()
+          const afterSrcSwapRelease = await evalInPage<{ paused: boolean; previewing: boolean; t: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, previewing: window.__ctrl.clipController.previewing, t: v.currentTime };
+          })()`)
+          expect(afterSrcSwapRelease.paused).toBe(true)
+          expect(afterSrcSwapRelease.previewing).toBe(false)
+          expect(afterSrcSwapRelease.t).toBeCloseTo(0, 1)
+          await evalInPage(`window.__ctrl.clipController.close({ restorePreview: false })`)
+
+          // (e.4) Standalone post-yield attempt reclamation probe + `destroy()` while queued
+          const evictionAndDestroy = await evalInPage<{
+            aliveAfterTwoYieldsAnd30ms: number
+            evictedAfter130ms: number
+            docListenersWhileOpen: number
+            spacersWithForeignWhileOpen: number
+            deferredWhileOpen: string | null
+            deferredAfterDestroy: string | null
+            attemptsAfterDestroy: number
+            spacersAfterDestroyWithForeign: number
+            foreignStillConnected: boolean
+            docListenersAfterDestroy: number
+            txOutcomeAfterDestroy: string
+            timeAfterDestroyRelease: number
+          }>(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const sc = window.__ctrl.stitchController;
+            const cc = window.__ctrl.clipController;
+
+            // Standalone unanswered attempt eviction timing via shared schedulePostYieldMediaAttemptEviction
+            cc.registerMediaActionAttempt("pause", v);
+            await new Promise((r) => setTimeout(r, 0));
+            await new Promise((r) => setTimeout(r, 0));
+            await new Promise((r) => setTimeout(r, 30));
+            const aliveAfterTwoYieldsAnd30ms = cc.mediaActionAttempts.length;
+            await new Promise((r) => setTimeout(r, 110));
+            const evictedAfter130ms = cc.mediaActionAttempts.length;
+
+            // Re-seed frame on current source (/media/video.webm?v=2) and start held recapture at 25.0s
+            sc.clearQueue({ allowUndo: false, silent: true });
+            await window.__seekPausedAndWait(6.0);
+            await sc.addCurrentFrame({ silent: true });
+            await window.__seekPausedAndWait(25.0);
+            window.__holdNextToBlob = true;
+            window.__recapJob = sc.recaptureFrame(sc.frames[0].id);
+            while (!window.__heldToBlobRelease) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+
+            cc.show();
+            const docListenersWhileOpen = window.__getDocCaptureListenerCount();
+            const foreignSpacer = document.createElement("div");
+            foreignSpacer.dataset.bilishotClipSpacer = "1";
+            document.body.appendChild(foreignSpacer);
+            const spacersWithForeignWhileOpen = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+
+            cc.togglePreview();
+            const deferredWhileOpen = cc.deferredPreviewRequest?.kind ?? null;
+            cc.registerMediaActionAttempt("play", v);
+
+            window.__ctrl.destroy();
+
+            const deferredAfterDestroy = cc.deferredPreviewRequest?.kind ?? null;
+            const attemptsAfterDestroy = cc.mediaActionAttempts.length;
+            const spacersAfterDestroyWithForeign = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+            const foreignStillConnected = foreignSpacer.isConnected;
+            foreignSpacer.remove();
+            const docListenersAfterDestroy = window.__getDocCaptureListenerCount();
+            const txOutcomeAfterDestroy = sc.getLastVideoTxOutcome();
+
+            if (window.__heldToBlobRelease) window.__heldToBlobRelease();
+            await window.__recapJob;
+            await new Promise((r) => setTimeout(r, 100));
+            const timeAfterDestroyRelease = v.currentTime;
+
+            return {
+              aliveAfterTwoYieldsAnd30ms,
+              evictedAfter130ms,
+              docListenersWhileOpen,
+              spacersWithForeignWhileOpen,
+              deferredWhileOpen,
+              deferredAfterDestroy,
+              attemptsAfterDestroy,
+              spacersAfterDestroyWithForeign,
+              foreignStillConnected,
+              docListenersAfterDestroy,
+              txOutcomeAfterDestroy,
+              timeAfterDestroyRelease
+            };
+          })()`)
+          expect(evictionAndDestroy.aliveAfterTwoYieldsAnd30ms).toBe(1)
+          expect(evictionAndDestroy.evictedAfter130ms).toBe(0)
+          expect(evictionAndDestroy.docListenersWhileOpen).toBeGreaterThan(0)
+          expect(evictionAndDestroy.spacersWithForeignWhileOpen).toBe(2)
+          expect(evictionAndDestroy.deferredWhileOpen).toBe("range")
+          expect(evictionAndDestroy.deferredAfterDestroy).toBeNull()
+          expect(evictionAndDestroy.attemptsAfterDestroy).toBe(0)
+          expect(evictionAndDestroy.spacersAfterDestroyWithForeign).toBe(1)
+          expect(evictionAndDestroy.foreignStillConnected).toBe(true)
+          expect(evictionAndDestroy.docListenersAfterDestroy).toBe(0)
+          expect(evictionAndDestroy.txOutcomeAfterDestroy).toBe("cancelled")
+          expect(evictionAndDestroy.timeAfterDestroyRelease).toBeCloseTo(6.0, 1)
+        },
+        "1200,773"
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }, 120_000)
 })

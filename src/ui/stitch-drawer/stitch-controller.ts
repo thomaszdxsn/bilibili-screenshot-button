@@ -98,8 +98,60 @@ export type VideoTxIdleOutcome =
   | "source-changed"
   | "cancelled"
 
+export const POST_YIELD_ATTEMPT_CHECK_MS = 80
+export const MAX_POST_YIELD_SEEKING_DEFERRALS = 8
+
+/**
+ * Schedules non-wall-clock post-yield fallback cleanup for an internal `<video>` media action attempt
+ * (`seek` / `play` / `pause`) in case the browser never dispatches a matching DOM event:
+ * - Waits across two `setTimeout(..., 0)` macrotask yields before starting any timer budget, so
+ *   synchronous main-thread stalls (e.g. 680ms+) consume zero budget ahead of queued media tasks.
+ * - Then runs an `80ms` check; for `seek` attempts while `video.seeking` remains true, defers up to
+ *   `MAX_POST_YIELD_SEEKING_DEFERRALS` (8) times (at most 9 post-yield 80ms checks = 720ms yielded
+ *   cap so a permanently stuck `video.seeking` state cannot leak) before calling `onEvict()`.
+ */
+export function schedulePostYieldMediaAttemptEviction(options: {
+  kind: "seek" | "play" | "pause"
+  video: HTMLVideoElement
+  isSettled: () => boolean
+  onEvict: () => void
+}): () => void {
+  let timerId: ReturnType<typeof globalThis.setTimeout> | null = null
+  let seekingDeferrals = 0
+  const cancel = () => {
+    if (timerId !== null) {
+      globalThis.clearTimeout(timerId)
+      timerId = null
+    }
+  }
+  const scheduleCheck = () => {
+    timerId = globalThis.setTimeout(() => {
+      timerId = null
+      if (options.isSettled()) return
+      if (
+        options.kind === "seek" &&
+        options.video.seeking &&
+        seekingDeferrals < MAX_POST_YIELD_SEEKING_DEFERRALS
+      ) {
+        seekingDeferrals++
+        scheduleCheck()
+        return
+      }
+      options.onEvict()
+    }, POST_YIELD_ATTEMPT_CHECK_MS)
+  }
+  timerId = globalThis.setTimeout(() => {
+    timerId = globalThis.setTimeout(() => {
+      timerId = null
+      if (!options.isSettled()) {
+        scheduleCheck()
+      }
+    }, 0)
+  }, 0)
+  return cancel
+}
+
 interface StitchInternalMediaAttempt {
-  readonly attemptId: number
   readonly kind: "seek" | "play" | "pause"
   readonly video: HTMLVideoElement
   readonly targetSec?: number
@@ -333,9 +385,7 @@ export class StitchWorkbenchController {
   private externalVideoPreviewLocked = false
   private externalPreviewEpoch = 0
   private lastVideoTxOutcome: VideoTxIdleOutcome = "completed-restored"
-  private videoTxEpoch = 0
   private videoTxIdleWaiters: Array<(outcome: VideoTxIdleOutcome) => void> = []
-  private nextInternalMediaAttemptId = 1
   private internalMediaAttempts: StitchInternalMediaAttempt[] = []
   private readonly claimedInternalEvents = new WeakSet<Event>()
 
@@ -533,31 +583,23 @@ export class StitchWorkbenchController {
     return this.lastVideoTxOutcome
   }
 
-  public getVideoTxEpoch(): number {
-    return this.videoTxEpoch
-  }
-
   private registerInternalMediaAttempt(
     kind: "seek" | "play" | "pause",
     video: HTMLVideoElement,
     targetSec?: number
   ): StitchInternalMediaAttempt {
-    const attemptId = this.nextInternalMediaAttemptId++
-    let timerId: ReturnType<typeof globalThis.setTimeout> | null = null
-    const cancelFallback = () => {
-      if (timerId !== null) {
-        globalThis.clearTimeout(timerId)
-        timerId = null
-      }
-    }
+    let cancelFallback: (() => void) | null = null
     const attempt: StitchInternalMediaAttempt = {
-      attemptId,
       kind,
       video,
       targetSec,
       consumed: false,
       cleanup: () => {
-        cancelFallback()
+        if (cancelFallback) {
+          const fn = cancelFallback
+          cancelFallback = null
+          fn()
+        }
         attempt.consumed = true
         const idx = this.internalMediaAttempts.indexOf(attempt)
         if (idx >= 0) {
@@ -566,31 +608,12 @@ export class StitchWorkbenchController {
       }
     }
     this.internalMediaAttempts.push(attempt)
-
-    // Non-wall-clock post-yield fallback cleanup: only begins counting after at least two
-    // yielded event-loop macrotasks and confirms `!video.seeking` for seek attempts.
-    let seekCheckRetries = 0
-    const schedulePostYieldCheck = () => {
-      timerId = globalThis.setTimeout(() => {
-        timerId = null
-        if (attempt.consumed) return
-        if (attempt.kind === "seek" && attempt.video.seeking && seekCheckRetries < 8) {
-          seekCheckRetries++
-          schedulePostYieldCheck()
-          return
-        }
-        attempt.cleanup()
-      }, 80)
-    }
-    timerId = globalThis.setTimeout(() => {
-      timerId = globalThis.setTimeout(() => {
-        timerId = null
-        if (!attempt.consumed) {
-          schedulePostYieldCheck()
-        }
-      }, 0)
-    }, 0)
-
+    cancelFallback = schedulePostYieldMediaAttemptEviction({
+      kind,
+      video,
+      isSettled: () => attempt.consumed,
+      onEvict: () => attempt.cleanup()
+    })
     return attempt
   }
 
@@ -644,7 +667,6 @@ export class StitchWorkbenchController {
     forceFlush = false
   ): void {
     this.lastVideoTxOutcome = outcome
-    this.videoTxEpoch++
     if ((!forceFlush && this.isVideoTxInFlight()) || this.videoTxIdleWaiters.length === 0) return
     const waiters = this.videoTxIdleWaiters.splice(0, this.videoTxIdleWaiters.length)
     for (const fn of waiters) {
@@ -5934,6 +5956,13 @@ export class StitchWorkbenchController {
       }
       preemptByUser()
     }
+    const onPause = (ev: Event) => {
+      // HTMLMediaElement dispatches `pause` asynchronously in a queued task after `video.pause()`.
+      if (this.isInternalVideoEvent(ev, video)) {
+        return
+      }
+      preemptByUser()
+    }
     const onSourceInvalidated = () => {
       if (this.activeRecaptureTx === tx) {
         this.cancelActiveRecaptureTx("source-change")
@@ -5945,6 +5974,7 @@ export class StitchWorkbenchController {
     }
     video.addEventListener("seeking", onSeeking)
     video.addEventListener("play", onPlay)
+    video.addEventListener("pause", onPause)
     video.addEventListener("emptied", onSourceInvalidated)
     video.addEventListener("loadedmetadata", onSourceInvalidated)
 
@@ -6070,6 +6100,7 @@ export class StitchWorkbenchController {
       } finally {
         video.removeEventListener("seeking", onSeeking)
         video.removeEventListener("play", onPlay)
+        video.removeEventListener("pause", onPause)
         video.removeEventListener("emptied", onSourceInvalidated)
         video.removeEventListener("loadedmetadata", onSourceInvalidated)
         if (this.activeRecaptureTx === tx) {
