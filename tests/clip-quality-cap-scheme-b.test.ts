@@ -213,6 +213,17 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             }
             locales: { enCap: string; zhCap: string; enPerm: string; zhPerm: string }
             micro: { height: number; capVisible: boolean; previewVisible: boolean; saveVisible: boolean }
+            geometry: {
+              barHeight: number
+              barOverflow: boolean
+              permText: string
+              permClipped: boolean
+              capClipped: boolean
+              capTextClipped: boolean
+              ctaGap: number
+              statusKids: Array<{ role: string; clipped: boolean; overflowRight: number }>
+              actionKids: Array<{ role: string; clipped: boolean; overflowRight: number }>
+            }
           }>(`(async () => {
             const { ClipBarController, OVERLAY_SHADOW_CSS, setLanguageMode } = window.__BiliShotTest;
             const v = document.getElementById("v");
@@ -335,6 +346,53 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             ctrlC.destroy();
             c.host.remove();
             setLanguageMode("en");
+            const geo = mount("light");
+            geo.host.style.width = "760px";
+            const ctrlGeo = makeCtrl(geo.shadow, grantGuest, false);
+            ctrlGeo.show();
+            await new Promise((r) => setTimeout(r, 40)); // wait ClipBar verify grant in real Chrome
+            const geoBar = geo.shadow.querySelector(".bs-clip-bar");
+            geoBar.classList.add("bs-clip-external");
+            geoBar.classList.remove("bs-clip-compact", "bs-clip-ultra-narrow", "bs-clip-micro");
+            geoBar.style.width = "760px";
+            await new Promise((r) => requestAnimationFrame(() => r(null)));
+            const measureKids = (parent) => {
+              if (!parent) return [];
+              const pr = parent.getBoundingClientRect();
+              return Array.from(parent.children).flatMap((child) => {
+                if (child.hidden) return [];
+                const cs = getComputedStyle(child);
+                if (cs.display === "none" || cs.visibility === "hidden") return [];
+                const r = child.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) return [];
+                return [{
+                  role: child.dataset.role || child.className.split(" ")[0] || child.tagName,
+                  clipped: child.scrollWidth > child.clientWidth + 0.5,
+                  overflowRight: Math.round((r.right - pr.right) * 100) / 100
+                }];
+              });
+            };
+            const permGeo = geo.shadow.querySelector('[data-role="clip-perm-pre-notice"]');
+            const saveGeo = geo.shadow.querySelector('[data-role="clip-export-btn"]');
+            const capGeo = geo.shadow.querySelector('[data-role="clip-quality-cap-note"]');
+            const capTextGeo = geo.shadow.querySelector('[data-role="clip-quality-cap-text"]');
+            const permR = permGeo.getBoundingClientRect();
+            const saveR = saveGeo.getBoundingClientRect();
+            const geometry = {
+              barHeight: Math.round(geoBar.getBoundingClientRect().height),
+              barOverflow: geoBar.scrollWidth > geoBar.clientWidth + 0.5,
+              permText: (permGeo.textContent || "").replace(/\\s+/g, " ").trim(),
+              permClipped: permGeo.scrollWidth > permGeo.clientWidth + 0.5,
+              capClipped: Boolean(capGeo && !capGeo.hidden && capGeo.scrollWidth > capGeo.clientWidth + 0.5),
+              capTextClipped: Boolean(capTextGeo && capTextGeo.scrollWidth > capTextGeo.clientWidth + 0.5),
+              ctaGap: Math.round((saveR.left - permR.right) * 100) / 100,
+              statusKids: measureKids(geo.shadow.querySelector(".bs-clip-status")),
+              actionKids: measureKids(geo.shadow.querySelector(".bs-clip-actions"))
+            };
+            ctrlGeo.destroy();
+            geo.host.remove();
+
+            setLanguageMode("en");
             const d = mount("light");
             d.host.style.width = "390px";
             const ctrlD = makeCtrl(d.shadow, grantGuest, false);
@@ -385,7 +443,8 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
               multiTier,
               coexistence,
               locales: { enCap, zhCap, enPerm, zhPerm },
-              micro
+              micro,
+              geometry
             };
           })()`)
         }
@@ -418,6 +477,17 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       expect(results.micro.capVisible).toBe(false)
       expect(results.micro.previewVisible).toBe(true)
       expect(results.micro.saveVisible).toBe(true)
+      expect(results.geometry.permText).toBe("First Quick Save asks browser permission")
+      expect(results.geometry.permClipped).toBe(false)
+      expect(results.geometry.capClipped).toBe(false)
+      expect(results.geometry.capTextClipped).toBe(false)
+      expect(results.geometry.ctaGap).toBeGreaterThanOrEqual(8)
+      expect(results.geometry.barOverflow).toBe(false)
+      expect(results.geometry.barHeight).toBeLessThanOrEqual(228)
+      for (const kid of [...results.geometry.statusKids, ...results.geometry.actionKids]) {
+        expect(kid.clipped, kid.role).toBe(false)
+        expect(kid.overflowRight, kid.role).toBeLessThanOrEqual(0.5)
+      }
     } finally {
       server.close()
     }

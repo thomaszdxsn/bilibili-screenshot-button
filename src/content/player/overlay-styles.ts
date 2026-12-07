@@ -2186,8 +2186,8 @@ textarea:focus-visible,
   overflow: hidden;
   border-top: 2px solid var(--bs-accent);
   border-radius: 12px;
-  padding: 8px 12px;
-  gap: 5px;
+  padding: 7px 12px;
+  gap: 4px;
   z-index: 2147483001;
 }
 
@@ -2569,18 +2569,20 @@ textarea:focus-visible,
 .bs-clip-quality-cap-banner {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1 1 auto;
   max-width: 100%;
-  padding: 2px 6px 2px 8px;
+  padding: 0 6px 0 7px;
+  height: 20px;
+  box-sizing: border-box;
   border-radius: 999px;
   background: var(--bs-amber-soft);
   border: 1px solid var(--bs-amber-border);
   color: var(--bs-amber);
   font-size: 11px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 18px;
 }
 
 .bs-clip-quality-cap-banner.is-compact {
@@ -2594,10 +2596,9 @@ textarea:focus-visible,
 
 .bs-clip-quality-cap-text {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: visible;
   white-space: nowrap;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
 }
 
 .bs-clip-quality-cap-switch {
@@ -2607,9 +2608,11 @@ textarea:focus-visible,
   background: var(--bs-accent-soft);
   color: var(--bs-accent-fg);
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 0 8px;
+  height: 16px;
   font-size: 11px;
   font-weight: 700;
+  line-height: 16px;
   cursor: pointer;
   white-space: nowrap;
   font-family: inherit;
@@ -2630,18 +2633,15 @@ textarea:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
-  max-width: 220px;
+  flex: 0 0 auto;
   font-size: 11px;
   color: var(--bs-text-muted);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 0 1 auto;
+  overflow: visible;
 }
 
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-perm-hint {
-  max-width: 112px;
+  display: none;
 }
 
 .bs-clip-actions .bs-clip-perm-hint:not([hidden]) {
@@ -2873,16 +2873,21 @@ textarea:focus-visible,
 
 .bs-clip-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   width: 100%;
 }
 
 .bs-clip-actions .bs-btn.primary {
   margin-left: auto;
+  flex-shrink: 0;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions {
+  flex-wrap: wrap;
 }
 
 .bs-clip-foot {
@@ -2932,6 +2937,7 @@ textarea:focus-visible,
   flex: 1 1 auto;
   overflow: hidden;
   width: 100%;
+  min-height: 20px;
 }
 
 .bs-clip-status:has(.bs-clip-err) {

@@ -3794,7 +3794,7 @@ export class ClipBarController {
       e.stopPropagation()
       this.switchToRecorderEngine()
     })
-    qualityCapNoteEl.append(createIconElement("info", 12), qualityCapTextEl, qualityCapSwitchBtn)
+    qualityCapNoteEl.append(createIconElement("info", 11), qualityCapTextEl, qualityCapSwitchBtn)
     statusDiv.append(
       framePreviewPillEl,
       framePreviewRestoreBtn,
@@ -4269,15 +4269,21 @@ export class ClipBarController {
 
     const framePreviewActive =
       (isStartFramePreview || isEndFramePreview) && Boolean(this.previewRestore)
+    const layoutCompact =
+      framePreviewActive ||
+      Boolean(
+        this.barEl?.classList?.contains?.("bs-clip-compact") ||
+          this.barEl?.classList?.contains?.("bs-clip-ultra-narrow")
+      )
     const capState =
       !this.busy && grant && validation.valid ? this.getPublicQualityCapState(locale) : null
     if (capState?.capped) {
       r.qualityCapNoteEl.hidden = false
-      r.qualityCapNoteEl.classList.toggle("is-compact", framePreviewActive)
+      r.qualityCapNoteEl.classList.toggle("is-compact", layoutCompact)
       r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
         maxPublicLabel: capState.maxPublicLabel,
         higherLabel: capState.higherLabel,
-        compact: framePreviewActive
+        compact: layoutCompact
       })
       r.qualityCapSwitchBtn.hidden = !canRecord
       r.qualityCapSwitchBtn.textContent = formatPublicQualityCapSwitchLabel(locale)
