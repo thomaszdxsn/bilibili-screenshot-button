@@ -577,7 +577,7 @@ function sessionTools(
 
 describe("Scheme B: public Quick Save 480P cap note", () => {
   it("covers true-480 static badge, capped multi-tier, recorder click, no-recorder compact ZH, and viewport four-state geometry", async () => {
-    const results = await withPage(async (evalInPage, sendCdp) => {
+    const results: any = await withPage(async (evalInPage, sendCdp) => {
       const { waitFlag, setViewport, clickRole, typeInput } = sessionTools(evalInPage, sendCdp)
       await evalInPage(INSTALL)
       await setViewport(760)
@@ -765,7 +765,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       const four760en = await fourState(760, "en", "light")
       const four390zhNoRec = await fourState(390, "zh", "dark", true)
       await setViewport(760)
-      const runBusyLang = async (lang) => {
+      const runBusyLang = async (lang: string) => {
         await evalInPage(
           "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
             lang +
@@ -787,7 +787,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       }
       const busyEn = await runBusyLang("en")
       const busyZh = await runBusyLang("zh")
-      const runRangeLang = async (lang) => {
+      const runRangeLang = async (lang: string) => {
         await evalInPage(
           "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
             lang +
@@ -801,7 +801,7 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       }
       const rangeEn = await runRangeLang("en")
       const rangeZh = await runRangeLang("zh")
-      const runIllegalLang = async (lang) => {
+      const runIllegalLang = async (lang: string) => {
         await evalInPage(
           "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
             lang +
