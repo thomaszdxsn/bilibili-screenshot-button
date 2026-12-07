@@ -2574,6 +2574,10 @@ textarea:focus-visible,
   pointer-events: none;
 }
 
+.bs-clip-quality-cap-label[aria-disabled="true"] {
+  cursor: default;
+}
+
 .bs-clip-quality-cap-label:hover {
   border-color: var(--bs-teal);
 }

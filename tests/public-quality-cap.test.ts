@@ -126,5 +126,21 @@ describe("scheme B copy", () => {
     ).toBe("Guest Quick Save caps at 480P (no account access)")
     expect(formatFirstQuickSavePermissionHint("en", { compact: true })).toBe("First save asks permission")
     expect(formatFirstQuickSavePermissionHint("zh", { compact: true })).toBe("首次快速保存需授权")
+    expect(
+      formatPublicQualityCapBannerText("en", {
+        maxPublicLabel: "480P",
+        higherLabel: "1080P",
+        compact: true,
+        canRecord: false
+      })
+    ).toBe("Max 480P")
+    expect(
+      formatPublicQualityCapBannerText("zh", {
+        maxPublicLabel: "480P",
+        higherLabel: "1080P",
+        compact: true,
+        canRecord: false
+      })
+    ).toBe("公开最高 480P")
   })
 })

@@ -4145,8 +4145,8 @@ export class ClipBarController {
     } else {
       r.qualitySelectEl.disabled = true
     }
-    const capState =
-      !this.busy && grant && validation.valid ? this.getPublicQualityCapState(locale) : null
+    const capState = grant ? this.getPublicQualityCapState(locale) : null
+    const showCapRow4 = Boolean(capState?.capped && !this.busy && validation.valid)
     const showQualitySelect = qualities.length >= 2 && activeQualityId !== null
     const showCappedLabel =
       qualities.length === 1 && activeQualityId !== null && Boolean(capState?.capped)
@@ -4157,17 +4157,21 @@ export class ClipBarController {
       const maxPublicLabel = formatDashQualityLabel(qualities[0])
       const hint = formatPublicQualityCapControlHint(locale, maxPublicLabel, {
         capped: true,
-        canRecord
+        canRecord: canRecord && showCapRow4
       })
       r.qualityCapLabelEl.hidden = false
       r.qualityCapLabelTextEl.textContent = maxPublicLabel
       r.qualityCapLabelEl.title = hint
       r.qualityCapLabelEl.setAttribute("aria-label", hint)
+      r.qualityCapLabelEl.tabIndex = showCapRow4 ? 0 : -1
+      r.qualityCapLabelEl.setAttribute("aria-disabled", showCapRow4 ? "false" : "true")
     } else {
       r.qualityCapLabelEl.hidden = true
       r.qualityCapLabelTextEl.textContent = ""
       r.qualityCapLabelEl.title = ""
       r.qualityCapLabelEl.setAttribute("aria-label", "")
+      r.qualityCapLabelEl.tabIndex = -1
+      r.qualityCapLabelEl.setAttribute("aria-disabled", "true")
     }
     if (showStaticBadge) {
       const maxPublicLabel = formatDashQualityLabel(qualities[0])
@@ -4302,7 +4306,7 @@ export class ClipBarController {
         this.barEl?.classList?.contains?.("bs-clip-compact") ||
           this.barEl?.classList?.contains?.("bs-clip-ultra-narrow")
       )
-    if (capState?.capped) {
+    if (showCapRow4 && capState) {
       r.qualityCapNoteEl.hidden = false
       r.qualityCapNoteEl.classList.toggle("is-compact", layoutCompact)
       r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
