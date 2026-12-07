@@ -363,11 +363,21 @@ const INSTALL = `(async () => {
       let ownerLines = 0;
       while ((n = walker.nextNode())) {
         if (!n.textContent || !n.textContent.trim()) continue;
-        const parent = n.parentElement;
-        if (parent) {
-          const pcs = getComputedStyle(parent);
-          if (pcs.display === "none" || pcs.visibility === "hidden" || Number(pcs.opacity) === 0) continue;
+        let cur = n.parentElement;
+        let paintedText = false;
+        while (cur) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === "none" || cs.visibility !== "visible" || parseFloat(cs.opacity) <= 0) break;
+          if (cs.display !== "contents" && typeof cur.checkVisibility === "function") {
+            if (cur.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) !== true) break;
+          }
+          if (cur === owner) {
+            paintedText = true;
+            break;
+          }
+          cur = cur.parentElement;
         }
+        if (!paintedText) continue;
         const range = document.createRange();
         range.selectNodeContents(n);
         const list = range.getClientRects();
