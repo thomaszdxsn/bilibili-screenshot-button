@@ -96,16 +96,16 @@
 
         <div class="divider"></div>
 
-        <label class="toggle-row">
-          <span>
-            <strong id="subtitleToggleTitle"></strong>
-            <small id="subtitleToggleSub"></small>
-          </span>
-          <span class="switch">
-            <input type="checkbox" id="includeExternalSubtitle" />
-            <span class="switch-track"></span>
-          </span>
-        </label>
+        <div class="field">
+          <span class="label" id="subtitleToggleTitle"></span>
+          <div class="segmented three-col" role="radiogroup" id="subtitleModeGroup" aria-labelledby="subtitleToggleTitle">
+            <button type="button" class="seg-btn" id="subModeFollowBtn" data-subtitle-mode="follow" role="radio"></button>
+            <button type="button" class="seg-btn" id="subModeOnBtn" data-subtitle-mode="on" role="radio"></button>
+            <button type="button" class="seg-btn" id="subModeOffBtn" data-subtitle-mode="off" role="radio"></button>
+          </div>
+          <span class="hint" id="subtitleToggleSub"></span>
+          <input type="checkbox" id="includeExternalSubtitle" hidden aria-hidden="true" tabindex="-1" />
+        </div>
 
         <label class="field" id="subtitleStyleRow">
           <span class="label" id="subtitleStyleLabel"></span>

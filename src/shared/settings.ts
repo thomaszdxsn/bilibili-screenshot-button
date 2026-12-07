@@ -5,6 +5,8 @@ export type DefaultAction = "save" | "copy"
 export type ImageFormat = "png" | "jpeg"
 export type FilenameTemplate = "{title}_{time}" | "{bvid}_{time}" | "bilibili_{timestamp}"
 export type SubtitleRenderStyle = "outline" | "capsule"
+export type SubtitleCaptureMode = "follow" | "on" | "off"
+export type ClipDockPreference = "external" | "bottom" | "top"
 export type ThemeMode = "system" | "light" | "dark"
 
 export const DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT = 18
@@ -17,7 +19,9 @@ export interface BiliShotSettings {
   filenameTemplate: FilenameTemplate
   shortcutsEnabled: boolean
   includeExternalSubtitle: boolean
+  subtitleCaptureMode: SubtitleCaptureMode
   subtitleRenderStyle: SubtitleRenderStyle
+  clipDockPreference: ClipDockPreference
   stitchSubtitleHeightPct: number
   stitchBottomOffsetPct: number
   onboardingTipSeen: boolean
@@ -31,8 +35,10 @@ export const DEFAULT_SETTINGS: BiliShotSettings = {
   jpegQuality: 90,
   filenameTemplate: "{title}_{time}",
   shortcutsEnabled: true,
-  includeExternalSubtitle: false,
+  includeExternalSubtitle: true,
+  subtitleCaptureMode: "follow",
   subtitleRenderStyle: "outline",
+  clipDockPreference: "external",
   stitchSubtitleHeightPct: DEFAULT_STITCH_SUBTITLE_HEIGHT_PCT,
   stitchBottomOffsetPct: DEFAULT_STITCH_BOTTOM_OFFSET_PCT,
   onboardingTipSeen: false,
@@ -50,7 +56,9 @@ export const ALL_SETTING_KEYS: ReadonlyArray<keyof BiliShotSettings> = [
   "filenameTemplate",
   "shortcutsEnabled",
   "includeExternalSubtitle",
+  "subtitleCaptureMode",
   "subtitleRenderStyle",
+  "clipDockPreference",
   "stitchSubtitleHeightPct",
   "stitchBottomOffsetPct",
   "onboardingTipSeen",
@@ -222,12 +230,30 @@ export function normalizeSettings(
     typeof input.shortcutsEnabled === "boolean"
       ? input.shortcutsEnabled
       : DEFAULT_SETTINGS.shortcutsEnabled
-  const includeExternalSubtitle =
-    typeof input.includeExternalSubtitle === "boolean"
+  const hasExplicitSubtitleMode =
+    input.subtitleCaptureMode === "follow" ||
+    input.subtitleCaptureMode === "on" ||
+    input.subtitleCaptureMode === "off"
+  const hasExplicitLegacySubtitleBool = typeof input.includeExternalSubtitle === "boolean"
+  const subtitleCaptureMode: SubtitleCaptureMode = hasExplicitSubtitleMode
+    ? (input.subtitleCaptureMode as SubtitleCaptureMode)
+    : hasExplicitLegacySubtitleBool
       ? input.includeExternalSubtitle
-      : DEFAULT_SETTINGS.includeExternalSubtitle
+        ? "on"
+        : "off"
+      : DEFAULT_SETTINGS.subtitleCaptureMode
+  const includeExternalSubtitle =
+    hasExplicitLegacySubtitleBool && !hasExplicitSubtitleMode
+      ? input.includeExternalSubtitle!
+      : subtitleCaptureMode !== "off"
   const subtitleRenderStyle: SubtitleRenderStyle =
     input.subtitleRenderStyle === "capsule" ? "capsule" : "outline"
+  const clipDockPreference: ClipDockPreference =
+    input.clipDockPreference === "external" ||
+    input.clipDockPreference === "bottom" ||
+    input.clipDockPreference === "top"
+      ? input.clipDockPreference
+      : DEFAULT_SETTINGS.clipDockPreference
 
   const stitchSubtitleHeightPct = Math.round(
     clampNumber(
@@ -270,7 +296,9 @@ export function normalizeSettings(
     filenameTemplate,
     shortcutsEnabled,
     includeExternalSubtitle,
+    subtitleCaptureMode,
     subtitleRenderStyle,
+    clipDockPreference,
     stitchSubtitleHeightPct,
     stitchBottomOffsetPct,
     onboardingTipSeen,

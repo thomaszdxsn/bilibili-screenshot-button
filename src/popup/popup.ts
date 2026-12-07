@@ -20,6 +20,7 @@ import {
   type FilenameTemplate,
   type ImageFormat,
   type LanguageMode,
+  type SubtitleCaptureMode,
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../shared/settings"
@@ -151,17 +152,28 @@ function applyLocalizedStaticCopy(preserveStatusPill = false): void {
     )
   }
 
-  setText("subtitleToggleTitle", t("截图叠加外挂字幕", "Include player subtitles", locale))
+  setText("subtitleToggleTitle", t("截图带播放器字幕", "Player subtitles in shots", locale))
+  setText("subModeFollowBtn", t("随字幕自动", "Auto", locale))
+  setText("subModeOnBtn", t("始终带上", "Always on", locale))
+  setText("subModeOffBtn", t("不带字幕", "Off", locale))
   setText(
     "subtitleToggleSub",
-    t("兼容 B 站 CC / AI 软字幕", "Works with Bilibili CC / AI subtitles", locale)
+    t(
+      "随字幕自动：开 CC / AI 字幕就带上，关字幕就截纯净画面",
+      "Auto: includes visible Bilibili CC / AI subtitles when on",
+      locale
+    )
   )
   setText("subtitleStyleLabel", t("字幕外观", "Subtitle style", locale))
   setText("optSubOutline", t("电影白字描边（推荐）", "Cinema white outline (Recommended)", locale))
   setText("optSubCapsule", t("暗房深色底", "Dark pill background", locale))
   setText(
     "subtitleDisabledNote",
-    t("先开启「截图叠加外挂字幕」，再调整字幕外观", "Turn on \"Include player subtitles\" first to change style", locale)
+    t(
+      "当前设为「不带字幕」；切到「随字幕自动」或「始终带上」可调整字幕外观",
+      "Switch to \"Auto\" or \"Always on\" first to change subtitle style",
+      locale
+    )
   )
   setText(
     "footerNote",
@@ -188,13 +200,25 @@ function updateDynamicPreview(settings: BiliShotSettings): void {
     qualityRow.hidden = settings.defaultFormat !== "jpeg"
   }
 
+  const subEnabled = settings.subtitleCaptureMode !== "off"
   const subStyleEl = document.getElementById("subtitleRenderStyle") as HTMLSelectElement | null
   const disabledNote = document.getElementById("subtitleDisabledNote")
   if (subStyleEl) {
-    subStyleEl.disabled = !settings.includeExternalSubtitle
+    subStyleEl.disabled = !subEnabled
   }
   if (disabledNote) {
-    disabledNote.hidden = settings.includeExternalSubtitle
+    disabledNote.hidden = subEnabled
+  }
+
+  for (const subMode of ["follow", "on", "off"] as const) {
+    const btn = document.querySelector<HTMLButtonElement>(
+      `button[data-subtitle-mode="${subMode}"]`
+    )
+    if (btn) {
+      const active = settings.subtitleCaptureMode === subMode
+      btn.classList.toggle("active", active)
+      btn.setAttribute("aria-checked", String(active))
+    }
   }
 
   const shortcutsGrid = document.getElementById("shortcutsGrid")
@@ -276,6 +300,9 @@ async function initPopup(): Promise<void> {
   )
   const langBtns = Array.from(
     document.querySelectorAll<HTMLButtonElement>("button[data-language-mode]")
+  )
+  const subModeBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("button[data-subtitle-mode]")
   )
   const defaultFormatEl = document.getElementById("defaultFormat") as HTMLSelectElement
   const jpegQualityEl = document.getElementById("jpegQuality") as HTMLInputElement
@@ -522,8 +549,22 @@ async function initPopup(): Promise<void> {
     void persist({ shortcutsEnabled: shortcutsEnabledEl.checked })
   })
 
+  for (const btn of subModeBtns) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.subtitleMode as SubtitleCaptureMode
+      void persist({
+        subtitleCaptureMode: mode,
+        includeExternalSubtitle: mode !== "off"
+      })
+    })
+  }
+
   includeSubEl.addEventListener("change", () => {
-    void persist({ includeExternalSubtitle: includeSubEl.checked })
+    const checked = includeSubEl.checked
+    void persist({
+      includeExternalSubtitle: checked,
+      subtitleCaptureMode: checked ? "on" : "off"
+    })
   })
 
   subStyleEl.addEventListener("change", () => {

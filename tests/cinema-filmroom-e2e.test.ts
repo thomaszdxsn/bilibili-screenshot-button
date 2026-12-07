@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, extname, join, resolve } from "node:path"
@@ -16,6 +16,68 @@ import {
 } from "../src/ui/stitch-drawer/stitch-controller"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+/**
+ * Builds an isolated production-identical MV3 bundle inside a unique temp directory so parallel
+ * Vitest workers never race or clobber a shared `build/chrome-mv3-prod` directory while an
+ * unpacked extension is actively loaded in Chromium.
+ */
+async function buildIsolatedMv3ProdDir(): Promise<string> {
+  const outDir = mkdtempSync(join(tmpdir(), "bilishot-mv3-prod-"))
+  cpSync(join(ROOT, "src", "manifest.json"), join(outDir, "manifest.json"))
+  cpSync(join(ROOT, "_locales"), join(outDir, "_locales"), { recursive: true })
+  mkdirSync(join(outDir, "icons"), { recursive: true })
+  cpSync(join(ROOT, "assets", "icons"), join(outDir, "icons"), { recursive: true })
+  cpSync(join(ROOT, "src", "popup", "popup.html"), join(outDir, "popup.html"))
+  cpSync(join(ROOT, "src", "popup", "popup.css"), join(outDir, "popup.css"))
+  cpSync(join(ROOT, "src", "popup", "permission.html"), join(outDir, "permission.html"))
+
+  const commonConfig: esbuild.BuildOptions = {
+    bundle: true,
+    minify: true,
+    sourcemap: false,
+    target: ["chrome111"],
+    legalComments: "none",
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("production")
+    }
+  }
+
+  await Promise.all([
+    esbuild.build({
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "content", "index.ts")],
+      outfile: join(outDir, "content.js"),
+      format: "iife"
+    }),
+    esbuild.build({
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "background", "index.ts")],
+      outfile: join(outDir, "background.js"),
+      format: "esm"
+    }),
+    esbuild.build({
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "popup", "popup.ts")],
+      outfile: join(outDir, "popup.js"),
+      format: "iife"
+    }),
+    esbuild.build({
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "popup", "permission.ts")],
+      outfile: join(outDir, "permission.js"),
+      format: "iife"
+    }),
+    esbuild.build({
+      ...commonConfig,
+      entryPoints: [join(ROOT, "src", "popup", "theme-init.ts")],
+      outfile: join(outDir, "theme-init.js"),
+      format: "iife"
+    })
+  ])
+
+  return outDir
+}
 
 function findChromeBinary(): string | null {
   const candidates = [
@@ -52,6 +114,9 @@ async function runChromeHarness<T>(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
       "--window-size=1280,860",
       "--remote-debugging-pipe",
       `--user-data-dir=${userData}`,
@@ -607,7 +672,7 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     expect(res.hasClearInCapsule).toBe(false)
     expect(res.hasDimInCapsule).toBe(false)
 
-    expect(res.microMenuCount).toBe(6)
+    expect(res.microMenuCount).toBe(7)
     expect(res.stitchMenuText).toContain("继续拼台词长图（1 张）")
     expect(res.stitchMenuKbd).toBe("")
 
@@ -652,9 +717,8 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
 
-    // Ensure production dist exists so we test the exact built extension HTML/CSS/JS
-    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
-    const distDir = resolve(ROOT, "build/chrome-mv3-prod")
+    // Build production dist in an isolated temp directory so parallel workers never clobber files mid-test
+    const distDir = await buildIsolatedMv3ProdDir()
     const mimeByExt: Record<string, string> = {
       ".html": "text/html; charset=utf-8",
       ".css": "text/css; charset=utf-8",
@@ -757,6 +821,7 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
       expect(result.permDark.bg).toBe("rgb(18, 16, 19)")
     } finally {
       server.close()
+      rmSync(distDir, { recursive: true, force: true })
     }
   }, 45_000)
 
@@ -1013,12 +1078,21 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
   });
   clip.getComplianceStatus = () => ({ allowed: true });
   clip.show();
-  const clipBarRect = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const barNode = shadow.querySelector(".bs-clip-bar") as HTMLElement;
+  const playerRect = document.getElementById("bilibili-player")!.getBoundingClientRect();
+  const extBarRect = barNode.getBoundingClientRect();
+  const clipDefaultDockedExternalBelowPlayer =
+    barNode.dataset.dockEdge === "external" && extBarRect.top >= playerRect.bottom;
+  (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
+  const clipBarRect = barNode.getBoundingClientRect();
   const ctrlBarRect = document.querySelector(".bpx-player-control-bottom")!.getBoundingClientRect();
   const moveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
   const startThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
   const endThumbRect = shadow.querySelector('[data-role="clip-end-thumb"]')!.getBoundingClientRect();
-  const clipDockedAboveCtrl = clipBarRect.bottom <= ctrlBarRect.top && clipBarRect.top > 200;
+  const clipDockedAboveCtrl =
+    clipDefaultDockedExternalBelowPlayer &&
+    clipBarRect.bottom <= ctrlBarRect.top &&
+    clipBarRect.top > 200;
   const durationClearOfFlags = moveGripRect.bottom <= startThumbRect.top + 1 && moveGripRect.bottom <= endThumbRect.top + 1;
   clip.close();
 
@@ -1119,9 +1193,10 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
 
-    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
-    const themeInitCode = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/theme-init.js"), "utf8")
-    const popupCss = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.css"), "utf8")
+    const isolatedDist = await buildIsolatedMv3ProdDir()
+    const themeInitCode = readFileSync(join(isolatedDist, "theme-init.js"), "utf8")
+    const popupCss = readFileSync(join(isolatedDist, "popup.css"), "utf8")
+    rmSync(isolatedDist, { recursive: true, force: true })
 
     const pageHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${popupCss}</style></head><body><main class="popup">Test</main></body></html>`
     const server = createServer((_req, res) => {
@@ -1662,12 +1737,18 @@ w.__checkGripAndClipSubtitleDock = async () => {
   clip.getComplianceStatus = () => ({ allowed: true });
   clip.show();
   const barEl = shadow.querySelector(".bs-clip-bar") as HTMLElement;
-  const dockEdgeWithoutCc = barEl.dataset.dockEdge;
+  const defaultExternalDock = barEl.dataset.dockEdge;
+  // Switch from default external bottom dock into in-player bottom dock to verify subtitle-aware inner avoidance
+  if (defaultExternalDock === "external") {
+    (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
+  }
+  const dockEdgeWithoutCc = defaultExternalDock === "external" ? barEl.dataset.dockEdge : defaultExternalDock;
 
   // Show bottom visible subtitle [bottom:50px, height:28px] -> bar MUST auto-relocate clear of subtitle!
   ccEl.style.display = "block";
   ccEl.textContent = "这是一句正在试看的底部对白字幕";
   await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const dockEdgeWithCc = barEl.dataset.dockEdge;
   const barRectWithCc = barEl.getBoundingClientRect();
   const subRect = ccEl.getBoundingClientRect();
@@ -1706,6 +1787,7 @@ w.__checkGripAndClipSubtitleDock = async () => {
   newWrap.appendChild(newCc);
   oldWrap.replaceWith(newWrap);
   await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const dockEdgeAfterSubRootReplacedEmpty = barEl.dataset.dockEdge;
 
   // === P2-R3-2: 505x545 compact clip bar MUST NOT overlap visible subtitle OR native progress bar! ===
@@ -1715,6 +1797,7 @@ w.__checkGripAndClipSubtitleDock = async () => {
   newCc.style.display = "block";
   newCc.textContent = "505px 紧凑态底部字幕测试";
   await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const compactBarRect = barEl.getBoundingClientRect();
   const compactSubRect = newCc.getBoundingClientRect();
   const compactProgRect = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
@@ -2259,13 +2342,14 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
 
-    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
-    const themeInitCode = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/theme-init.js"), "utf8")
-    const permissionHtml = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/permission.html"), "utf8")
-    const permissionJs = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/permission.js"), "utf8")
-    const popupHtml = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.html"), "utf8")
-    const popupCss = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.css"), "utf8")
-    const popupJs = readFileSync(resolve(ROOT, "build/chrome-mv3-prod/popup.js"), "utf8")
+    const isolatedDist = await buildIsolatedMv3ProdDir()
+    const themeInitCode = readFileSync(join(isolatedDist, "theme-init.js"), "utf8")
+    const permissionHtml = readFileSync(join(isolatedDist, "permission.html"), "utf8")
+    const permissionJs = readFileSync(join(isolatedDist, "permission.js"), "utf8")
+    const popupHtml = readFileSync(join(isolatedDist, "popup.html"), "utf8")
+    const popupCss = readFileSync(join(isolatedDist, "popup.css"), "utf8")
+    const popupJs = readFileSync(join(isolatedDist, "popup.js"), "utf8")
+    rmSync(isolatedDist, { recursive: true, force: true })
 
     const server = createServer((req, res) => {
       const path = (req.url || "/").split("?")[0]
@@ -2731,8 +2815,7 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
 
-    execFileSync("node", [resolve(ROOT, "scripts/build.mjs")], { cwd: ROOT, stdio: "pipe" })
-    const extDir = resolve(ROOT, "build/chrome-mv3-prod")
+    const extDir = await buildIsolatedMv3ProdDir()
     const userData = mkdtempSync(join(tmpdir(), "bilishot-real-mv3-"))
     const proc = spawn(
       chromePath,
@@ -2741,6 +2824,9 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
         "--no-sandbox",
         "--disable-gpu",
         "--no-first-run",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
         "--enable-unsafe-extension-debugging",
         `--user-data-dir=${userData}`,
         "--remote-debugging-pipe",
@@ -3064,51 +3150,63 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       const win3b = await openPopupSession()
       const reopenV2Theme = await win3b.evalS<string | null>(`document.documentElement.dataset.theme || null`)
       expect(reopenV2Theme).toBe("light")
+      // Close win3b and re-focus win3 so win3 does not run subsequent 1450ms timer checks as an occluded background tab
+      await send("Target.closeTarget", { targetId: win3b.targetId }).catch(() => undefined)
+      await send("Target.activateTarget", { targetId: win3.targetId }).catch(() => undefined)
 
       // === 2) Same-window 1450ms late timed-out write MUST NOT overwrite newer unrelated setting! ===
       const lateWriteResult = await win3.evalS<{
+        delayedCopyArmed: boolean
         actionAfter: unknown
         shortcutsAfter: unknown
       }>(`(async () => {
         const origSet = chrome.storage.local.set.bind(chrome.storage.local);
         let delayedOnce = false;
+        let delayedCopyArmed = false;
         chrome.storage.local.set = (obj) => {
-          if (!delayedOnce) {
+          if (!delayedOnce && "bilishot_setting_v2_defaultAction" in obj) {
             delayedOnce = true;
+            delayedCopyArmed = true;
             return new Promise((resolve, reject) => {
               setTimeout(() => origSet(obj).then(resolve, reject), 1450);
             });
           }
           return origSet(obj);
         };
-        // Click Copy (triggers 1450ms delayed set -> 1200ms UI timeout)
-        document.getElementById("actCopyBtn").click();
-        const t0 = performance.now();
-        while (!document.getElementById("saved-pill").classList.contains("error")) {
-          if (performance.now() - t0 >= 2500) throw new Error("timeout waiting 1200ms write timeout error pill");
-          await new Promise((r) => setTimeout(r, 20));
-        }
-        // Immediately re-enable shortcuts (native fast write) BEFORE first write finishes at 1450ms!
-        const el = document.getElementById("shortcutsEnabled");
-        el.checked = true;
-        el.dispatchEvent(new Event("change"));
-        const t1 = performance.now();
-        while (true) {
-          const cur = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
-          if (cur.bilishot_setting_v2_defaultAction === "copy" && cur.bilishot_setting_v2_shortcutsEnabled === true) {
-            break;
+        try {
+          // Click Copy (triggers 1450ms delayed set -> 1200ms UI timeout)
+          document.getElementById("actCopyBtn").click();
+          const t0 = performance.now();
+          while (!document.getElementById("saved-pill").classList.contains("error")) {
+            if (performance.now() - t0 >= 3000) throw new Error("timeout waiting 1200ms write timeout error pill");
+            await new Promise((r) => setTimeout(r, 20));
           }
-          if (performance.now() - t1 >= 2500) throw new Error("timeout waiting late copy & fast shortcuts=true");
-          await new Promise((r) => setTimeout(r, 25));
+          // Immediately re-enable shortcuts (native fast write) BEFORE first write finishes at 1450ms!
+          const el = document.getElementById("shortcutsEnabled");
+          el.checked = true;
+          el.dispatchEvent(new Event("change"));
+          const t1 = performance.now();
+          while (true) {
+            const cur = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+            if (cur.bilishot_setting_v2_defaultAction === "copy" && cur.bilishot_setting_v2_shortcutsEnabled === true) {
+              break;
+            }
+            if (performance.now() - t1 >= 4000) throw new Error("timeout waiting late copy & fast shortcuts=true");
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          // Wait an extra beat to confirm late write never reverted shortcuts back to false!
+          await new Promise((r) => setTimeout(r, 150));
+          const finalAll = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
+          return {
+            delayedCopyArmed,
+            actionAfter: finalAll.bilishot_setting_v2_defaultAction,
+            shortcutsAfter: finalAll.bilishot_setting_v2_shortcutsEnabled
+          };
+        } finally {
+          chrome.storage.local.set = origSet;
         }
-        // Wait an extra beat to confirm late write never reverted shortcuts back to false!
-        await new Promise((r) => setTimeout(r, 150));
-        const finalAll = await chrome.storage.local.get(["bilishot_setting_v2_defaultAction", "bilishot_setting_v2_shortcutsEnabled"]);
-        return {
-          actionAfter: finalAll.bilishot_setting_v2_defaultAction,
-          shortcutsAfter: finalAll.bilishot_setting_v2_shortcutsEnabled
-        };
       })()`)
+      expect(lateWriteResult.delayedCopyArmed).toBe(true)
       expect(lateWriteResult.actionAfter).toBe("copy")
       expect(lateWriteResult.shortcutsAfter).toBe(true)
 
@@ -3968,6 +4066,11 @@ w.__verifyUndoAndNewFrameInvalidation = async () => {
       }
       try {
         rmSync(userData, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(extDir, { recursive: true, force: true })
       } catch {
         // ignore
       }

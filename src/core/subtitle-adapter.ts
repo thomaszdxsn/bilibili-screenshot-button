@@ -1,17 +1,22 @@
-import type { SubtitleRenderStyle } from "../shared/settings"
+import type { BiliShotSettings, SubtitleRenderStyle } from "../shared/settings"
 
 const BILINGUAL_GROUP_SELECTORS = [
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-major-group .bpx-player-subtitle-panel-text",
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-major-group span",
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group .bpx-player-subtitle-panel-text",
-  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group span"
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-minor-group span",
+  ".bili-subtitle-x-subtitle-panel-major-group .bili-subtitle-x-subtitle-panel-text",
+  ".bili-subtitle-x-subtitle-panel-major-group span",
+  ".bili-subtitle-x-subtitle-panel-minor-group .bili-subtitle-x-subtitle-panel-text",
+  ".bili-subtitle-x-subtitle-panel-minor-group span"
 ]
 
 const FALLBACK_SUBTITLE_SELECTORS = [
   ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-text",
   ".bpx-player-subtitle-panel-text",
   ".bili-subtitle-x-subtitle-panel-text",
-  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-group span"
+  ".bpx-player-subtitle-wrap .bpx-player-subtitle-panel-group span",
+  ".bilibili-player-video-subtitle .subtitle-item-text"
 ]
 
 function isNodeAndAncestorsVisible(el: Element, stopAt: Document | Element): boolean {
@@ -92,6 +97,169 @@ export function extractVisibleSubtitle(root: Document | Element = document): str
   }
 
   return lines.join("\n")
+}
+
+/**
+ * Reads explicit Bilibili player `.bpx-player-ctrl-subtitle` switch / active-language state:
+ * - Gives explicit player control state FIRST priority over subtitle DOM text presence!
+ * - Returns `"off"` immediately when the close-switch is active (even if stale text nodes linger during fade-out).
+ * - Returns `"on"` immediately when a language track or subtitle button is active (even before the first CC line mounts).
+ * - Returns `"unknown"` when player control bar markup is absent (synthetic/standalone environments).
+ */
+export function getExplicitPlayerCcControlState(
+  subtitleRoot: Document | Element,
+  video?: HTMLVideoElement | null
+): "on" | "off" | "unknown" {
+  const isElem = (v: unknown): v is Element =>
+    typeof Element !== "undefined" && v instanceof Element
+  const hasQuery = (v: unknown): v is ParentNode =>
+    Boolean(v && typeof (v as ParentNode).querySelector === "function")
+
+  const playerContainer =
+    video?.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+    (isElem(subtitleRoot)
+      ? subtitleRoot.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
+        subtitleRoot
+      : hasQuery(subtitleRoot)
+        ? subtitleRoot
+        : typeof document !== "undefined"
+          ? document
+          : null)
+  const queryScope: ParentNode | null = hasQuery(playerContainer)
+    ? playerContainer
+    : hasQuery(subtitleRoot)
+      ? subtitleRoot
+      : typeof document !== "undefined"
+        ? document
+        : null
+
+  if (!queryScope || typeof queryScope.querySelector !== "function") {
+    return "unknown"
+  }
+
+  const closeSwitch = queryScope.querySelector(".bpx-player-ctrl-subtitle-close-switch")
+  if (
+    closeSwitch &&
+    (closeSwitch.classList.contains("bpx-state-active") ||
+      closeSwitch.getAttribute("aria-checked") === "true")
+  ) {
+    return "off"
+  }
+
+  const activeLangItems = queryScope.querySelectorAll(
+    ".bpx-player-ctrl-subtitle-language-item.bpx-state-active"
+  )
+  for (const item of Array.from(activeLangItems)) {
+    const lan = (item.getAttribute("data-lan") || "").trim().toLowerCase()
+    if (lan && lan !== "close" && lan !== "off") {
+      return "on"
+    }
+    if (lan === "close" || lan === "off") {
+      return "off"
+    }
+  }
+
+  if (
+    queryScope.querySelector(".bpx-player-ctrl-subtitle-language-unlogin-content") &&
+    activeLangItems.length === 0
+  ) {
+    return "off"
+  }
+
+  if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-on")) {
+    return "on"
+  }
+  if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-off")) {
+    return "off"
+  }
+
+  const ctrlBtn = queryScope.querySelector(
+    ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
+  )
+  if (ctrlBtn) {
+    if (
+      ctrlBtn.classList.contains("bpx-state-active") ||
+      ctrlBtn.getAttribute("aria-pressed") === "true" ||
+      ctrlBtn.getAttribute("data-state-subtitle") === "on"
+    ) {
+      return "on"
+    }
+    if (
+      ctrlBtn.getAttribute("aria-pressed") === "false" ||
+      ctrlBtn.getAttribute("data-state-subtitle") === "off"
+    ) {
+      return "off"
+    }
+    const allLangItems = queryScope.querySelectorAll(".bpx-player-ctrl-subtitle-language-item")
+    if (closeSwitch && allLangItems.length > 0 && activeLangItems.length === 0) {
+      return "off"
+    }
+  }
+
+  return "unknown"
+}
+
+/**
+ * Extracts currently visible external CC / AI subtitle text while honoring explicit player
+ * subtitle off-switch state (never capturing lingering fade-out nodes after CC is turned off).
+ */
+export function extractEffectiveVisibleSubtitle(
+  root: Document | Element = document,
+  video?: HTMLVideoElement | null
+): string {
+  if (getExplicitPlayerCcControlState(root, video) === "off") {
+    return ""
+  }
+  return extractVisibleSubtitle(root)
+}
+
+/**
+ * Reports whether the player currently has external CC / AI subtitles turned on or visibly showing.
+ */
+export function isPlayerSubtitleCurrentlyActive(
+  subtitleRoot: Document | Element,
+  video?: HTMLVideoElement | null
+): boolean {
+  const explicit = getExplicitPlayerCcControlState(subtitleRoot, video)
+  if (explicit === "on") return true
+  if (explicit === "off") return false
+  return extractVisibleSubtitle(subtitleRoot).trim().length > 0
+}
+
+/**
+ * Resolves single-frame screenshot subtitle capture behavior under `subtitleCaptureMode`:
+ * - `"off"`: never burn external subtitles (clean raw video frame).
+ * - `"follow"` (default): follow Bilibili player's active subtitle state (burn when player CC/AI is on & visible; clean frame when player CC is off).
+ * - `"on"`: force-enable external subtitle overlay whenever visible subtitle text exists in the player DOM.
+ */
+export function resolveShotSubtitleCaptureOptions(
+  settings: Pick<BiliShotSettings, "subtitleCaptureMode" | "includeExternalSubtitle">,
+  subtitleRoot?: Document | Element,
+  video?: HTMLVideoElement | null
+): { overlaySubtitle: boolean; respectPlayerSwitch: boolean } {
+  const mode = settings.subtitleCaptureMode
+  if (mode === "off") {
+    return { overlaySubtitle: false, respectPlayerSwitch: true }
+  }
+  if (mode === "on") {
+    return { overlaySubtitle: true, respectPlayerSwitch: false }
+  }
+  if (mode === "follow") {
+    if (subtitleRoot && getExplicitPlayerCcControlState(subtitleRoot, video) === "off") {
+      return { overlaySubtitle: false, respectPlayerSwitch: true }
+    }
+    return { overlaySubtitle: true, respectPlayerSwitch: true }
+  }
+  const fallbackOn = Boolean(settings.includeExternalSubtitle)
+  return { overlaySubtitle: fallbackOn, respectPlayerSwitch: !fallbackOn }
+}
+
+export function shouldOverlaySubtitleForShot(
+  settings: Pick<BiliShotSettings, "subtitleCaptureMode" | "includeExternalSubtitle">,
+  subtitleRoot?: Document | Element,
+  video?: HTMLVideoElement | null
+): boolean {
+  return resolveShotSubtitleCaptureOptions(settings, subtitleRoot, video).overlaySubtitle
 }
 
 export type SubtitleCanvasContext2D =

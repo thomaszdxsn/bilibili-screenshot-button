@@ -330,6 +330,7 @@ textarea:focus-visible,
 .bs-micro-menu {
   position: fixed;
   min-width: 248px;
+  max-width: min(304px, calc(100vw - 16px));
   background: var(--bs-surface-float);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -412,6 +413,31 @@ textarea:focus-visible,
   border-radius: 5px;
   padding: 1px 6px;
   flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.bs-menu-pill-teal {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--bs-teal);
+  background: var(--bs-teal-soft);
+  border: 1px solid var(--bs-teal-border);
+  border-radius: 5px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.bs-menu-pill-muted {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--bs-text-secondary);
+  background: var(--bs-inset);
+  border: 1px solid var(--bs-border);
+  border-radius: 5px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .bs-menu-divider {
@@ -1570,14 +1596,15 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: calc(14px + var(--bs-site-header-offset, 0px)) 18px 14px;
   pointer-events: auto;
   z-index: 100;
 }
 
 .bs-stitch-modal.bs-wysiwyg-modal {
   width: min(1000px, 96vw);
-  height: min(90vh, 900px);
+  height: min(90vh, 900px, calc(100vh - var(--bs-site-header-offset, 0px) - 28px));
+  max-height: 100%;
   background: var(--bs-surface-1);
   border: 1px solid var(--bs-border-strong);
   border-radius: 15px;
@@ -1595,6 +1622,7 @@ textarea:focus-visible,
   padding: 11px 16px;
   background: var(--bs-surface-1);
   border-bottom: 1px solid var(--bs-border);
+  flex-shrink: 0;
 }
 
 .bs-modal-title {
@@ -1967,6 +1995,7 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 9px;
+  flex-shrink: 0;
 }
 
 .bs-tb-row-top {
@@ -2052,7 +2081,7 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: calc(14px + var(--bs-site-header-offset, 0px)) 18px 14px;
   pointer-events: auto;
   z-index: 120;
 }
@@ -2151,11 +2180,14 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-external {
   position: fixed;
   transform: none;
-  width: min(740px, calc(100vw - 24px));
+  right: auto;
+  width: min(860px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: hidden;
-  padding: 9px 12px;
-  gap: 6px;
+  border-top: 2px solid var(--bs-accent);
+  border-radius: 12px;
+  padding: 8px 12px;
+  gap: 5px;
   z-index: 2147483001;
 }
 
@@ -2607,6 +2639,14 @@ textarea:focus-visible,
   background: var(--bs-accent-deep);
 }
 
+.bs-range-thumb.is-preview-focus .bs-flag-head {
+  box-shadow: 0 0 0 2px var(--bs-amber), 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.bs-range-thumb.is-preview-focus .bs-flag-stem {
+  box-shadow: 0 0 0 1px var(--bs-amber);
+}
+
 /* Centered Amber Duration Move Grip (strictly above A/B flag heads!) */
 .bs-range-move-grip {
   position: absolute;
@@ -2663,8 +2703,11 @@ textarea:focus-visible,
 
 .bs-point-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bs-point-label {
@@ -2738,9 +2781,33 @@ textarea:focus-visible,
   flex-wrap: wrap;
 }
 
+.bs-point-group.is-preview-focus .bs-point-label {
+  color: var(--bs-amber);
+}
+
+.bs-point-group.is-preview-focus .bs-time-input {
+  border-color: var(--bs-amber-border);
+}
+
+.bs-clip-preview-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bs-amber-soft);
+  border: 1px solid var(--bs-amber-border);
+  color: var(--bs-amber);
+  max-width: 100%;
+}
+
 .bs-clip-status {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 11.5px;
   color: var(--bs-text-secondary);
@@ -2883,7 +2950,7 @@ textarea:focus-visible,
    ===================================================================== */
 .bs-settings-modal {
   width: min(384px, 94vw);
-  max-height: 88vh;
+  max-height: min(88vh, calc(100vh - var(--bs-site-header-offset, 0px) - 28px));
   background: var(--bs-surface-1);
   border: 1px solid var(--bs-border-strong);
   border-top: 2px solid var(--bs-accent);
