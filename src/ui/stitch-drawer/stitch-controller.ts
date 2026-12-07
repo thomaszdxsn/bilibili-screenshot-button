@@ -68,6 +68,7 @@ export interface StitchControllerDeps {
   onExpandPrimaryPanel?: () => boolean | void
   onOverlayPanelStateChange?: () => void
   isExternalVideoPreviewActive?: () => boolean
+  waitForExternalPreviewIdle?: () => Promise<void>
 }
 
 export interface StitchPreset {
@@ -203,13 +204,22 @@ function seekVideoAndWait(
     )
     if (Math.abs(video.currentTime - safeTarget) < 0.03) {
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
+        let frameSettled = false
+        let rafId: number | null = null
+        let fbTimer: number | null = null
+        const finishReady = () => {
+          if (frameSettled) return
+          frameSettled = true
+          if (rafId !== null) window.cancelAnimationFrame(rafId)
+          if (fbTimer !== null) window.clearTimeout(fbTimer)
           if (signal?.aborted) {
             reject(new DOMException("Seek aborted", "AbortError"))
           } else {
             resolve()
           }
-        })
+        }
+        rafId = window.requestAnimationFrame(finishReady)
+        fbTimer = window.setTimeout(finishReady, 32)
       } else {
         resolve()
       }
@@ -246,13 +256,22 @@ function seekVideoAndWait(
       settled = true
       cleanup()
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
+        let frameSettled = false
+        let rafId: number | null = null
+        let fbTimer: number | null = null
+        const finishLanded = () => {
+          if (frameSettled) return
+          frameSettled = true
+          if (rafId !== null) window.cancelAnimationFrame(rafId)
+          if (fbTimer !== null) window.clearTimeout(fbTimer)
           if (signal?.aborted || Math.abs(video.currentTime - safeTarget) >= 0.6) {
             reject(new DOMException("Seek aborted", "AbortError"))
           } else {
             resolve()
           }
-        })
+        }
+        rafId = window.requestAnimationFrame(finishLanded)
+        fbTimer = window.setTimeout(finishLanded, 32)
       } else {
         resolve()
       }
@@ -294,6 +313,8 @@ export class StitchWorkbenchController {
     originTimeSec?: number
   } | null = null
   private externalVideoPreviewLocked = false
+  private externalPreviewEpoch = 0
+  private videoTxIdleWaiters: Array<() => void> = []
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -469,6 +490,42 @@ export class StitchWorkbenchController {
     return null
   }
 
+  public isRecaptureInFlight(): boolean {
+    return this.activeRecaptureTx !== null
+  }
+
+  public isVideoTxInFlight(): boolean {
+    return this.activeRecaptureTx !== null || this.retroInFlight || this.activeRetroTx !== null
+  }
+
+  public async waitForVideoTxIdle(): Promise<void> {
+    while (this.isVideoTxInFlight() && !this.destroyed) {
+      await new Promise<void>((resolve) => {
+        this.videoTxIdleWaiters.push(resolve)
+      })
+    }
+  }
+
+  private notifyVideoTxIdleWaiters(forceFlush = false): void {
+    if ((!forceFlush && this.isVideoTxInFlight()) || this.videoTxIdleWaiters.length === 0) return
+    const waiters = this.videoTxIdleWaiters.splice(0, this.videoTxIdleWaiters.length)
+    for (const fn of waiters) {
+      fn()
+    }
+  }
+
+  public onPageHide(): void {
+    if (this.activePointerCleanup) {
+      const fn = this.activePointerCleanup
+      this.activePointerCleanup = null
+      fn()
+    }
+    this.dragFrameId = null
+    this.cancelActiveRecaptureTx("source-change")
+    this.cancelActiveRetroTx()
+    this.notifyVideoTxIdleWaiters(true)
+  }
+
   /**
    * Isolates Stitch auto-capture (both CC DOM observer and WebGPU/CPU visual hard-subtitle diff)
    * and recent-CC history from ClipBar frame-preview / range-preview / restore seeks.
@@ -477,12 +534,17 @@ export class StitchWorkbenchController {
     const prev = this.externalVideoPreviewLocked
     this.externalVideoPreviewLocked = active
     if (active) {
-      // Immediately drop any in-flight async visual evaluation, pending auto-capture, or background frame recapture
+      // P2-2: Advance lock epoch & auto-capture generation so any in-flight automatic or pre-lock
+      // async addCurrentFrame is strictly rejected before queue commit, while NEVER silently aborting
+      // an in-progress recaptureFrame with "manual-seek"!
+      this.externalPreviewEpoch++
+      this.autoCaptureGeneration++
+      this.activeAutoCaptureToken++
+      this.autoCaptureInFlight = false
       this.autoVisualEvalGen++
       this.activeVisualEvalToken++
       this.autoVisualEvalInFlight = false
       this.hardSubtitleDetector?.clearPending()
-      this.cancelActiveRecaptureTx("manual-seek")
       return
     }
     if (prev && !active && !this.destroyed && this.autoCaptureArmed) {
@@ -586,6 +648,7 @@ export class StitchWorkbenchController {
       this.activeRecaptureTx = null
       rtx.abortCtrl.abort()
     }
+    this.notifyVideoTxIdleWaiters()
   }
 
   private preemptRecaptureForExport(): void {
@@ -630,6 +693,7 @@ export class StitchWorkbenchController {
       tx.abortCtrl.abort()
     }
     this.retroInFlight = false
+    this.notifyVideoTxIdleWaiters()
   }
 
   private isRetroTxValid(tx: RetroCaptureTransaction): boolean {
@@ -998,6 +1062,20 @@ export class StitchWorkbenchController {
   ): Promise<boolean> {
     const locale = getUiLocale()
     if (this.destroyed) return false
+    // P2-2: Pre-capture external preview lock & epoch boundary check
+    if (this.isExternalPreviewActive()) {
+      if (!options.silent) {
+        this.deps.showToast(
+          t(
+            "切片预览正在使用画面，请先退出预览再加入长图",
+            "Clip preview is active; exit preview before adding a stitch frame.",
+            locale
+          ),
+          "info"
+        )
+      }
+      return false
+    }
     // P1-A: Uniform mutual exclusion — block Shift+S, micro-menu, and manual clicks while retro back-capture is active!
     if (this.retroInFlight && (!options.retroTx || this.activeRetroTx !== options.retroTx)) {
       if (!options.silent) {
@@ -1069,6 +1147,7 @@ export class StitchWorkbenchController {
     }
 
     const gen = this.queueGeneration
+    const prePreviewEpoch = this.externalPreviewEpoch
     const preSrc = video.currentSrc || video.src || ""
     this.reservedSlots++
     let createdUrl: string | null = null
@@ -1081,30 +1160,40 @@ export class StitchWorkbenchController {
         retainBitmap: true
       })
       const blob = await snap.blobPromise
+      const retainedBmp = await snap.takeBitmap()
+      bitmapCommitted = true
 
-      // P1-A: Atomic commit validation after async PNG encoding — drop late frame if cancelled, destroyed, or source changed!
-      if (this.destroyed) return false
-      if (options.retroTx && !this.isRetroTxValid(options.retroTx)) return false
-      if (gen !== this.queueGeneration) return false
+      // P1-A & P2-2: Atomic commit validation after async PNG encoding + bitmap decode — drop late/dirty frame
+      // if external preview lock engaged (or toggled across prePreviewEpoch), cancelled, destroyed, or source changed!
+      const dropWithBitmapCleanup = (): false => {
+        retainedBmp?.close()
+        return false
+      }
+      if (this.destroyed) return dropWithBitmapCleanup()
+      if (this.isExternalPreviewActive() || this.externalPreviewEpoch !== prePreviewEpoch) {
+        return dropWithBitmapCleanup()
+      }
+      if (options.retroTx && !this.isRetroTxValid(options.retroTx)) return dropWithBitmapCleanup()
+      if (gen !== this.queueGeneration) return dropWithBitmapCleanup()
       if (
         options.expectedAutoGen !== undefined &&
         (options.expectedAutoGen !== this.autoCaptureGeneration || this.isModalOpen())
       ) {
-        return false
+        return dropWithBitmapCleanup()
       }
       const curVideo = this.deps.getVideo()
-      if (!curVideo || curVideo !== video) return false
+      if (!curVideo || curVideo !== video) return dropWithBitmapCleanup()
       const curSrc = curVideo.currentSrc || curVideo.src || ""
-      if (preSrc && curSrc !== preSrc) return false
+      if (preSrc && curSrc !== preSrc) return dropWithBitmapCleanup()
       const postMeta = getVideoMetadata()
       if (
         this.frames.length > 0 &&
         this.sourceVideoKey &&
         postMeta.videoKey !== this.sourceVideoKey
       ) {
-        return false
+        return dropWithBitmapCleanup()
       }
-      if (this.frames.length >= MAX_STITCH_FRAMES) return false
+      if (this.frames.length >= MAX_STITCH_FRAMES) return dropWithBitmapCleanup()
 
       const captureSubRoot = resolvePlayerSubtitleRoot(video)
       const effectiveDetectedSubtitle =
@@ -1148,6 +1237,7 @@ export class StitchWorkbenchController {
         if (res.duplicate) {
           URL.revokeObjectURL(createdUrl)
           createdUrl = null
+          retainedBmp?.close()
           if (!options.silent) {
             this.deps.showToast(
               t("这一时刻已在长图中，无需重复添加", "This moment is already in the stitch.", locale),
@@ -1173,8 +1263,6 @@ export class StitchWorkbenchController {
         }
       }
 
-      const retainedBmp = await snap.takeBitmap()
-      bitmapCommitted = true
       if (retainedBmp) {
         this.bitmapCache.put(frame.id, retainedBmp, frame.width, frame.height, frame.blob)
       }
@@ -1266,7 +1354,16 @@ export class StitchWorkbenchController {
   public async retroCaptureAt(targetSec: number): Promise<boolean> {
     const locale = getUiLocale()
     const video = this.deps.getVideo()
-    if (this.destroyed || !video || this.isCrossVideoLocked() || this.retroInFlight) return false
+    if (
+      this.destroyed ||
+      !video ||
+      this.isCrossVideoLocked() ||
+      this.retroInFlight ||
+      this.isExternalPreviewActive() ||
+      this.activeRecaptureTx !== null
+    ) {
+      return false
+    }
     if (this.frames.length >= MAX_STITCH_FRAMES) return false
 
     const originTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
@@ -1416,6 +1513,7 @@ export class StitchWorkbenchController {
         this.activeRetroTx = null
         this.retroInFlight = false
       }
+      this.notifyVideoTxIdleWaiters()
       if (!this.destroyed) {
         this.refreshCapsuleOrBadge()
       }
@@ -1461,7 +1559,15 @@ export class StitchWorkbenchController {
     this.removeCompactBadge()
     this.startCcObserver()
     if (this.frames.length === 0) {
-      void this.addCurrentFrame()
+      if (this.isExternalPreviewActive() && this.deps.waitForExternalPreviewIdle) {
+        void this.deps.waitForExternalPreviewIdle().then(() => {
+          if (!this.destroyed && this.frames.length === 0) {
+            void this.addCurrentFrame()
+          }
+        })
+      } else {
+        void this.addCurrentFrame()
+      }
       return
     }
     this.capsuleVisible = true
@@ -2357,7 +2463,9 @@ export class StitchWorkbenchController {
       this.exportInFlight = false
     }
     this.detachOverlayResizeListener()
+    this.cancelActiveRecaptureTx("source-change")
     this.cancelActiveRetroTx()
+    this.notifyVideoTxIdleWaiters(true)
     this.stopCcObserver()
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer)
@@ -5554,6 +5662,20 @@ export class StitchWorkbenchController {
       )
       return
     }
+    if (this.isExternalPreviewActive()) {
+      this.deps.showToast(
+        t("切片预览正在使用画面，请先退出预览再重截", "Clip preview is active; exit preview before recapturing.", locale),
+        "info"
+      )
+      return
+    }
+    if (this.retroInFlight) {
+      this.deps.showToast(
+        t("正在补截画面，请稍候再重截", "Back-capture in progress; please wait before recapturing.", locale),
+        "info"
+      )
+      return
+    }
     if (this.isCrossVideoLocked()) {
       this.deps.showToast(
         t("回到原视频可重新截图", "Return to the original video to recapture this frame.", locale),
@@ -5601,7 +5723,6 @@ export class StitchWorkbenchController {
         this.destroyed ||
         this.exportInFlight ||
         this.retroInFlight ||
-        this.isExternalPreviewActive() ||
         gen !== this.queueGeneration
       ) {
         return false
@@ -5705,36 +5826,40 @@ export class StitchWorkbenchController {
       video.removeEventListener("seeking", onSeeking)
       video.removeEventListener("emptied", onSourceInvalidated)
       video.removeEventListener("loadedmetadata", onSourceInvalidated)
-      if (this.activeRecaptureTx === tx) {
-        this.activeRecaptureTx = null
-      }
       if (!bitmapCommitted && snap) {
         snap.disposeBitmap()
       }
-      // R3-P2-4, R4-P2-3 & R5-P2-2: Restore `clampedPrevTime` in unified `finally` on normal completion
-      // OR when preempted by export (`invalidationReason === "export"`), while NEVER overriding a user
-      // manual seek, source/route change, or superseding recapture!
-      const shouldRestorePrevTime =
-        tx.invalidationReason === "none" || tx.invalidationReason === "export"
-      const curVideo = this.deps.getVideo()
-      const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
-      const sameSrc = preSrc ? curSrc === preSrc : !curSrc
-      if (
-        ownSeekIssued &&
-        shouldRestorePrevTime &&
-        !this.destroyed &&
-        !this.retroInFlight &&
-        !this.isExternalPreviewActive() &&
-        curVideo === video &&
-        sameSrc &&
-        getVideoMetadata().videoKey === expectedVideoKey &&
-        Math.abs(video.currentTime - clampedPrevTime) > 0.05
-      ) {
-        let restoreTarget = clampedPrevTime
-        await seekVideoAndWait(video, clampedPrevTime, undefined, (clamped) => {
-          restoreTarget = clamped
-          void restoreTarget
-        }).catch(() => {})
+      try {
+        // R3-P2-4, R4-P2-3 & R5-P2-2: Restore `clampedPrevTime` in unified `finally` on normal completion
+        // OR when preempted by export (`invalidationReason === "export"`), while NEVER overriding a user
+        // manual seek, source/route change, or superseding recapture!
+        const shouldRestorePrevTime =
+          tx.invalidationReason === "none" || tx.invalidationReason === "export"
+        const curVideo = this.deps.getVideo()
+        const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+        const sameSrc = preSrc ? curSrc === preSrc : !curSrc
+        if (
+          ownSeekIssued &&
+          shouldRestorePrevTime &&
+          !this.destroyed &&
+          !this.retroInFlight &&
+          !this.isExternalPreviewActive() &&
+          curVideo === video &&
+          sameSrc &&
+          getVideoMetadata().videoKey === expectedVideoKey &&
+          Math.abs(video.currentTime - clampedPrevTime) > 0.05
+        ) {
+          let restoreTarget = clampedPrevTime
+          await seekVideoAndWait(video, clampedPrevTime, undefined, (clamped) => {
+            restoreTarget = clamped
+            void restoreTarget
+          }).catch(() => {})
+        }
+      } finally {
+        if (this.activeRecaptureTx === tx) {
+          this.activeRecaptureTx = null
+        }
+        this.notifyVideoTxIdleWaiters()
       }
     }
   }

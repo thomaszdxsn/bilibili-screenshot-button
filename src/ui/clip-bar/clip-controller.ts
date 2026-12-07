@@ -75,6 +75,8 @@ export interface ClipControllerDeps {
   onDockPreferenceChange?: (pref: ClipDockPreference) => void
   onVideoPreviewActiveChange?: (active: boolean) => void
   getTransientSeekOriginTime?: () => number | null
+  isExternalCaptureBusy?: () => boolean
+  waitForExternalCaptureIdle?: () => Promise<void>
   /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
@@ -227,6 +229,7 @@ type ClipNoticeSource =
 
 export class ClipBarController {
   private open = false
+  private destroyed = false
   private anchorNowSec = 0
   private startSec = 0
   private endSec = 15
@@ -270,10 +273,40 @@ export class ClipBarController {
   private lastFrameSeekIssuedAtMs = -Infinity
   private lastOwnSeekTargetSec: number | null = null
   private lastOwnSeekIssuedAtMs = -Infinity
+  private ownSeekExpectedCount = 0
   private ownPauseExpectedCount = 0
+  private lastOwnPauseIssuedAtMs = -Infinity
   private ownPlayExpectedCount = 0
+  private lastOwnPlayIssuedAtMs = -Infinity
   private restoreSeekInFlight = false
   private restoreSeekCleanup: (() => void) | null = null
+  private restoreSeekWaiters: Array<() => void> = []
+  private dragSessionToken = 0
+  private activeDragSession: {
+    token: number
+    pointerId: number
+    video: HTMLVideoElement
+    snapshot: MediaIdentitySnapshot
+  } | null = null
+  private activeDragCleanup: (() => void) | null = null
+  private deferredPreviewToken = 0
+  private deferredPreviewRequest:
+    | {
+        kind: "frame"
+        token: number
+        which: "start" | "end"
+        targetSec: number
+        immediate: boolean
+        video: HTMLVideoElement
+        snapshot: MediaIdentitySnapshot
+      }
+    | {
+        kind: "range"
+        token: number
+        video: HTMLVideoElement
+        snapshot: MediaIdentitySnapshot
+      }
+    | null = null
   private videoControlActive = false
   private previewGeneration = 0
   private previewRestore: PreviewRestoreState | null = null
@@ -283,6 +316,9 @@ export class ClipBarController {
   private readonly onVideoSeekingBound = () => this.handleVideoSeekingEvent()
   private readonly onVideoSeekedBound = () => this.handleVideoSeekedEvent()
   private readonly onVideoPlayBound = () => this.handleVideoPlayEvent()
+  private readonly onVideoPauseBound = () => this.handleVideoPauseEvent()
+  private readonly onVideoEmptiedBound = () => this.handleBoundVideoEmptied()
+  private readonly onWindowPageHideBound = () => this.onPageHide()
   private layoutResizeObserver: ResizeObserver | null = null
   private subtitleMutationObserver: MutationObserver | null = null
   private dockLayoutRafId: number | null = null
@@ -506,6 +542,7 @@ export class ClipBarController {
   }
 
   public toggle(): void {
+    if (this.destroyed) return
     if (this.isOpen()) {
       this.close()
       return
@@ -514,6 +551,9 @@ export class ClipBarController {
   }
 
   public show(): void {
+    if (this.destroyed) return
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
     const locale = getUiLocale()
     const compliance = this.getComplianceStatus()
     if (!compliance.allowed) {
@@ -743,6 +783,10 @@ export class ClipBarController {
   }
 
   private ensureExternalSpacer(anchor: HTMLElement, heightPx: number): void {
+    if (!this.open || this.destroyed || !this.barEl || !this.barEl.isConnected) {
+      this.removeExternalSpacer()
+      return
+    }
     if (typeof document === "undefined" || !anchor.parentElement) return
     if (!this.externalSpacerEl) {
       const sp = document.createElement("div")
@@ -768,6 +812,13 @@ export class ClipBarController {
     if (this.externalSpacerEl) {
       this.externalSpacerEl.remove()
       this.externalSpacerEl = null
+    }
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      for (const el of Array.from(
+        document.querySelectorAll<HTMLElement>('[data-bilishot-clip-spacer="1"]')
+      )) {
+        el.remove()
+      }
     }
   }
 
@@ -911,11 +962,20 @@ export class ClipBarController {
   }
 
   private scheduleDockLayoutUpdate(): void {
-    const hasOpenBar = Boolean(this.open && this.barEl)
+    if (this.destroyed) {
+      this.removeExternalSpacer()
+      return
+    }
+    const hasOpenBar = Boolean(this.open && this.barEl && this.barEl.isConnected)
     const hasComplianceBanner = Boolean(
       this.complianceBlockedBanner && this.complianceBlockedBanner.isConnected
     )
-    if (!hasOpenBar && !hasComplianceBanner) return
+    if (!hasOpenBar && !hasComplianceBanner) {
+      if (!this.open) {
+        this.removeExternalSpacer()
+      }
+      return
+    }
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       if (this.dockLayoutRafId !== null || this.dockLayoutFallbackTimer !== null) return
       const flush = () => {
@@ -927,10 +987,12 @@ export class ClipBarController {
           window.clearTimeout(this.dockLayoutFallbackTimer)
           this.dockLayoutFallbackTimer = null
         }
-        if (this.open && this.barEl) {
+        if (this.open && !this.destroyed && this.barEl && this.barEl.isConnected) {
           this.updateBarDockingLayout()
+        } else {
+          this.removeExternalSpacer()
         }
-        if (this.complianceBlockedBanner) {
+        if (!this.destroyed && this.complianceBlockedBanner) {
           this.updateComplianceBannerLayout()
         }
       }
@@ -938,10 +1000,12 @@ export class ClipBarController {
       // Bounded 24ms timer guarantee so layout updates settle promptly even if rAF is throttled under heavy CPU contention
       this.dockLayoutFallbackTimer = window.setTimeout(flush, 24)
     } else {
-      if (this.open && this.barEl) {
+      if (this.open && !this.destroyed && this.barEl && this.barEl.isConnected) {
         this.updateBarDockingLayout()
+      } else {
+        this.removeExternalSpacer()
       }
-      if (this.complianceBlockedBanner) {
+      if (!this.destroyed && this.complianceBlockedBanner) {
         this.updateComplianceBannerLayout()
       }
     }
@@ -993,6 +1057,7 @@ export class ClipBarController {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", this.onViewportLayoutBound, { passive: true })
       window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
+      window.addEventListener("pagehide", this.onWindowPageHideBound, true)
     }
     const container = this.resolvePlayerContainerElement()
     if (typeof ResizeObserver === "function") {
@@ -1032,6 +1097,7 @@ export class ClipBarController {
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("resize", this.onViewportLayoutBound)
       window.removeEventListener("scroll", this.onViewportLayoutBound, true)
+      window.removeEventListener("pagehide", this.onWindowPageHideBound, true)
     }
     if (this.dockLayoutRafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.dockLayoutRafId)
@@ -1052,7 +1118,10 @@ export class ClipBarController {
   }
 
   private updateBarDockingLayout(): void {
-    if (!this.open || !this.barEl) return
+    if (!this.open || this.destroyed || !this.barEl || !this.barEl.isConnected) {
+      this.removeExternalSpacer()
+      return
+    }
     if (
       typeof this.barEl.getBoundingClientRect !== "function" ||
       typeof window === "undefined" ||
@@ -1510,14 +1579,59 @@ export class ClipBarController {
 
   private syncVideoControlActive(): void {
     const next = Boolean(
-      this.previewing ||
-        this.framePreviewPoint !== null ||
-        this.restoreSeekInFlight ||
-        (this.busy && (this.preferredEngine === "recorder" || !this.hasVerifiedDash()))
+      !this.destroyed &&
+        ((this.open &&
+          (this.previewing ||
+            this.framePreviewPoint !== null ||
+            (this.busy && (this.preferredEngine === "recorder" || !this.hasVerifiedDash())))) ||
+          this.restoreSeekInFlight)
     )
     if (this.videoControlActive !== next) {
       this.videoControlActive = next
       this.deps.onVideoPreviewActiveChange?.(next)
+    }
+  }
+
+  private cleanupActiveDragSession(): void {
+    this.dragSessionToken++
+    this.activeDragSession = null
+    if (this.activeDragCleanup) {
+      const cleanup = this.activeDragCleanup
+      this.activeDragCleanup = null
+      cleanup()
+    }
+    this.clearFrameSeekThrottle()
+  }
+
+  private cancelDeferredPreview(): void {
+    this.deferredPreviewToken++
+    this.deferredPreviewRequest = null
+  }
+
+  private resetExpectedMediaEventCounts(): void {
+    this.ownSeekExpectedCount = 0
+    this.lastOwnSeekTargetSec = null
+    this.lastOwnSeekIssuedAtMs = -Infinity
+    this.ownPauseExpectedCount = 0
+    this.lastOwnPauseIssuedAtMs = -Infinity
+    this.ownPlayExpectedCount = 0
+    this.lastOwnPlayIssuedAtMs = -Infinity
+  }
+
+  public waitForRestoreSeekSettled(): Promise<void> {
+    if (!this.restoreSeekInFlight) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      this.restoreSeekWaiters.push(resolve)
+    })
+  }
+
+  private notifyRestoreSeekWaiters(): void {
+    if (this.restoreSeekWaiters.length === 0) return
+    const waiters = this.restoreSeekWaiters.splice(0, this.restoreSeekWaiters.length)
+    for (const fn of waiters) {
+      fn()
     }
   }
 
@@ -1540,6 +1654,7 @@ export class ClipBarController {
       fn()
     }
     this.restoreSeekInFlight = false
+    this.notifyRestoreSeekWaiters()
   }
 
   private beginRestoreSeekIsolation(video: HTMLVideoElement): void {
@@ -1560,6 +1675,7 @@ export class ClipBarController {
       this.restoreSeekCleanup = null
       this.restoreSeekInFlight = false
       this.syncVideoControlActive()
+      this.notifyRestoreSeekWaiters()
     }
     const onSeeked = () => finish()
     video.addEventListener("seeked", onSeeked, { once: true })
@@ -1575,10 +1691,43 @@ export class ClipBarController {
   }
 
   private performOwnVideoSeek(video: HTMLVideoElement, targetSec: number): void {
+    const willSeek =
+      !Number.isFinite(video.currentTime) || Math.abs(video.currentTime - targetSec) >= 0.001
+    if (!willSeek) return
     const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    this.ownSeekExpectedCount++
     this.lastOwnSeekTargetSec = targetSec
     this.lastOwnSeekIssuedAtMs = now
     video.currentTime = targetSec
+  }
+
+  private performOwnVideoPause(video: HTMLVideoElement): void {
+    if (video.paused || typeof video.pause !== "function") return
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    this.ownPauseExpectedCount++
+    this.lastOwnPauseIssuedAtMs = now
+    video.pause()
+  }
+
+  private performOwnVideoPlay(video: HTMLVideoElement): void {
+    if (!video.paused || typeof video.play !== "function") return
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    this.ownPlayExpectedCount++
+    this.lastOwnPlayIssuedAtMs = now
+    try {
+      const maybePromise = video.play()
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        void maybePromise.catch(() => {
+          if (this.ownPlayExpectedCount > 0) {
+            this.ownPlayExpectedCount--
+          }
+        })
+      }
+    } catch {
+      if (this.ownPlayExpectedCount > 0) {
+        this.ownPlayExpectedCount--
+      }
+    }
   }
 
   private ensurePreviewRestoreCaptured(video: HTMLVideoElement): void {
@@ -1610,6 +1759,7 @@ export class ClipBarController {
   }
 
   private abandonPreviewControlOnExternalUserAction(): void {
+    this.cancelDeferredPreview()
     if (this.previewTimer !== null) {
       window.clearInterval(this.previewTimer)
       this.previewTimer = null
@@ -1619,35 +1769,48 @@ export class ClipBarController {
     this.previewing = false
     this.framePreviewPoint = null
     this.previewRestore = null
-    this.lastOwnSeekTargetSec = null
+    this.resetExpectedMediaEventCounts()
     this.syncVideoControlActive()
-    if (this.open) {
+    if (this.open && !this.destroyed) {
       this.syncDom()
     }
   }
 
   private handleVideoSeekingEvent(): void {
-    if (this.busy || !this.previewRestore || this.restoreSeekInFlight) return
+    if (!this.open || this.destroyed || this.busy || !this.previewRestore || this.restoreSeekInFlight) {
+      return
+    }
     const video = this.playheadBoundVideo
     if (!video) return
     const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    if (now - this.lastOwnSeekIssuedAtMs >= 500) {
+      this.ownSeekExpectedCount = 0
+      this.lastOwnSeekTargetSec = null
+    }
     const isOwnTarget =
+      this.ownSeekExpectedCount > 0 &&
       this.lastOwnSeekTargetSec !== null &&
-      Math.abs(video.currentTime - this.lastOwnSeekTargetSec) <= 0.45 &&
-      now - this.lastOwnSeekIssuedAtMs < 1600
-    const isLoopTarget = this.previewing && Math.abs(video.currentTime - this.startSec) <= 0.45
-    if (isOwnTarget || isLoopTarget) {
+      Math.abs(video.currentTime - this.lastOwnSeekTargetSec) <= 0.45
+    if (isOwnTarget) {
+      this.ownSeekExpectedCount = Math.max(0, this.ownSeekExpectedCount - 1)
+      if (this.ownSeekExpectedCount === 0) {
+        this.lastOwnSeekTargetSec = null
+      }
       return
     }
+    this.ownSeekExpectedCount = 0
+    this.lastOwnSeekTargetSec = null
     // User dragged the native Bilibili progress bar externally -> relinquish preview restore!
     this.abandonPreviewControlOnExternalUserAction()
   }
 
   private handleVideoSeekedEvent(): void {
+    if (!this.open || this.destroyed) return
     this.syncPlayheadPosition()
     const video = this.playheadBoundVideo
     if (
       video &&
+      video === this.deps.getVideo() &&
       this.pendingFrameSeekSec !== null &&
       this.framePreviewPoint !== null &&
       !this.busy
@@ -1656,12 +1819,25 @@ export class ClipBarController {
     }
   }
 
+  private handleVideoPauseEvent(): void {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    if (this.ownPauseExpectedCount > 0 && now - this.lastOwnPauseIssuedAtMs < 400) {
+      this.ownPauseExpectedCount--
+      return
+    }
+    this.ownPauseExpectedCount = 0
+  }
+
   private handleVideoPlayEvent(): void {
-    if (this.ownPlayExpectedCount > 0) {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    if (this.ownPlayExpectedCount > 0 && now - this.lastOwnPlayIssuedAtMs < 400) {
       this.ownPlayExpectedCount--
       return
     }
+    this.ownPlayExpectedCount = 0
     if (
+      this.open &&
+      !this.destroyed &&
       this.framePreviewPoint !== null &&
       !this.previewing &&
       !this.busy &&
@@ -1672,8 +1848,26 @@ export class ClipBarController {
     }
   }
 
+  private handleBoundVideoEmptied(): void {
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
+    this.resetExpectedMediaEventCounts()
+    if (
+      this.previewRestore &&
+      !isSameMediaSnapshot(this.previewRestore.snapshot, this.deps.getMediaSnapshot())
+    ) {
+      this.stopPreview(false)
+    }
+  }
+
   private flushPendingFrameSeek(video: HTMLVideoElement, immediate: boolean): void {
-    if (this.pendingFrameSeekSec === null || this.busy) return
+    if (!this.open || this.destroyed || this.pendingFrameSeekSec === null || this.busy) {
+      this.pendingFrameSeekSec = null
+      return
+    }
+    if (this.deps.isExternalCaptureBusy?.()) {
+      return
+    }
     const now = typeof performance !== "undefined" ? performance.now() : Date.now()
     const isStillSeeking =
       Boolean((video as HTMLVideoElement & { seeking?: boolean }).seeking) &&
@@ -1685,16 +1879,38 @@ export class ClipBarController {
         const waitMs = isStillSeeking
           ? 48
           : Math.max(12, Math.ceil(48 - (now - this.lastFrameSeekIssuedAtMs)))
+        const scheduledGen = this.previewGeneration
+        const scheduledVideo = video
+        const scheduledSnapshot = this.deps.getMediaSnapshot()
         const setT =
           typeof window !== "undefined" && typeof window.setTimeout === "function"
             ? window.setTimeout.bind(window)
             : globalThis.setTimeout.bind(globalThis)
         this.frameSeekThrottleTimer = setT(() => {
           this.frameSeekThrottleTimer = null
-          const curVideo = this.deps.getVideo()
-          if (curVideo && this.open && !this.busy && this.framePreviewPoint !== null) {
-            this.flushPendingFrameSeek(curVideo, false)
+          if (
+            !this.open ||
+            this.destroyed ||
+            this.busy ||
+            this.framePreviewPoint === null ||
+            this.previewGeneration !== scheduledGen
+          ) {
+            this.pendingFrameSeekSec = null
+            return
           }
+          const curSnap = this.deps.getMediaSnapshot()
+          const curVideo = curSnap.videoEl
+          if (
+            !curVideo ||
+            curVideo !== scheduledVideo ||
+            curVideo.isConnected === false ||
+            this.deps.isDrmDetected() ||
+            !isSameMediaSnapshot(scheduledSnapshot, curSnap)
+          ) {
+            this.pendingFrameSeekSec = null
+            return
+          }
+          this.flushPendingFrameSeek(curVideo, false)
         }, waitMs) as unknown as number
       }
       return
@@ -1713,6 +1929,47 @@ export class ClipBarController {
     this.syncPlayheadPosition()
   }
 
+  private scheduleDeferredPreviewWhenExternalCaptureIdle(): void {
+    const req = this.deferredPreviewRequest
+    if (!req) return
+    const reqToken = req.token
+    const waitFn = this.deps.waitForExternalCaptureIdle
+    const waiter = waitFn ? waitFn() : Promise.resolve()
+    void waiter.finally(() => {
+      if (
+        !this.open ||
+        this.destroyed ||
+        this.busy ||
+        !this.deferredPreviewRequest ||
+        this.deferredPreviewRequest.token !== reqToken
+      ) {
+        return
+      }
+      if (this.deps.isExternalCaptureBusy?.()) {
+        this.scheduleDeferredPreviewWhenExternalCaptureIdle()
+        return
+      }
+      const activeReq = this.deferredPreviewRequest
+      this.deferredPreviewRequest = null
+      const curSnap = this.deps.getMediaSnapshot()
+      if (
+        !curSnap.videoEl ||
+        curSnap.videoEl !== activeReq.video ||
+        curSnap.videoEl.isConnected === false ||
+        this.deps.isDrmDetected() ||
+        !isSameMediaSnapshot(activeReq.snapshot, curSnap)
+      ) {
+        return
+      }
+      if (activeReq.kind === "frame") {
+        this.previewFrameAt(activeReq.which, activeReq.targetSec, { immediate: true })
+        this.syncDom()
+      } else if (!this.previewing) {
+        this.togglePreview()
+      }
+    })
+  }
+
   /**
    * Freezes playback and seeks `<video>` to the active A/B handle frame with coalescing throttle
    * (preventing decoder seek storms while keeping Stitch auto-capture 100% isolated).
@@ -1720,12 +1977,51 @@ export class ClipBarController {
   public previewFrameAt(
     which: "start" | "end",
     targetSec: number,
-    options: { immediate?: boolean } = {}
+    options: {
+      immediate?: boolean
+      dragToken?: number
+      expectedVideo?: HTMLVideoElement
+      expectedSnapshot?: MediaIdentitySnapshot
+    } = {}
   ): void {
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
+    if (
+      options.dragToken !== undefined &&
+      (!this.activeDragSession ||
+        this.activeDragSession.token !== options.dragToken ||
+        this.dragSessionToken !== options.dragToken)
+    ) {
+      return
+    }
     const snapshot = this.deps.getMediaSnapshot()
     const video = snapshot.videoEl
-    if (!video) return
+    if (!video || video.isConnected === false || this.deps.isDrmDetected()) return
+    if (options.expectedVideo && video !== options.expectedVideo) return
+    if (options.expectedSnapshot && !isSameMediaSnapshot(options.expectedSnapshot, snapshot)) {
+      return
+    }
+
+    // P2-2: Mutual exclusion — never clobber or abort an in-flight Stitch recaptureFrame / retroCapture transaction!
+    // Coalesce the requested preview frame and apply seamlessly the instant Stitch's active video transaction finishes.
+    if (this.deps.isExternalCaptureBusy?.()) {
+      const wasWaiting = this.deferredPreviewRequest !== null
+      const token = wasWaiting ? this.deferredPreviewRequest!.token : ++this.deferredPreviewToken
+      this.deferredPreviewRequest = {
+        kind: "frame",
+        token,
+        which,
+        targetSec,
+        immediate: Boolean(options.immediate),
+        video,
+        snapshot
+      }
+      if (!wasWaiting) {
+        this.scheduleDeferredPreviewWhenExternalCaptureIdle()
+      }
+      return
+    }
+
+    this.cancelDeferredPreview()
 
     // If range playback preview was running, pause the loop interval while keeping the original `previewRestore`!
     if (this.previewTimer !== null) {
@@ -1733,6 +2029,9 @@ export class ClipBarController {
       this.previewTimer = null
     }
     this.previewing = false
+    // P2-4: Entering freeze-frame preview pauses playback; clear any stale play expectation so real user Play is NEVER swallowed!
+    this.ownPlayExpectedCount = 0
+    this.lastOwnPlayIssuedAtMs = -Infinity
 
     this.clearRestoreSeekIsolation()
     this.ensurePreviewRestoreCaptured(video)
@@ -1740,10 +2039,7 @@ export class ClipBarController {
     // Activate isolation guard BEFORE pausing/seeking so zero synchronous or microtask listeners misfire!
     this.syncVideoControlActive()
 
-    if (!video.paused && typeof video.pause === "function") {
-      this.ownPauseExpectedCount++
-      video.pause()
-    }
+    this.performOwnVideoPause(video)
 
     const dur = this.getEffectiveDuration()
     const clampedTarget =
@@ -1760,6 +2056,8 @@ export class ClipBarController {
     video.addEventListener("seeking", this.onVideoSeekingBound)
     video.addEventListener("seeked", this.onVideoSeekedBound)
     video.addEventListener("play", this.onVideoPlayBound)
+    video.addEventListener("pause", this.onVideoPauseBound)
+    video.addEventListener("emptied", this.onVideoEmptiedBound)
   }
 
   private detachPlayheadVideoListener(): void {
@@ -1769,6 +2067,8 @@ export class ClipBarController {
       this.playheadBoundVideo.removeEventListener("seeking", this.onVideoSeekingBound)
       this.playheadBoundVideo.removeEventListener("seeked", this.onVideoSeekedBound)
       this.playheadBoundVideo.removeEventListener("play", this.onVideoPlayBound)
+      this.playheadBoundVideo.removeEventListener("pause", this.onVideoPauseBound)
+      this.playheadBoundVideo.removeEventListener("emptied", this.onVideoEmptiedBound)
     }
     this.playheadBoundVideo = null
   }
@@ -1865,6 +2165,7 @@ export class ClipBarController {
   }
 
   public stopPreview(restoreState = true): void {
+    this.cancelDeferredPreview()
     this.previewGeneration++
     if (this.previewTimer !== null) {
       window.clearInterval(this.previewTimer)
@@ -1887,9 +2188,8 @@ export class ClipBarController {
       this.deps.onVideoPreviewActiveChange?.(true)
       snap.video.playbackRate = snap.playbackRate
       snap.video.muted = snap.muted
-      if (snap.paused && typeof snap.video.pause === "function") {
-        if (!snap.video.paused) this.ownPauseExpectedCount++
-        snap.video.pause()
+      if (snap.paused) {
+        this.performOwnVideoPause(snap.video)
       }
       if (Number.isFinite(snap.currentTime)) {
         const needsSeek = Math.abs(snap.video.currentTime - snap.currentTime) >= 0.02
@@ -1898,29 +2198,46 @@ export class ClipBarController {
         }
         this.performOwnVideoSeek(snap.video, snap.currentTime)
       }
-      if (!snap.paused && typeof snap.video.play === "function") {
-        this.ownPlayExpectedCount++
-        void snap.video.play().catch(() => {})
+      if (!snap.paused) {
+        this.performOwnVideoPlay(snap.video)
       }
     } else if (!restoreState) {
       this.clearRestoreSeekIsolation()
     }
     this.syncVideoControlActive()
-    this.syncDom()
+    if (this.open && !this.destroyed) {
+      this.syncDom()
+    }
   }
 
   public togglePreview(): void {
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
     if (this.previewing) {
       this.stopPreview(true)
       return
     }
     const snapshot = this.deps.getMediaSnapshot()
     const video = snapshot.videoEl
-    if (!video) return
+    if (!video || video.isConnected === false || this.deps.isDrmDetected()) return
     const val = validateClipRange(this.startSec, this.endSec, this.getEffectiveDuration())
     if (!val.valid) return
 
+    if (this.deps.isExternalCaptureBusy?.()) {
+      const wasWaiting = this.deferredPreviewRequest !== null
+      const token = wasWaiting ? this.deferredPreviewRequest!.token : ++this.deferredPreviewToken
+      this.deferredPreviewRequest = {
+        kind: "range",
+        token,
+        video,
+        snapshot
+      }
+      if (!wasWaiting) {
+        this.scheduleDeferredPreviewWhenExternalCaptureIdle()
+      }
+      return
+    }
+
+    this.cancelDeferredPreview()
     this.clearFrameSeekThrottle()
     this.clearRestoreSeekIsolation()
     this.ensurePreviewRestoreCaptured(video)
@@ -1930,13 +2247,21 @@ export class ClipBarController {
     }
     this.framePreviewPoint = null
     this.previewing = true
+    this.ownPauseExpectedCount = 0
+    this.lastOwnPauseIssuedAtMs = -Infinity
     this.syncVideoControlActive()
     this.performOwnVideoSeek(video, this.startSec)
-    this.ownPlayExpectedCount++
-    void video.play().catch(() => {})
+    // P2-4: Only calls play() & expects a 'play' event if video was actually paused!
+    this.performOwnVideoPlay(video)
 
     this.previewTimer = window.setInterval(() => {
-      if (!this.previewing || !this.previewRestore || this.previewRestore.previewGen !== previewGen) {
+      if (
+        !this.open ||
+        this.destroyed ||
+        !this.previewing ||
+        !this.previewRestore ||
+        this.previewRestore.previewGen !== previewGen
+      ) {
         return
       }
       const curSnapshot = this.deps.getMediaSnapshot()
@@ -1954,10 +2279,7 @@ export class ClipBarController {
       if (v.currentTime >= this.endSec - 0.04) {
         if (this.loopPreview) {
           this.performOwnVideoSeek(v, this.startSec)
-          if (v.paused) {
-            this.ownPlayExpectedCount++
-            void v.play().catch(() => {})
-          }
+          this.performOwnVideoPlay(v)
         } else {
           this.stopPreview(true)
         }
@@ -1968,18 +2290,24 @@ export class ClipBarController {
   }
 
   public close(options: { restorePreview?: boolean } = {}): void {
+    const wasOpen = this.open
     const hadComplianceBanner = Boolean(this.complianceBlockedBanner)
+    // P1-1 & P1-2: Commit closed state FIRST and immediately tear down active drag, layout observers, and external spacer
+    // BEFORE stopPreview() so syncDom/updateBarDockingLayout can NEVER recreate the spacer!
+    this.open = false
+    this.pendingInitialExternalScroll = false
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
+    this.detachLayoutObservers()
     this.removeComplianceBlockedBanner(false)
     this.removeExternalSpacer()
-    this.pendingInitialExternalScroll = false
+
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
-    this.detachLayoutObservers()
+    this.resetExpectedMediaEventCounts()
     this.verifyGeneration++
     this.verifyingMedia = false
     this.cancelActiveJob()
-    const wasOpen = this.open
-    this.open = false
     this.syncVideoControlActive()
     this.setNoticeSource(null)
     this.setVerificationErrorSource(null)
@@ -1989,6 +2317,8 @@ export class ClipBarController {
       this.barEl = null
       this.refs = null
     }
+    // Defensive sweep guaranteeing 0 residual [data-bilishot-clip-spacer="1"] nodes
+    this.removeExternalSpacer()
     if (wasOpen || hadComplianceBanner) {
       if (wasOpen) {
         this.deps.onDockLayoutChange?.({
@@ -2003,33 +2333,61 @@ export class ClipBarController {
   }
 
   public onVideoRouteChanged(): void {
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
     this.verifiedMedia = null
     this.selectedVideoStreamId = null
     this.lastQualitySignature = ""
     this.verifyGeneration++
     this.stopPreview(false)
-    if (this.busy || this.isOpen()) {
+    if (this.busy || this.isOpen() || this.externalSpacerEl) {
       this.close({ restorePreview: false })
+    } else {
+      this.removeExternalSpacer()
     }
   }
 
   public onDrmOrMediaInvalidated(reason?: string): void {
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
     this.verifiedMedia = null
     this.selectedVideoStreamId = null
     this.lastQualitySignature = ""
     this.verifyGeneration++
     this.stopPreview(false)
-    if (this.busy || this.open) {
+    if (this.busy || this.open || this.externalSpacerEl) {
       this.close({ restorePreview: false })
       if (reason) {
         this.deps.showToast(reason, "info")
       }
+    } else {
+      this.removeExternalSpacer()
     }
   }
 
+  public onPageHide(): void {
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
+    this.clearRestoreSeekIsolation()
+    if (
+      this.isOpen() ||
+      this.busy ||
+      this.previewing ||
+      this.framePreviewPoint !== null ||
+      this.externalSpacerEl
+    ) {
+      this.close({ restorePreview: false })
+    } else {
+      this.removeExternalSpacer()
+    }
+    this.syncVideoControlActive()
+  }
+
   public applyPreset(kind: "last15" | "last30" | "fromNow"): void {
-    if (this.busy) return
-    const video = this.deps.getVideo()
+    if (!this.open || this.destroyed || this.busy) return
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video || video.isConnected === false) return
     const dur = this.getEffectiveDuration()
     this.activePreset = kind
     if (kind === "last15") {
@@ -2059,14 +2417,18 @@ export class ClipBarController {
     }
     this.startDraftError = null
     this.endDraftError = null
-    this.previewFrameAt("start", this.startSec, { immediate: true })
+    this.previewFrameAt("start", this.startSec, {
+      immediate: true,
+      expectedVideo: video,
+      expectedSnapshot: snapshot
+    })
     this.syncDom(true)
   }
 
   public setStartToCurrent(): void {
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
     const video = this.deps.getVideo()
-    if (!video) return
+    if (!video || video.isConnected === false) return
     const dur = this.getEffectiveDuration()
     this.startSec = Math.max(0, Math.round(video.currentTime * 10) / 10)
     if (this.endSec <= this.startSec) {
@@ -2077,9 +2439,9 @@ export class ClipBarController {
   }
 
   public setEndToCurrent(): void {
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
     const video = this.deps.getVideo()
-    if (!video) return
+    if (!video || video.isConnected === false) return
     const dur = this.getEffectiveDuration()
     const cur =
       dur > 0
@@ -2094,7 +2456,13 @@ export class ClipBarController {
   }
 
   public destroy(): void {
-    this.close()
+    this.destroyed = true
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
+    this.close({ restorePreview: true })
+    this.clearRestoreSeekIsolation()
+    this.removeExternalSpacer()
+    this.syncVideoControlActive()
   }
 
   private getEffectiveDuration(): number {
@@ -2192,18 +2560,29 @@ export class ClipBarController {
   }
 
   private adjustPoint(which: "start" | "end", delta: number): void {
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video || video.isConnected === false || this.deps.isDrmDetected()) return
     this.activePreset = null
     const dur = this.getEffectiveDuration()
     const maxDur = dur > 0 ? dur : Number.POSITIVE_INFINITY
     if (which === "start") {
       this.startSec = Math.round(clampNumber(this.startSec + delta, 0, maxDur) * 10) / 10
       this.startDraftError = null
-      this.previewFrameAt("start", this.startSec, { immediate: true })
+      this.previewFrameAt("start", this.startSec, {
+        immediate: true,
+        expectedVideo: video,
+        expectedSnapshot: snapshot
+      })
     } else {
       this.endSec = Math.round(clampNumber(this.endSec + delta, 0, maxDur) * 10) / 10
       this.endDraftError = null
-      this.previewFrameAt("end", this.endSec, { immediate: true })
+      this.previewFrameAt("end", this.endSec, {
+        immediate: true,
+        expectedVideo: video,
+        expectedSnapshot: snapshot
+      })
     }
     this.syncDom(true)
   }
@@ -2272,7 +2651,9 @@ export class ClipBarController {
 
   private async startExport(forceRecorder = false): Promise<void> {
     const locale = getUiLocale()
-    if (this.busy) return
+    if (!this.open || this.destroyed || this.busy) return
+    this.cleanupActiveDragSession()
+    this.cancelDeferredPreview()
     if (this.previewing) {
       this.stopPreview(true)
     } else {
@@ -2338,6 +2719,12 @@ export class ClipBarController {
 
     const useRecorder =
       forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
+    if (useRecorder && this.deps.isExternalCaptureBusy?.()) {
+      await this.deps.waitForExternalCaptureIdle?.()
+      if (!this.open || this.destroyed || !this.isJobOwner(myGen, controller, initialSnapshot)) {
+        return
+      }
+    }
     if (useRecorder) {
       this.stopPreview(false)
     }
@@ -2829,7 +3216,10 @@ export class ClipBarController {
     this.bindThumbKeyboard(startThumb, "start")
     this.bindThumbKeyboard(endThumb, "end")
     moveGrip.addEventListener("keydown", (e) => {
-      if (this.busy) return
+      if (!this.open || this.destroyed || this.busy) return
+      const snapshot = this.deps.getMediaSnapshot()
+      const video = snapshot.videoEl
+      if (!video || video.isConnected === false || this.deps.isDrmDetected()) return
       const dur = this.getEffectiveDuration()
       if (dur <= 0) return
       const step = e.shiftKey ? 5 : 1
@@ -2843,7 +3233,11 @@ export class ClipBarController {
         this.endSec = next.endSec
         this.startDraftError = null
         this.endDraftError = null
-        this.previewFrameAt("start", this.startSec, { immediate: true })
+        this.previewFrameAt("start", this.startSec, {
+          immediate: true,
+          expectedVideo: video,
+          expectedSnapshot: snapshot
+        })
         this.syncDom(true)
       }
     })
@@ -2897,10 +3291,14 @@ export class ClipBarController {
       })
 
       const commitDraft = (force = false) => {
+        if (!this.open || this.destroyed || this.busy) return
         const isDirty = which === "start" ? this.startInputDirty : this.endInputDirty
         if (!force && !isDirty) {
           return
         }
+        const snapshot = this.deps.getMediaSnapshot()
+        const video = snapshot.videoEl
+        if (!video || video.isConnected === false || this.deps.isDrmDetected()) return
         const parsed = parseDisplayTime(input.value)
         const dur = this.getEffectiveDuration()
         if (parsed === null || (dur > 0 && parsed > dur + 0.05)) {
@@ -2914,12 +3312,20 @@ export class ClipBarController {
           this.startSec = Math.round(parsed * 10) / 10
           this.startDraftError = null
           this.startInputDirty = false
-          this.previewFrameAt("start", this.startSec, { immediate: true })
+          this.previewFrameAt("start", this.startSec, {
+            immediate: true,
+            expectedVideo: video,
+            expectedSnapshot: snapshot
+          })
         } else {
           this.endSec = Math.round(parsed * 10) / 10
           this.endDraftError = null
           this.endInputDirty = false
-          this.previewFrameAt("end", this.endSec, { immediate: true })
+          this.previewFrameAt("end", this.endSec, {
+            immediate: true,
+            expectedVideo: video,
+            expectedSnapshot: snapshot
+          })
         }
         this.syncDom(true)
       }
@@ -3203,7 +3609,7 @@ export class ClipBarController {
 
   private bindThumbKeyboard(thumb: HTMLButtonElement, which: "start" | "end"): void {
     thumb.addEventListener("keydown", (e) => {
-      if (this.busy) return
+      if (!this.open || this.destroyed || this.busy) return
       const step = e.shiftKey ? 5 : 1
       if (e.key === "ArrowLeft") {
         e.preventDefault()
@@ -3223,18 +3629,31 @@ export class ClipBarController {
     mode: "start" | "end" | "move"
   ): void {
     handle.addEventListener("pointerdown", (startEv: PointerEvent) => {
-      if (this.busy) return
+      if (!this.open || this.destroyed || this.busy) return
+      const initSnapshot = this.deps.getMediaSnapshot()
+      const initVideo = initSnapshot.videoEl
+      if (!initVideo || initVideo.isConnected === false || this.deps.isDrmDetected()) return
       const dur = this.getEffectiveDuration()
       if (dur <= 0) return
       startEv.preventDefault()
       startEv.stopPropagation()
+
+      // P1-2: Unconditionally terminate any previous drag session before opening a fresh drag token!
+      this.cleanupActiveDragSession()
+      const sessionToken = ++this.dragSessionToken
+      const pointerId = startEv.pointerId
+      this.activeDragSession = {
+        token: sessionToken,
+        pointerId,
+        video: initVideo,
+        snapshot: initSnapshot
+      }
 
       const rect = trackEl.getBoundingClientRect()
       const trackW = Math.max(20, rect.width)
       const initX = startEv.clientX
       const initStart = this.startSec
       const initEnd = this.endSec
-      const pointerId = startEv.pointerId
 
       try {
         handle.setPointerCapture(pointerId)
@@ -3242,16 +3661,36 @@ export class ClipBarController {
         // ignore
       }
 
-      const previewWhich: "start" | "end" = mode === "end" ? "end" : "start"
-      this.previewFrameAt(
-        previewWhich,
-        previewWhich === "end" ? this.endSec : this.startSec,
-        { immediate: true }
-      )
-      this.syncDom(false)
+      const isDragSessionValid = (evPointerId: number): boolean => {
+        if (evPointerId !== pointerId) return false
+        if (!this.open || this.destroyed || this.busy) return false
+        if (
+          !this.activeDragSession ||
+          this.activeDragSession.token !== sessionToken ||
+          this.dragSessionToken !== sessionToken
+        ) {
+          return false
+        }
+        const curSnap = this.deps.getMediaSnapshot()
+        if (
+          !curSnap.videoEl ||
+          curSnap.videoEl !== initVideo ||
+          curSnap.videoEl.isConnected === false ||
+          this.deps.isDrmDetected() ||
+          !isSameMediaSnapshot(initSnapshot, curSnap)
+        ) {
+          return false
+        }
+        return true
+      }
 
+      const previewWhich: "start" | "end" = mode === "end" ? "end" : "start"
       const onMove = (moveEv: PointerEvent) => {
         if (moveEv.pointerId !== pointerId) return
+        if (!isDragSessionValid(moveEv.pointerId)) {
+          this.cleanupActiveDragSession()
+          return
+        }
         const deltaSec = ((moveEv.clientX - initX) / trackW) * dur
         this.activePreset = null
         if (mode === "move") {
@@ -3272,13 +3711,37 @@ export class ClipBarController {
         this.previewFrameAt(
           previewWhich,
           previewWhich === "end" ? this.endSec : this.startSec,
-          { immediate: false }
+          {
+            immediate: false,
+            dragToken: sessionToken,
+            expectedVideo: initVideo,
+            expectedSnapshot: initSnapshot
+          }
         )
         this.syncDom(true)
       }
 
       const onEnd = (endEv: PointerEvent) => {
         if (endEv.pointerId !== pointerId) return
+        const wasValid = isDragSessionValid(endEv.pointerId)
+        this.cleanupActiveDragSession()
+        if (wasValid && this.framePreviewPoint !== null) {
+          this.previewFrameAt(
+            previewWhich,
+            previewWhich === "end" ? this.endSec : this.startSec,
+            {
+              immediate: true,
+              expectedVideo: initVideo,
+              expectedSnapshot: initSnapshot
+            }
+          )
+        }
+      }
+
+      let listenersCleaned = false
+      this.activeDragCleanup = () => {
+        if (listenersCleaned) return
+        listenersCleaned = true
         window.removeEventListener("pointermove", onMove)
         window.removeEventListener("pointerup", onEnd)
         window.removeEventListener("pointercancel", onEnd)
@@ -3287,19 +3750,23 @@ export class ClipBarController {
         } catch {
           // ignore
         }
-        const curVideo = this.deps.getVideo()
-        if (curVideo && !this.busy && this.framePreviewPoint !== null) {
-          this.previewFrameAt(
-            previewWhich,
-            previewWhich === "end" ? this.endSec : this.startSec,
-            { immediate: true }
-          )
-        }
       }
 
       window.addEventListener("pointermove", onMove)
       window.addEventListener("pointerup", onEnd)
       window.addEventListener("pointercancel", onEnd)
+
+      this.previewFrameAt(
+        previewWhich,
+        previewWhich === "end" ? this.endSec : this.startSec,
+        {
+          immediate: true,
+          dragToken: sessionToken,
+          expectedVideo: initVideo,
+          expectedSnapshot: initSnapshot
+        }
+      )
+      this.syncDom(false)
     })
   }
 
@@ -3317,7 +3784,7 @@ export class ClipBarController {
   }
 
   private syncDom(syncInputValues = false): void {
-    if (!this.open || !this.refs) return
+    if (!this.open || this.destroyed || !this.refs) return
     const r = this.refs
     const locale = getUiLocale()
     this.retranslateCachedMessages(locale)

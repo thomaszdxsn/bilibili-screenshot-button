@@ -76,6 +76,11 @@ async function runChromeHarness<T>(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-component-update",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
       "--hide-scrollbars=false",
       "--lang=zh-CN",
       `--window-size=${windowSize}`,
@@ -156,8 +161,10 @@ async function runChromeHarness<T>(
       })
 
     const targetRes = await sendCdp("Target.createTarget", { url: "about:blank" })
+    const targetId = String(targetRes.targetId || "")
+    await sendCdp("Target.activateTarget", { targetId }).catch(() => {})
     const attachRes = await sendCdp("Target.attachToTarget", {
-      targetId: String(targetRes.targetId || ""),
+      targetId,
       flatten: true
     })
     const sessionId = String(attachRes.sessionId || "")
@@ -191,15 +198,26 @@ async function runChromeHarness<T>(
     return await fn(evalInPage, cdp)
   } finally {
     if (proc.exitCode === null) {
+      // Cleanly shut down all Chromium child processes via CDP Browser.close before SIGKILL fallback
+      try {
+        pipeWrite.write(`${JSON.stringify({ id: 999999, method: "Browser.close", params: {} })}\0`)
+      } catch {
+        // ignore closed pipe
+      }
       await new Promise<void>((resolveExit) => {
-        const killTimer = setTimeout(resolveExit, 1500)
+        const killTimer = setTimeout(() => {
+          if (proc.exitCode === null) proc.kill("SIGKILL")
+          resolveExit()
+        }, 800)
         proc.once("exit", () => {
           clearTimeout(killTimer)
           resolveExit()
         })
-        proc.kill("SIGKILL")
       })
     }
+    proc.stderr?.destroy()
+    ;(pipeRead as { destroy?: () => void }).destroy?.()
+    ;(pipeWrite as { destroy?: () => void }).destroy?.()
     try {
       rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 })
     } catch {
@@ -324,6 +342,7 @@ describe("Real Headless Chromium E2E: External ClipBar + Live Frame Preview, Sub
       stdin: {
         contents: `
 import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { evaluateClipCompliance } from "./src/core/clipper/compliance.ts";
 import { setLocaleOverride } from "./src/shared/i18n.ts";
 
 const storageState: Record<string, unknown> = {};
@@ -922,7 +941,7 @@ const storageListeners: Array<(changes: Record<string, { oldValue?: unknown; new
           const focusPointAfterEndPlus1 = priv.clipController.getFramePreviewPoint();
           const pillTextOnEnd = pill.textContent || "";
 
-          // Keyboard ArrowLeft on startThumb -> seeks Start A -0.5s (17.5s)
+          // Keyboard ArrowLeft on startThumb -> seeks Start A -1.0s (17.0s)
           startThumb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
           await new Promise((r) => setTimeout(r, 30));
           const timeAfterArrowLeft = Math.round(window.__getSeekStats().time * 10) / 10;
@@ -1023,7 +1042,7 @@ const storageListeners: Array<(changes: Record<string, { oldValue?: unknown; new
     }
   }, 60_000)
 
-  it("item 1484 + R8 N: verifies Micro-menu one-click subtitle toggle, 3-way sync with Popup & Inline Preferences, real PNG/JPG subtitle pixel burn-in vs clean frame when player CC is off, and 1200x773 Stitch Workbench top bar 100% clear of 64px fixed Bilibili header", async () => {
+  it("item 1484 + R8 N: verifies Micro-menu one-click subtitle toggle, 3-way sync with Popup & Page-embedded Preferences modal (.bs-settings-modal), real PNG/JPG subtitle pixel burn-in vs clean frame when player CC is off, and 1200x773 Stitch Workbench top bar 100% clear of 64px fixed Bilibili header", async () => {
     const chromePath = findChromeBinary()
     if (process.env.CI) expect(chromePath).not.toBeNull()
     if (!chromePath) return
@@ -1128,7 +1147,7 @@ import { resolveShotSubtitleCaptureOptions } from "./src/core/subtitle-adapter.t
     })
 
     // Embed Popup inside a same-origin iframe sharing the exact same chrome.storage.local bus so we can
-    // test real-time 3-way sync across Popup <-> Player Micro-menu <-> Inline Preferences modal!
+    // test real-time 3-way sync across Popup <-> Player Micro-menu <-> Page-embedded Preferences modal (.bs-settings-modal)!
     const popupInlineDoc = popupHtmlRaw
       .replace('<script src="theme-init.js"></script>', "")
       .replace('<link rel="stylesheet" href="popup.css" />', `<style>${popupCss}</style>`)
@@ -1400,7 +1419,7 @@ import { resolveShotSubtitleCaptureOptions } from "./src/core/subtitle-adapter.t
             const getMenuSubBadge = () =>
               getMenuSubItem().querySelector(":scope > span:last-child")?.textContent || "";
 
-            // Open BOTH Inline Preferences modal and Micro-menu to observe live 3-way sync simultaneously!
+            // Open BOTH Page-embedded Preferences modal (.bs-settings-modal) and Micro-menu to observe live 3-way sync simultaneously!
             ctrl.openInlineSettingsModal();
             ctrl.openMicroMenu(ctrl.splitWrapEl, { pinned: true, byKeyboard: false });
             await new Promise((r) => setTimeout(r, 30));
@@ -1444,13 +1463,13 @@ import { resolveShotSubtitleCaptureOptions } from "./src/core/subtitle-adapter.t
             const inlineStyleSelectDisabledWhenOff = inlineStyleSel.disabled;
             const pixelsForcedOffWhenCcActive = await window.__countBrightSubtitlePixels("png");
 
-            // 3) Click "随字幕自动" inside Extension Popup -> syncs back to Micro-menu AND open Inline Preferences!
+            // 3) Click "随字幕自动" inside Extension Popup -> syncs back to Micro-menu AND open Page-embedded Preferences modal (.bs-settings-modal)!
             popupDoc.getElementById("subModeFollowBtn").click();
             await new Promise((r) => setTimeout(r, 40));
             const badgeAfterPopupClickFollow = getMenuSubBadge();
             const inlineActiveAfterPopupClickFollow = getInlineActiveSubMode();
 
-            // 4) Click "始终带上" inside Inline Preferences -> syncs back to Extension Popup AND Micro-menu!
+            // 4) Click "始终带上" inside Page-embedded Preferences modal (.bs-settings-modal) -> syncs back to Extension Popup AND Micro-menu!
             shadow.querySelector('[data-setting-group="subtitleCaptureMode"] button[data-val="on"]').click();
             await new Promise((r) => setTimeout(r, 40));
             ctrl.openMicroMenu(ctrl.splitWrapEl, { pinned: true, byKeyboard: false });
@@ -1564,4 +1583,1010 @@ import { resolveShotSubtitleCaptureOptions } from "./src/core/subtitle-adapter.t
       server.close()
     }
   }, 60_000)
+
+  it("PR #10 R2 Trusted Browser & Real Native <video> Regressions: closes P1-1 spacer teardown (× / Esc / SPA / pagehide / destroy), P1-2 held-drag Esc & src-reset teardown, P2-1 async-storage keyboard menu focus (Enter/Space), P2-2 recaptureFrame & addCurrentFrame concurrency, and P2-4 native Play after range->still preview", async () => {
+    const chromePath = findChromeBinary()
+    if (process.env.CI) expect(chromePath).not.toBeNull()
+    if (!chromePath) return
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "bilishot-pr10-r2-native-"))
+    const webmPath = join(tmpDir, "real-40s.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=6:duration=40",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "6",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+        "-b:v",
+        "120k",
+        "-cues_to_front",
+        "1",
+        "-reserve_index_space",
+        "50k",
+        "-an",
+        webmPath
+      ],
+      { stdio: "pipe" }
+    )
+    const webmBuf = readFileSync(webmPath)
+    const webmDataUrl = `data:video/webm;base64,${webmBuf.toString("base64")}`
+
+    const bundle = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { evaluateClipCompliance } from "./src/core/clipper/compliance.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+// Track active window-level (type, listener) pointer drag registrations so tests prove 0 orphan listeners!
+const activeWindowPointerListeners: Array<{ type: string; listener: EventListenerOrEventListenerObject }> = [];
+const origWinAdd = window.addEventListener.bind(window);
+const origWinRemove = window.removeEventListener.bind(window);
+window.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+  if (type === "pointermove" || type === "pointerup" || type === "pointercancel") {
+    if (!activeWindowPointerListeners.some((e) => e.type === type && e.listener === listener)) {
+      activeWindowPointerListeners.push({ type, listener });
+    }
+  }
+  return origWinAdd(type, listener, options);
+}) as typeof window.addEventListener;
+window.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+  if (type === "pointermove" || type === "pointerup" || type === "pointercancel") {
+    const idx = activeWindowPointerListeners.findIndex((e) => e.type === type && e.listener === listener);
+    if (idx >= 0) activeWindowPointerListeners.splice(idx, 1);
+  }
+  return origWinRemove(type, listener, options);
+}) as typeof window.removeEventListener;
+
+(window as unknown as Record<string, unknown>).__getActiveWindowDragListenerCount = () =>
+  activeWindowPointerListeners.length;
+
+// Genuine ASYNCHRONOUS chrome.storage.local bus (onChanged & set resolve on distinct macrotasks, never synchronous!)
+const asyncStorage: Record<string, unknown> = {
+  bilishot_setting_v2_languageMode: "zh",
+  bilishot_setting_v2_clipDockPreference: "external"
+};
+const asyncStorageListeners: Array<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void> = [];
+(globalThis as unknown as { chrome: unknown }).chrome = {
+  storage: {
+    local: {
+      get: (_keys: unknown, cb?: (items: Record<string, unknown>) => void) => {
+        const snap = JSON.parse(JSON.stringify(asyncStorage));
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            cb?.(snap);
+            resolve(snap);
+          }, 8);
+        });
+      },
+      set: (items: Record<string, unknown>, cb?: () => void) => {
+        const changes: Record<string, { oldValue?: unknown; newValue?: unknown }> = {};
+        for (const [k, v] of Object.entries(items)) {
+          changes[k] = { oldValue: asyncStorage[k], newValue: JSON.parse(JSON.stringify(v)) };
+          asyncStorage[k] = JSON.parse(JSON.stringify(v));
+        }
+        return new Promise<void>((resolve) => {
+          setTimeout(() => {
+            for (const fn of asyncStorageListeners) {
+              fn(changes, "local");
+            }
+          }, 12);
+          setTimeout(() => {
+            cb?.();
+            resolve();
+          }, 26);
+        });
+      }
+    },
+    onChanged: {
+      addListener: (fn: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void) => {
+        asyncStorageListeners.push(fn);
+      },
+      removeListener: () => {}
+    }
+  }
+};
+
+(window as unknown as { __bootR2Suite: () => Promise<void> }).__bootR2Suite = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  let defaultShotCount = 0;
+  const origTrigger = (ctrl as unknown as { triggerDefaultAction: () => void }).triggerDefaultAction.bind(ctrl);
+  (ctrl as unknown as { triggerDefaultAction: () => void }).triggerDefaultAction = () => {
+    defaultShotCount++;
+    origTrigger();
+  };
+
+  const priv = ctrl as unknown as {
+    clipController: {
+      getComplianceStatus: () => unknown;
+      verifyCurrentMediaNow: () => Promise<unknown>;
+      refreshQuickSavePermissionHint: () => Promise<void>;
+    };
+  };
+  // Evaluate real compliance rules against live pathname & real <video> readyState on localhost fixture
+  priv.clipController.getComplianceStatus = function () {
+    const v = document.querySelector("video") as HTMLVideoElement | null;
+    return evaluateClipCompliance({
+      url: "https://www.bilibili.com" + window.location.pathname + window.location.search,
+      hasMediaKeys: Boolean(v && (v as HTMLVideoElement & { mediaKeys?: unknown }).mediaKeys),
+      isDrmFlag: false,
+      hasPlayableVideo: Boolean(v && v.readyState >= 1)
+    });
+  };
+  // Deterministic public UGC DASH grant (no external network call needed while keeping 100% real native <video>!)
+  priv.clipController.verifyCurrentMediaNow = async function () {
+    const snap = (this as unknown as { deps: { getMediaSnapshot: () => { bvid: string } } }).deps.getMediaSnapshot();
+    const grant = {
+      ok: true,
+      grantId: "gr_r2_live",
+      bvid: snap.bvid || "BV1xx411c7mD",
+      cid: 1001,
+      authoritativeDurationSec: 40,
+      isPublicUgc: true,
+      hasDash: true,
+      rawHadAudio: true,
+      playInfo: {
+        pageUrl: window.location.href,
+        bvid: snap.bvid || "BV1xx411c7mD",
+        cid: 1001,
+        routeGeneration: 0,
+        durationSec: 40,
+        isDrm: false,
+        capturedAt: Date.now(),
+        dash: {
+          durationSec: 40,
+          rawHadAudio: true,
+          video: [{ id: 80, baseUrl: "https://upos.bilivideo.com/v.m4s", codecs: "avc1.640032", mimeType: "video/mp4", width: 1280, height: 720 }],
+          audio: [{ id: 30280, baseUrl: "https://upos.bilivideo.com/a.m4s", codecs: "mp4a.40.2", mimeType: "audio/mp4" }]
+        }
+      }
+    };
+    (this as unknown as { verifiedMedia: unknown; preferredEngine: string }).verifiedMedia = { snapshot: snap, grant };
+    (this as unknown as { preferredEngine: string }).preferredEngine = "dash";
+    return grant;
+  };
+  priv.clipController.refreshQuickSavePermissionHint = async function () {
+    (this as unknown as { hasQuickSavePerm: boolean }).hasQuickSavePerm = true;
+  };
+
+  await ctrl.init();
+  (window as unknown as Record<string, unknown>).__ctrl = ctrl;
+  (window as unknown as Record<string, unknown>).__getDefaultShotCount = () => defaultShotCount;
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8">
+      <style>
+        html, body { margin: 0; padding: 0; background: #111; color: #eee; font-family: sans-serif; }
+        #pageWrap { width: 960px; margin: 20px auto 600px; }
+        #playerWrap { position: relative; width: 760px; }
+        #bilibili-player { position: relative; width: 760px; height: 460px; background: #000; }
+        .bpx-player-video-wrap, .bpx-player-video-wrap video { width: 760px; height: 416px; display: block; }
+        .bpx-player-subtitle-wrap { position: absolute; left: 0; right: 0; bottom: 52px; display: flex; justify-content: center; pointer-events: none; }
+        .bpx-player-subtitle-panel-text { display: block; padding: 2px 8px; color: #fff; }
+        .bpx-player-control-bottom { position: absolute; left: 0; right: 0; bottom: 0; height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; }
+        .bpx-player-ctrl-play { width: 32px; height: 26px; background: #222; color: #fff; border: 1px solid #555; cursor: pointer; }
+        .bpx-player-control-bottom-right { display: flex; align-items: center; height: 35px; }
+        .video-toolbar-container { height: 52px; margin-top: 12px; background: #1d2129; display: flex; align-items: center; padding: 0 16px; }
+      </style>
+    </head><body>
+      <div id="pageWrap">
+        <div id="playerWrap">
+          <div id="bilibili-player" class="bpx-player-container">
+            <div class="bpx-player-video-wrap"><video id="nativeVideo" src="${webmDataUrl}" muted preload="auto"></video></div>
+            <video id="backupPreloadedVideo" src="${webmDataUrl}" muted preload="auto" hidden></video>
+            <div class="bpx-player-subtitle-wrap"><div class="bpx-player-subtitle-panel-text" id="ccText">真实媒体回归字幕</div></div>
+            <div class="bpx-player-control-bottom">
+              <button type="button" class="bpx-player-ctrl-play" id="nativePlayBtn">Play</button>
+              <div class="bpx-player-control-bottom-right">
+                <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="video-toolbar-container" id="likeToolbar">点赞 · 投币 · 收藏</div>
+      </div>
+      <script>
+        document.getElementById("nativePlayBtn").addEventListener("click", () => {
+          const v = document.getElementById("nativeVideo");
+          if (v.paused) v.play();
+          else v.pause();
+        });
+      </script>
+    </body></html>`
+
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/video.webm")) {
+        const range = req.headers.range
+        if (range) {
+          const m = /bytes=(\d+)-(\d*)/.exec(range)
+          if (m) {
+            const start = Number(m[1])
+            const end = m[2] ? Math.min(webmBuf.length - 1, Number(m[2])) : webmBuf.length - 1
+            res.writeHead(206, {
+              "Content-Type": "video/webm",
+              "Accept-Ranges": "bytes",
+              "Content-Range": `bytes ${start}-${end}/${webmBuf.length}`,
+              "Content-Length": end - start + 1,
+              Connection: "close"
+            })
+            res.end(webmBuf.subarray(start, end + 1))
+            return
+          }
+        }
+        res.writeHead(200, {
+          "Content-Type": "video/webm",
+          "Accept-Ranges": "bytes",
+          "Content-Length": webmBuf.length,
+          Connection: "close"
+        })
+        res.end(webmBuf)
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const port = (server.address() as { port: number }).port
+    const url = `http://127.0.0.1:${port}/video/BV1xx411c7mD/`
+
+    try {
+      await runChromeHarness(
+        chromePath,
+        url,
+        async (evalInPage, cdp) => {
+          await cdp("Emulation.setDeviceMetricsOverride", {
+            width: 1200,
+            height: 773,
+            deviceScaleFactor: 1,
+            mobile: false
+          })
+          await waitForPageReady(
+            evalInPage,
+            `(() => { const v = document.querySelector("video"); return Boolean(v && v.readyState >= 2 && v.duration >= 35); })()`
+          )
+          await evalInPage(`${bundle.outputFiles[0].text}; window.__bootR2Suite()`)
+
+          const cdpKey = async (
+            key: string,
+            code: string,
+            windowsVirtualKeyCode: number,
+            modifiers = 0
+          ) => {
+            const charText = key === "Enter" ? "\r" : key.length === 1 && modifiers === 0 ? key : undefined
+            await cdp("Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key,
+              code,
+              windowsVirtualKeyCode,
+              nativeVirtualKeyCode: windowsVirtualKeyCode,
+              modifiers,
+              ...(charText ? { text: charText, unmodifiedText: charText } : {})
+            })
+            await cdp("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key,
+              code,
+              windowsVirtualKeyCode,
+              nativeVirtualKeyCode: windowsVirtualKeyCode,
+              modifiers
+            })
+          }
+
+          const cdpClickCenter = async (inShadow: boolean, selector: string) => {
+            const pt = await evalInPage<{ x: number; y: number } | null>(`(() => {
+              const root = ${inShadow ? 'document.getElementById("bilishot-overlay-host")?.shadowRoot' : "document"};
+              const el = root?.querySelector(${JSON.stringify(selector)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`)
+            expect(pt).not.toBeNull()
+            await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt!.x, y: pt!.y })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1
+            })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1
+            })
+          }
+
+          const readLayoutMetrics = () =>
+            evalInPage<{
+              spacerCount: number
+              toolbarDocY: number
+              clipOpen: boolean
+              activeDragListeners: number
+            }>(`(() => {
+              const tool = document.getElementById("likeToolbar");
+              const shadow = document.getElementById("bilishot-overlay-host")?.shadowRoot;
+              return {
+                spacerCount: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length,
+                toolbarDocY: Math.round(tool.getBoundingClientRect().top + window.scrollY),
+                clipOpen: Boolean(shadow?.querySelector(".bs-clip-bar")),
+                activeDragListeners: window.__getActiveWindowDragListenerCount()
+              };
+            })()`)
+
+          // =========================================================================
+          // 1) [P2-1] Real keyboard ArrowDown + 3x Enter + Space on "截图含字幕"
+          //           with genuine async chrome.storage.onChanged & async saveSettings!
+          // =========================================================================
+          await evalInPage(`(() => {
+            const chev = document.querySelector(".bpx-player-ctrl-bilishot-more");
+            chev.focus({ preventScroll: true });
+          })()`)
+          await cdpKey("ArrowDown", "ArrowDown", 40)
+          for (let i = 0; i < 3; i++) {
+            await cdpKey("ArrowDown", "ArrowDown", 40)
+          }
+
+          const beforeMenuKb = await evalInPage<{
+            focusedItem: string | null
+            badge: string
+          }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const btn = shadow.querySelector('[data-menu-item="subtitle-mode"]');
+            window.__subBtnRef = btn;
+            return {
+              focusedItem: shadow.activeElement?.dataset?.menuItem || null,
+              badge: btn.querySelector(":scope > span:last-child")?.textContent || ""
+            };
+          })()`)
+          expect(beforeMenuKb.focusedItem).toBe("subtitle-mode")
+          expect(beforeMenuKb.badge).toBe("随字幕自动")
+
+          const readSettledMenuKb = async () => {
+            // Wait >60ms so BOTH 12ms storage.onChanged AND 26ms saveSettingsStrict.then() have fired!
+            await new Promise((r) => setTimeout(r, 75))
+            return evalInPage<{
+              focusedItem: string | null
+              docActiveTag: string
+              sameNodePreserved: boolean
+              hasSvgIcon: boolean
+              labelText: string
+              badge: string
+              ariaLabel: string
+              shotCount: number
+              videoPaused: boolean
+            }>(`(() => {
+              const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+              const btn = shadow.querySelector('[data-menu-item="subtitle-mode"]');
+              const v = document.querySelector("video");
+              return {
+                focusedItem: shadow.activeElement?.dataset?.menuItem || null,
+                docActiveTag: document.activeElement?.id || document.activeElement?.tagName || "",
+                sameNodePreserved: btn === window.__subBtnRef,
+                hasSvgIcon: Boolean(btn?.querySelector(".bs-icon-slot svg")),
+                labelText: btn?.querySelector('[data-role="menu-item-label"]')?.textContent || "",
+                badge: btn?.querySelector(":scope > span:last-child")?.textContent || "",
+                ariaLabel: btn?.getAttribute("aria-label") || "",
+                shotCount: window.__getDefaultShotCount(),
+                videoPaused: v.paused
+              };
+            })()`)
+          }
+
+          // Enter #1: follow -> on
+          await cdpKey("Enter", "Enter", 13)
+          const kb1 = await readSettledMenuKb()
+          expect(kb1.badge).toBe("含字幕：开")
+          expect(kb1.labelText).toBe("截图含字幕")
+          expect(kb1.hasSvgIcon).toBe(true)
+          expect(kb1.focusedItem).toBe("subtitle-mode")
+          expect(kb1.sameNodePreserved).toBe(true)
+          expect(kb1.ariaLabel).toBe("截图含字幕：含字幕：开")
+
+          // Enter #2: on -> off
+          await cdpKey("Enter", "Enter", 13)
+          const kb2 = await readSettledMenuKb()
+          expect(kb2.badge).toBe("含字幕：关")
+          expect(kb2.labelText).toBe("截图含字幕")
+          expect(kb2.hasSvgIcon).toBe(true)
+          expect(kb2.focusedItem).toBe("subtitle-mode")
+          expect(kb2.sameNodePreserved).toBe(true)
+          expect(kb2.ariaLabel).toBe("截图含字幕：含字幕：关")
+
+          // Enter #3: off -> follow
+          await cdpKey("Enter", "Enter", 13)
+          const kb3 = await readSettledMenuKb()
+          expect(kb3.badge).toBe("随字幕自动")
+          expect(kb3.labelText).toBe("截图含字幕")
+          expect(kb3.hasSvgIcon).toBe(true)
+          expect(kb3.focusedItem).toBe("subtitle-mode")
+          expect(kb3.sameNodePreserved).toBe(true)
+
+          // Space #4: follow -> on (must NOT leak Space to video or lose focus!)
+          await cdpKey(" ", "Space", 32)
+          const kb4 = await readSettledMenuKb()
+          expect(kb4.badge).toBe("含字幕：开")
+          expect(kb4.labelText).toBe("截图含字幕")
+          expect(kb4.hasSvgIcon).toBe(true)
+          expect(kb4.focusedItem).toBe("subtitle-mode")
+          expect(kb4.sameNodePreserved).toBe(true)
+          expect(kb4.shotCount).toBe(0)
+          expect(kb4.videoPaused).toBe(true)
+
+          // Forced rebuild fallback check: even if DOM is rebuilt completely, focus restores to subtitle-mode!
+          const afterForcedRebuildFocus = await evalInPage<string | null>(`(() => {
+            const ctrl = window.__ctrl;
+            ctrl.renderMicroMenuContent({ forceRebuild: true });
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            return shadow.activeElement?.dataset?.menuItem || null;
+          })()`)
+          expect(afterForcedRebuildFocus).toBe("subtitle-mode")
+          await cdpKey("Escape", "Escape", 27)
+
+          // =========================================================================
+          // 2) [P1-1] Zero external spacer leak across ×, handle-Esc, SPA pushState, and pagehide
+          // =========================================================================
+          const baseline = await readLayoutMetrics()
+          expect(baseline.spacerCount).toBe(0)
+          expect(baseline.clipOpen).toBe(false)
+
+          // 2a: Open via Alt+X -> external spacer pushes toolbar down; click × -> 0 spacers & exact baseline Y!
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          const openMetrics = await readLayoutMetrics()
+          expect(openMetrics.clipOpen).toBe(true)
+          expect(openMetrics.spacerCount).toBe(1)
+          expect(openMetrics.toolbarDocY).toBeGreaterThan(baseline.toolbarDocY + 120)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 80))
+          const afterCloseX = await readLayoutMetrics()
+          expect(afterCloseX.clipOpen).toBe(false)
+          expect(afterCloseX.spacerCount).toBe(0)
+          expect(afterCloseX.toolbarDocY).toBe(baseline.toolbarDocY)
+
+          // 2b: Open -> focus End B thumb -> ArrowRight -> Escape -> 0 spacers & exact baseline Y!
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          await evalInPage(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            shadow.querySelector('[data-role="clip-end-thumb"]').focus({ preventScroll: true });
+          })()`)
+          await cdpKey("ArrowRight", "ArrowRight", 39)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpKey("Escape", "Escape", 27)
+          await new Promise((r) => setTimeout(r, 100))
+          const afterCloseEsc = await readLayoutMetrics()
+          expect(afterCloseEsc.clipOpen).toBe(false)
+          expect(afterCloseEsc.spacerCount).toBe(0)
+          expect(afterCloseEsc.toolbarDocY).toBe(baseline.toolbarDocY)
+
+          // 2c: Open -> same-document SPA BV route change via history.pushState -> 0 spacers & exact baseline Y!
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          expect((await readLayoutMetrics()).spacerCount).toBe(1)
+          await evalInPage(`(() => {
+            history.pushState(null, "", "/video/BV1XE411K7Rw/");
+          })()`)
+          await new Promise((r) => setTimeout(r, 80))
+          const afterSpa = await readLayoutMetrics()
+          expect(afterSpa.clipOpen).toBe(false)
+          expect(afterSpa.spacerCount).toBe(0)
+          expect(afterSpa.toolbarDocY).toBe(baseline.toolbarDocY)
+
+          // =========================================================================
+          // 3) [P1-2] Held B-handle drag -> press Escape mid-drag -> move mouse -> release mouse
+          //           AND video src reset mid-drag -> 0 seeks, 0 pauses, 0 orphan window listeners!
+          // =========================================================================
+          await evalInPage(`(async () => {
+            const v = document.querySelector("video");
+            v.pause();
+            await new Promise((resolve) => {
+              if (Math.abs(v.currentTime - 10.0) < 0.05) { resolve(); return; }
+              v.addEventListener("seeked", () => resolve(), { once: true });
+              v.currentTime = 10.0;
+            });
+          })()`)
+
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          const endThumbPt = await evalInPage<{ x: number; y: number }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const b = shadow.querySelector('[data-role="clip-end-thumb"]');
+            b.focus({ preventScroll: true });
+            const r = b.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`)
+
+          // Press and hold left mouse button on End B handle, drag +120px right
+          await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: endThumbPt.x, y: endThumbPt.y })
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: endThumbPt.x,
+            y: endThumbPt.y,
+            button: "left",
+            buttons: 1,
+            clickCount: 1
+          })
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: endThumbPt.x + 120,
+            y: endThumbPt.y,
+            button: "left",
+            buttons: 1
+          })
+          await new Promise((r) => setTimeout(r, 120))
+
+          const midDragState = await evalInPage<{ time: number; dragListeners: number }>(`(() => ({
+            time: document.querySelector("video").currentTime,
+            dragListeners: window.__getActiveWindowDragListenerCount()
+          }))()`)
+          expect(midDragState.time).toBeGreaterThan(13.0)
+          expect(midDragState.dragListeners).toBe(3)
+
+          // WITHOUT releasing mouse button, press Escape!
+          await cdpKey("Escape", "Escape", 27)
+          await new Promise((r) => setTimeout(r, 140))
+
+          const rightAfterEsc = await evalInPage<{
+            clipOpen: boolean
+            spacerCount: number
+            dragListeners: number
+            restoredTime: number
+            stitchLocked: boolean
+          }>(`(() => {
+            const v = document.querySelector("video");
+            let postEscSeeks = 0;
+            let postEscPauses = 0;
+            v.addEventListener("seeking", () => { postEscSeeks++; });
+            v.addEventListener("pause", () => { postEscPauses++; });
+            window.__readPostEscCounters = () => ({
+              postEscSeeks,
+              postEscPauses,
+              time: v.currentTime,
+              dragListeners: window.__getActiveWindowDragListenerCount(),
+              stitchLocked: window.__ctrl.clipController.isControllingVideo()
+            });
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            return {
+              clipOpen: Boolean(shadow.querySelector(".bs-clip-bar")),
+              spacerCount: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length,
+              dragListeners: window.__getActiveWindowDragListenerCount(),
+              restoredTime: v.currentTime,
+              stitchLocked: window.__ctrl.clipController.isControllingVideo()
+            };
+          })()`)
+          expect(rightAfterEsc.clipOpen).toBe(false)
+          expect(rightAfterEsc.spacerCount).toBe(0)
+          expect(rightAfterEsc.dragListeners).toBe(0)
+          expect(rightAfterEsc.restoredTime).toBeCloseTo(10.0, 0)
+          expect(rightAfterEsc.stitchLocked).toBe(false)
+
+          // Continue moving held mouse +140px further right, then release mouse button!
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: endThumbPt.x + 260,
+            y: endThumbPt.y,
+            button: "left",
+            buttons: 1
+          })
+          await new Promise((r) => setTimeout(r, 100))
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: endThumbPt.x + 260,
+            y: endThumbPt.y,
+            button: "left",
+            buttons: 0,
+            clickCount: 1
+          })
+          await new Promise((r) => setTimeout(r, 100))
+
+          const afterHeldMoveAndRelease = await evalInPage<{
+            postEscSeeks: number
+            postEscPauses: number
+            time: number
+            dragListeners: number
+            stitchLocked: boolean
+          }>(`window.__readPostEscCounters()`)
+          expect(afterHeldMoveAndRelease.postEscSeeks).toBe(0)
+          expect(afterHeldMoveAndRelease.postEscPauses).toBe(0)
+          expect(afterHeldMoveAndRelease.dragListeners).toBe(0)
+          expect(afterHeldMoveAndRelease.time).toBeCloseTo(10.0, 0)
+          expect(afterHeldMoveAndRelease.stitchLocked).toBe(false)
+
+          // Also verify pagehide while ClipBar is open & dragging cleans spacer + listeners synchronously inside pagehide!
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          const thumbPt2 = await evalInPage<{ x: number; y: number }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const b = shadow.querySelector('[data-role="clip-end-thumb"]');
+            const r = b.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`)
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: thumbPt2.x,
+            y: thumbPt2.y,
+            button: "left",
+            buttons: 1,
+            clickCount: 1
+          })
+          const pagehideProbe = await evalInPage<{
+            barInBubbleObserver: boolean
+            spacersInBubbleObserver: number
+            dragListenersAfterPagehide: number
+            toolbarDocY: number
+          }>(`(() => {
+            let barInBubbleObserver = true;
+            let spacersInBubbleObserver = -1;
+            window.addEventListener("pagehide", () => {
+              const shadow = document.getElementById("bilishot-overlay-host")?.shadowRoot;
+              barInBubbleObserver = Boolean(shadow?.querySelector(".bs-clip-bar"));
+              spacersInBubbleObserver = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+            }, { once: true });
+            window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            const tool = document.getElementById("likeToolbar");
+            return {
+              barInBubbleObserver,
+              spacersInBubbleObserver,
+              dragListenersAfterPagehide: window.__getActiveWindowDragListenerCount(),
+              toolbarDocY: Math.round(tool.getBoundingClientRect().top + window.scrollY)
+            };
+          })()`)
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: thumbPt2.x,
+            y: thumbPt2.y,
+            button: "left",
+            buttons: 0,
+            clickCount: 1
+          })
+          expect(pagehideProbe.barInBubbleObserver).toBe(false)
+          expect(pagehideProbe.spacersInBubbleObserver).toBe(0)
+          expect(pagehideProbe.dragListenersAfterPagehide).toBe(0)
+          expect(pagehideProbe.toolbarDocY).toBe(baseline.toolbarDocY)
+
+          // =========================================================================
+          // 4) [P2-4] Playing <video> -> open ClipBar -> Preview range playback -> B +1s freeze-frame
+          //           -> click native Play -> immediately exits freeze-frame & close NEVER rolls back!
+          // =========================================================================
+          await evalInPage(`(async () => {
+            const v = document.querySelector("video");
+            await new Promise((resolve, reject) => {
+              if (Math.abs(v.currentTime - 16.0) < 0.05) { resolve(); return; }
+              const t = setTimeout(() => reject(new Error("timeout: seek 16.0 (time=" + v.currentTime + ")")), 2500);
+              v.addEventListener("seeked", () => { clearTimeout(t); resolve(); }, { once: true });
+              v.currentTime = 16.0;
+            });
+            await v.play();
+          })()`)
+          await new Promise((r) => setTimeout(r, 120))
+
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          // Click Preview on already-playing video!
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          await new Promise((r) => setTimeout(r, 150))
+          // Directly nudge B +1s -> converts range playback into freeze-frame preview!
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await new Promise((r) => setTimeout(r, 120))
+
+          const frozenBeforeNativePlay = await evalInPage<{
+            paused: boolean
+            framePoint: string | null
+            pillHidden: boolean
+          }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const pill = shadow.querySelector('[data-role="clip-frame-preview-pill"]');
+            return {
+              paused: document.querySelector("video").paused,
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              pillHidden: pill.hidden
+            };
+          })()`)
+          expect(frozenBeforeNativePlay.paused).toBe(true)
+          expect(frozenBeforeNativePlay.framePoint).toBe("end")
+          expect(frozenBeforeNativePlay.pillHidden).toBe(false)
+
+          // Real trusted click on native player Play button!
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 100))
+
+          const afterNativePlay = await evalInPage<{
+            paused: boolean
+            timeAtPlayResume: number
+            framePoint: string | null
+            pillHidden: boolean
+            controllingVideo: boolean
+          }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const pill = shadow.querySelector('[data-role="clip-frame-preview-pill"]');
+            const v = document.querySelector("video");
+            return {
+              paused: v.paused,
+              timeAtPlayResume: v.currentTime,
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              pillHidden: pill.hidden,
+              controllingVideo: window.__ctrl.clipController.isControllingVideo()
+            };
+          })()`)
+          expect(afterNativePlay.paused).toBe(false)
+          expect(afterNativePlay.framePoint).toBeNull()
+          expect(afterNativePlay.pillHidden).toBe(true)
+          expect(afterNativePlay.controllingVideo).toBe(false)
+
+          // Let video advance naturally, then close ClipBar -> MUST NOT jump back to 16.0s!
+          await new Promise((r) => setTimeout(r, 260))
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 140))
+
+          const afterCloseFollowingNativePlay = await evalInPage<{
+            paused: boolean
+            time: number
+            spacerCount: number
+          }>(`(() => {
+            const v = document.querySelector("video");
+            return {
+              paused: v.paused,
+              time: v.currentTime,
+              spacerCount: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length
+            };
+          })()`)
+          expect(afterCloseFollowingNativePlay.paused).toBe(false)
+          expect(afterCloseFollowingNativePlay.time).toBeGreaterThanOrEqual(
+            afterNativePlay.timeAtPlayResume
+          )
+          expect(afterCloseFollowingNativePlay.spacerCount).toBe(0)
+
+          // =========================================================================
+          // 5) [P2-2] Concurrency:
+          //    (A) recaptureFrame in-flight when ClipBar preview triggers -> recapture commits cleanly,
+          //        then ClipBar preview applies & restores true pre-recapture origin; while locked, recapture is blocked.
+          //    (B) addCurrentFrame async encoding in-flight when ClipBar preview lock toggles -> late frame dropped!
+          // =========================================================================
+          const concurrencyRes = await evalInPage<{
+            recapCommittedDuringConcurrentClipPreview: boolean
+            recapFrameTimestampPreserved: number
+            clipDeferredPreviewLandedOnEndB: boolean
+            clipDeferredPreviewTime: number
+            concurrentRecapWhileClipLockedBlocked: boolean
+            restoredOriginAfterConcurrentFlow: number
+            frameCountBeforeLateEncode: number
+            lateAddResultWhenLockedMidEncode: boolean
+            frameCountAfterLateEncode: number
+          }>(`(async () => {
+            const ctrl = window.__ctrl;
+            const sc = ctrl.stitchController;
+            const cc = ctrl.clipController;
+            const v = document.querySelector("video");
+            v.pause();
+
+            const seekAndWait = (sec) =>
+              new Promise((resolve, reject) => {
+                if (Math.abs(v.currentTime - sec) < 0.05) { resolve(); return; }
+                const t = setTimeout(() => reject(new Error("timeout: seekAndWait " + sec + " (cur=" + v.currentTime + ")")), 2500);
+                v.addEventListener("seeked", () => { clearTimeout(t); resolve(); }, { once: true });
+                v.currentTime = sec;
+              });
+
+            await seekAndWait(6.0);
+            await sc.addCurrentFrame({ silent: true });
+            await seekAndWait(14.0);
+            await sc.addCurrentFrame({ silent: true });
+            await seekAndWait(25.0);
+
+            const frame0 = sc.frames[0];
+            const revBefore = sc.getEditRevision();
+
+            const origToBlob = HTMLCanvasElement.prototype.toBlob;
+            let blobDelayMs = 200;
+            let notifyBlobStarted = null;
+            HTMLCanvasElement.prototype.toBlob = function (cb, type, quality) {
+              if (blobDelayMs > 0) {
+                const fn = notifyBlobStarted;
+                notifyBlobStarted = null;
+                if (fn) fn();
+                setTimeout(() => origToBlob.call(this, cb, type, quality), blobDelayMs);
+                return;
+              }
+              return origToBlob.call(this, cb, type, quality);
+            };
+
+            try {
+              // (A) Launch recaptureFrame(frame0.id) (seeks to 6.0s, enters 200ms async PNG blob encode)
+              const enteredEncode = new Promise((resolve, reject) => {
+                const t = setTimeout(() => reject(new Error("timeout: enteredEncode A (inFlight=" + sc.isRecaptureInFlight() + ", frames=" + sc.getFrameCount() + ")")), 2500);
+                notifyBlobStarted = () => { clearTimeout(t); resolve(); };
+              });
+              const recapPromise = sc.recaptureFrame(frame0.id);
+              await enteredEncode;
+
+              // While recaptureFrame is actively in-flight at 6.0s, open ClipBar (origin = 25.0s!) & click B +1s (26.0s)!
+              cc.show();
+              const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+              shadow.querySelector('[data-role="clip-end-plus"]').click();
+
+              await recapPromise;
+              // Allow deferred preview promise chain + native seek to 26.0s to settle
+              await new Promise((r) => setTimeout(r, 140));
+
+              const recapCommittedDuringConcurrentClipPreview = sc.getEditRevision() > revBefore;
+              const recapFrameTimestampPreserved = Math.round(sc.frames[0].timestampSec);
+              const clipDeferredPreviewLandedOnEndB = cc.getFramePreviewPoint() === "end";
+              const clipDeferredPreviewTime = Math.round(v.currentTime);
+
+              // Reverse direction: while ClipBar holds preview lock at 26.0s, concurrent recaptureFrame MUST be refused!
+              const revWhileLocked = sc.getEditRevision();
+              await sc.recaptureFrame(frame0.id);
+              const concurrentRecapWhileClipLockedBlocked =
+                sc.getEditRevision() === revWhileLocked && Math.round(v.currentTime) === 26;
+
+              // Close ClipBar -> restores true pre-recapture origin (25.0s)!
+              cc.close();
+              await new Promise((r) => setTimeout(r, 120));
+              const restoredOriginAfterConcurrentFlow = Math.round(v.currentTime);
+
+              // (B) Start async addCurrentFrame, then engage (and even release!) ClipBar preview lock mid-encode!
+              blobDelayMs = 220;
+              const enteredAddEncode = new Promise((resolve, reject) => {
+                const t = setTimeout(() => reject(new Error("timeout: enteredAddEncode B")), 2500);
+                notifyBlobStarted = () => { clearTimeout(t); resolve(); };
+              });
+              const frameCountBeforeLateEncode = sc.getFrameCount();
+              const lateAddPromise = sc.addCurrentFrame({ silent: true });
+              await enteredAddEncode;
+
+              // Engage ClipBar preview lock mid-encode AND release it before 220ms finishes -> epoch MUST still reject!
+              cc.show();
+              document.getElementById("bilishot-overlay-host").shadowRoot.querySelector('[data-role="clip-end-plus"]').click();
+              await new Promise((r) => setTimeout(r, 40));
+              cc.close();
+
+              const lateAddResultWhenLockedMidEncode = await lateAddPromise;
+              const frameCountAfterLateEncode = sc.getFrameCount();
+
+              return {
+                recapCommittedDuringConcurrentClipPreview,
+                recapFrameTimestampPreserved,
+                clipDeferredPreviewLandedOnEndB,
+                clipDeferredPreviewTime,
+                concurrentRecapWhileClipLockedBlocked,
+                restoredOriginAfterConcurrentFlow,
+                frameCountBeforeLateEncode,
+                lateAddResultWhenLockedMidEncode,
+                frameCountAfterLateEncode
+              };
+            } finally {
+              HTMLCanvasElement.prototype.toBlob = origToBlob;
+            }
+          })()`)
+
+          expect(concurrencyRes.recapCommittedDuringConcurrentClipPreview).toBe(true)
+          expect(concurrencyRes.recapFrameTimestampPreserved).toBe(6)
+          expect(concurrencyRes.clipDeferredPreviewLandedOnEndB).toBe(true)
+          expect(concurrencyRes.clipDeferredPreviewTime).toBe(26)
+          expect(concurrencyRes.concurrentRecapWhileClipLockedBlocked).toBe(true)
+          expect(concurrencyRes.restoredOriginAfterConcurrentFlow).toBe(25)
+          expect(concurrencyRes.frameCountBeforeLateEncode).toBe(2)
+          expect(concurrencyRes.lateAddResultWhenLockedMidEncode).toBe(false)
+          expect(concurrencyRes.frameCountAfterLateEncode).toBe(2)
+
+          // =========================================================================
+          // 6) [P1-2 & P1-1] Video src reset (emptied) mid-drag + final controller.destroy() teardown
+          // =========================================================================
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          const thumbPtSrc = await evalInPage<{ x: number; y: number }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const b = shadow.querySelector('[data-role="clip-end-thumb"]');
+            const r = b.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`)
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: thumbPtSrc.x,
+            y: thumbPtSrc.y,
+            button: "left",
+            buttons: 1,
+            clickCount: 1
+          })
+          expect(
+            await evalInPage<number>(`window.__getActiveWindowDragListenerCount()`)
+          ).toBe(3)
+          await evalInPage(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            await new Promise((resolve) => {
+              v.addEventListener("emptied", () => resolve(), { once: true });
+              v.src = "/video.webm?v=2";
+              v.load();
+            });
+          })()`)
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: thumbPtSrc.x + 180,
+            y: thumbPtSrc.y,
+            button: "left",
+            buttons: 1
+          })
+          await cdp("Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: thumbPtSrc.x + 180,
+            y: thumbPtSrc.y,
+            button: "left",
+            buttons: 0,
+            clickCount: 1
+          })
+          await new Promise((r) => setTimeout(r, 60))
+          const afterSrcResetMidDrag = await evalInPage<{
+            clipOpen: boolean
+            spacerCount: number
+            dragListeners: number
+            newVideoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            return {
+              clipOpen: Boolean(shadow.querySelector(".bs-clip-bar")),
+              spacerCount: document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length,
+              dragListeners: window.__getActiveWindowDragListenerCount(),
+              newVideoTime: v.currentTime
+            };
+          })()`)
+          expect(afterSrcResetMidDrag.clipOpen).toBe(false)
+          expect(afterSrcResetMidDrag.spacerCount).toBe(0)
+          expect(afterSrcResetMidDrag.dragListeners).toBe(0)
+          expect(afterSrcResetMidDrag.newVideoTime).toBeLessThan(1.0)
+
+          // Swap in preloaded backup <video> (readyState >= 2), open ClipBar externally, and verify controller.destroy()!
+          await evalInPage(`(() => {
+            const oldV = document.getElementById("nativeVideo");
+            const backup = document.getElementById("backupPreloadedVideo");
+            backup.hidden = false;
+            oldV.replaceWith(backup);
+          })()`)
+          await new Promise((r) => setTimeout(r, 40))
+          await cdpKey("x", "KeyX", 88, 1)
+          await new Promise((r) => setTimeout(r, 80))
+          expect((await readLayoutMetrics()).spacerCount).toBe(1)
+          await evalInPage(`window.__ctrl.destroy()`)
+          await new Promise((r) => setTimeout(r, 50))
+          const afterDestroy = await readLayoutMetrics()
+          expect(afterDestroy.clipOpen).toBe(false)
+          expect(afterDestroy.spacerCount).toBe(0)
+          expect(afterDestroy.toolbarDocY).toBe(baseline.toolbarDocY)
+          expect(afterDestroy.activeDragListeners).toBe(0)
+        },
+        "1200,773"
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }, 120_000)
 })
