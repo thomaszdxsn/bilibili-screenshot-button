@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import * as esbuild from "esbuild"
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
@@ -236,13 +236,6 @@ const INSTALL = `(async () => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   });
-  const intersect = (a, b) => {
-    const ar = a.getBoundingClientRect();
-    const br = b.getBoundingClientRect();
-    const w = Math.max(0, Math.min(ar.right, br.right) - Math.max(ar.left, br.left));
-    const h = Math.max(0, Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.bottom > br.top ? br.bottom : br.bottom) - Math.max(ar.top, br.top));
-    return w * h;
-  };
   const boxIntersect = (ar, br) => {
     const w = Math.max(0, Math.min(ar.right, br.right) - Math.max(ar.left, br.left));
     const h = Math.max(0, Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.top));
@@ -258,7 +251,7 @@ const INSTALL = `(async () => {
     }
     return Math.round(max * 100) / 100;
   };
-  const textBoxes = (root) => {
+  const textLineRects = (root) => {
     const boxes = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let n;
@@ -266,13 +259,18 @@ const INSTALL = `(async () => {
       if (!n.textContent || !n.textContent.trim()) continue;
       const range = document.createRange();
       range.selectNodeContents(n);
-      const r = range.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) boxes.push(r);
+      const list = range.getClientRects();
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        if (r.width > 0 && r.height > 0) {
+          boxes.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height });
+        }
+      }
     }
     return boxes;
   };
   const maxTextIntersect = (root) => {
-    const boxes = textBoxes(root);
+    const boxes = textLineRects(root);
     let max = 0;
     for (let i = 0; i < boxes.length; i++) {
       for (let j = i + 1; j < boxes.length; j++) {
@@ -282,19 +280,14 @@ const INSTALL = `(async () => {
     const switchEl = root.querySelector('[data-role="clip-quality-cap-switch"]');
     if (switchEl && !switchEl.hidden && getComputedStyle(switchEl).display !== "none") {
       const sr = switchEl.getBoundingClientRect();
-      for (const b of boxes) {
-        const parent = switchEl.parentElement;
-        if (parent && parent.contains(document.elementFromPoint(b.left + 1, b.top + 1))) {
-          /* skip self */
-        }
-        const textNodeParent = null;
-        max = Math.max(max, 0);
-      }
       const capText = root.querySelector('[data-role="clip-quality-cap-text"]');
       if (capText) {
-        const trs = textBoxes(capText);
-        for (const tr of trs) max = Math.max(max, boxIntersect(tr, sr));
+        for (const tr of textLineRects(capText)) max = Math.max(max, boxIntersect(tr, sr));
       }
+    }
+    const parentRect = root.getBoundingClientRect();
+    for (const b of boxes) {
+      if (b.right > parentRect.right + 0.5 || b.left < parentRect.left - 0.5) max = Math.max(max, 1);
     }
     return Math.round(max * 100) / 100;
   };
@@ -308,26 +301,78 @@ const INSTALL = `(async () => {
     };
   });
   const pairActions = (actions) => {
-    const preview = q(actions, "clip-preview-btn") || actions.querySelector('[data-role="clip-preview-btn"]');
+    const preview = actions.querySelector('[data-role="clip-preview-btn"]');
     const loop = actions.querySelector('[data-role="clip-loop-btn"]');
     const perm = actions.querySelector('[data-role="clip-perm-pre-notice"]');
     const save = actions.querySelector('[data-role="clip-export-btn"]');
+    const vis = (el) => {
+      if (!el || el.hidden) return false;
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+    };
     const pairs = [];
-    const els = [preview, loop, perm, save].filter((el) => el && !el.hidden && getComputedStyle(el).display !== "none");
+    const els = [preview, loop, perm, save].filter(vis);
     for (let i = 0; i < els.length; i++) {
       for (let j = i + 1; j < els.length; j++) {
         pairs.push(Math.round(boxIntersect(els[i].getBoundingClientRect(), els[j].getBoundingClientRect()) * 100) / 100);
       }
     }
-    const ctaGap = perm && save && !perm.hidden
+    const sameRow = vis(perm) && vis(save) && Math.abs(perm.getBoundingClientRect().top - save.getBoundingClientRect().top) < 8;
+    const ctaGap = vis(perm) && vis(save)
       ? Math.round((save.getBoundingClientRect().left - perm.getBoundingClientRect().right) * 100) / 100
       : null;
-    return { maxPair: Math.max(0, ...pairs), ctaGap };
+    return {
+      maxPair: Math.max(0, ...pairs, 0),
+      ctaGap,
+      sameRow,
+      previewVisible: vis(preview),
+      loopVisible: vis(loop),
+      permVisible: vis(perm),
+      saveVisible: vis(save)
+    };
+  };
+  const capSnap = (shadow) => {
+    const label = q(shadow, "clip-quality-cap-label");
+    const staticEl = q(shadow, "clip-quality-cap-static");
+    const note = q(shadow, "clip-quality-cap-note");
+    const save = q(shadow, "clip-export-btn");
+    const switchBtn = q(shadow, "clip-quality-cap-switch");
+    const toggle = q(shadow, "clip-toggle-engine-btn");
+    return {
+      labelHidden: label.hidden,
+      labelText: (label.textContent || "").trim(),
+      labelAria: label.getAttribute("aria-label") || "",
+      labelTitle: label.title || "",
+      labelTab: label.tabIndex,
+      staticHidden: staticEl.hidden,
+      staticText: (staticEl.textContent || "").trim(),
+      staticAria: staticEl.getAttribute("aria-label") || "",
+      staticTitle: staticEl.title || "",
+      staticTab: staticEl.tabIndex,
+      staticTag: staticEl.tagName,
+      staticPointer: getComputedStyle(staticEl).pointerEvents,
+      hasInfoIcon: Boolean(staticEl.querySelector("svg")),
+      noteHidden: note.hidden,
+      noteDisplay: getComputedStyle(note).display,
+      capText: (q(shadow, "clip-quality-cap-text").textContent || "").trim(),
+      switchHidden: switchBtn.hidden,
+      toggleHidden: toggle.hidden,
+      saveDisabled: save.disabled,
+      saveHidden: save.hidden,
+      statusText: (shadow.querySelector(".bs-clip-status") && shadow.querySelector(".bs-clip-err")
+        ? shadow.querySelector(".bs-clip-err").textContent
+        : (shadow.querySelector(".bs-clip-status") || { textContent: "" }).textContent) || "",
+      endErr: (shadow.querySelectorAll(".bs-inline-field-err")[1] || { textContent: "", hidden: true }).textContent || "",
+      endErrHidden: Boolean((shadow.querySelectorAll(".bs-inline-field-err")[1] || { hidden: true }).hidden),
+      inputA: (shadow.getElementById("bs-clip-start") || { value: "" }).value,
+      inputB: (shadow.getElementById("bs-clip-end") || { value: "" }).value
+    };
   };
 
   window.__cap = {
     setLanguageMode, makeCtrl, mount, q, grantOf, track, maxPairIntersection, maxTextIntersect,
-    kidGeom, pairActions, player,
+    kidGeom, pairActions, capSnap, player,
     grantGuest: grantOf([80, 64, 32, 16], [track(32, 852, 480, "480P")]),
     grantTrue480: grantOf([32, 16], [track(32, 852, 480, "480P")]),
     grantSingleCap: grantOf([80, 64, 32], [track(32, 852, 480, "480P")]),
@@ -336,29 +381,30 @@ const INSTALL = `(async () => {
   return true;
 })()`
 
-describe("Scheme B: public Quick Save 480P cap note", () => {
-  it("covers true-480 static badge, capped busy/invalid, recorder click, no-recorder copy, viewport four-state, and fullscreen micro", async () => {
-    const chromePath = findChromeBinary()
-    if (!chromePath) throw new Error("Chrome binary required for E2E regression test")
+let pageHtml = ""
+let chromePath = ""
 
-    const bundleResult = await esbuild.build({
-      stdin: {
-        contents: `
-          import { ClipBarController } from "./src/ui/clip-bar/clip-controller";
-          import { OVERLAY_SHADOW_CSS } from "./src/content/player/overlay-styles";
-          import { setLanguageMode } from "./src/shared/i18n";
-          window.__BiliShotTest = { ClipBarController, OVERLAY_SHADOW_CSS, setLanguageMode };
-        `,
-        resolveDir: ROOT,
-        loader: "ts"
-      },
-      bundle: true,
-      write: false,
-      format: "iife",
-      target: "chrome111"
-    })
-    const harnessJs = bundleResult.outputFiles[0].text
-    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+beforeAll(async () => {
+  chromePath = findChromeBinary() || ""
+  if (!chromePath) throw new Error("Chrome binary required for E2E regression test")
+  const bundleResult = await esbuild.build({
+    stdin: {
+      contents: `
+        import { ClipBarController } from "./src/ui/clip-bar/clip-controller";
+        import { OVERLAY_SHADOW_CSS } from "./src/content/player/overlay-styles";
+        import { setLanguageMode } from "./src/shared/i18n";
+        window.__BiliShotTest = { ClipBarController, OVERLAY_SHADOW_CSS, setLanguageMode };
+      `,
+      resolveDir: ROOT,
+      loader: "ts"
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    target: "chrome111"
+  })
+  const harnessJs = bundleResult.outputFiles[0].text
+  pageHtml = `<!doctype html><html><head><meta charset="utf-8"><style>
       body { margin: 0; }
       #bilibili-player { position: relative; width: 100%; height: 480px; background: #111; }
       video { width: 100%; height: 100%; }
@@ -367,513 +413,725 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       <div class="bpx-player-container" id="bilibili-player"><video id="v"></video></div>
       <script>${harnessJs}</script>
     </body></html>`
-    const server = createServer((_req, res) => {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
-      res.end(html)
+})
+
+async function withPage<T>(
+  fn: (
+    evalInPage: <R>(expr: string) => Promise<R>,
+    sendCdp: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>
+  ) => Promise<T>
+): Promise<T> {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+    res.end(pageHtml)
+  })
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+  const addr = server.address() as { port: number }
+  try {
+    return await runChromeHarness(chromePath, `http://127.0.0.1:${addr.port}/video/BV1ezkhzKECA/`, fn)
+  } finally {
+    server.close()
+  }
+}
+
+function sessionTools(
+  evalInPage: <R>(expr: string) => Promise<R>,
+  sendCdp: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>
+) {
+  const waitFlag = async (expr: string, want: boolean, ms = 4000) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      if ((await evalInPage<boolean>(expr)) === want) return
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    throw new Error("timeout waiting for " + expr + " === " + want)
+  }
+  const setViewport = async (w: number, h = 800) => {
+    await sendCdp("Emulation.setDeviceMetricsOverride", {
+      width: w,
+      height: h,
+      deviceScaleFactor: 1,
+      mobile: false
     })
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
-    const addr = server.address() as { port: number }
+    await evalInPage(
+      `(async () => { window.dispatchEvent(new Event("resize")); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`
+    )
+  }
+  const mouseAt = async (x: number, y: number, clickCount = 1) => {
+    await sendCdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y })
+    await sendCdp("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount,
+      buttons: 1
+    })
+    await sendCdp("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount
+    })
+  }
+  const clickRole = async (role: string) => {
+    const box = await evalInPage<{ ok: boolean; x: number; y: number }>(
+      `(() => {
+        const host = document.getElementById("bilishot-overlay-host");
+        const el = host && host.shadowRoot && host.shadowRoot.querySelector('[data-role="${role}"]');
+        if (!el) return { ok: false, x: 0, y: 0 };
+        const r = el.getBoundingClientRect();
+        return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`
+    )
+    if (!box.ok) throw new Error("missing role " + role)
+    await mouseAt(box.x, box.y, 1)
+  }
+  const key = async (params: Record<string, unknown>) => {
+    await sendCdp("Input.dispatchKeyEvent", params)
+  }
+  const typeInput = async (id: string, text: string) => {
+    const box = await evalInPage<{ x: number; y: number }>(
+      `(() => {
+        const el = document.getElementById("bilishot-overlay-host").shadowRoot.getElementById("${id}");
+        el.focus();
+        const r = el.getBoundingClientRect();
+        return { x: r.x + Math.min(12, r.width / 2), y: r.y + r.height / 2 };
+      })()`
+    )
+    for (const count of [1, 2, 3]) await mouseAt(box.x, box.y, count)
+    await key({
+      type: "keyDown",
+      key: "a",
+      code: "KeyA",
+      modifiers: 4,
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65
+    })
+    await key({
+      type: "keyUp",
+      key: "a",
+      code: "KeyA",
+      modifiers: 4,
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65
+    })
+    await key({
+      type: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8
+    })
+    await key({
+      type: "keyUp",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8
+    })
+    const emptied = await evalInPage<string>(
+      `document.getElementById("bilishot-overlay-host").shadowRoot.getElementById("${id}").value`
+    )
+    if (emptied !== "") {
+      for (let i = 0; i < emptied.length + 4; i++) {
+        await key({
+          type: "keyDown",
+          key: "Backspace",
+          code: "Backspace",
+          windowsVirtualKeyCode: 8,
+          nativeVirtualKeyCode: 8
+        })
+        await key({
+          type: "keyUp",
+          key: "Backspace",
+          code: "Backspace",
+          windowsVirtualKeyCode: 8,
+          nativeVirtualKeyCode: 8
+        })
+      }
+    }
+    const cleared = await evalInPage<string>(
+      `document.getElementById("bilishot-overlay-host").shadowRoot.getElementById("${id}").value`
+    )
+    if (cleared !== "") throw new Error("failed to clear #" + id + " got " + JSON.stringify(cleared))
+    await sendCdp("Input.insertText", { text })
+    await key({
+      type: "keyDown",
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13
+    })
+    await key({
+      type: "keyUp",
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13
+    })
+  }
+  return { waitFlag, setViewport, clickRole, mouseAt, typeInput }
+}
 
-    try {
-      const results = await runChromeHarness(
-        chromePath,
-        `http://127.0.0.1:${addr.port}/video/BV1ezkhzKECA/`,
-        async (evalInPage, sendCdp) => {
-          const setViewport = async (w: number, h = 800) => {
-            await sendCdp("Emulation.setDeviceMetricsOverride", {
-              width: w,
-              height: h,
-              deviceScaleFactor: 1,
-              mobile: false
-            })
-            await evalInPage(
-              `(async () => { window.dispatchEvent(new Event("resize")); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`
-            )
-          }
-          const clickRole = async (role: string) => {
-            const box = await evalInPage<{ ok: boolean; x: number; y: number }>(
-              `(() => {
-                const host = document.getElementById("bilishot-overlay-host");
-                const el = host && host.shadowRoot && host.shadowRoot.querySelector('[data-role="${role}"]');
-                if (!el) return { ok: false, x: 0, y: 0 };
-                const r = el.getBoundingClientRect();
-                return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
-              })()`
-            )
-            if (!box.ok) throw new Error("missing role " + role)
-            await sendCdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y })
-            await sendCdp("Input.dispatchMouseEvent", {
-              type: "mousePressed",
-              x: box.x,
-              y: box.y,
-              button: "left",
-              clickCount: 1
-            })
-            await sendCdp("Input.dispatchMouseEvent", {
-              type: "mouseReleased",
-              x: box.x,
-              y: box.y,
-              button: "left",
-              clickCount: 1
-            })
-          }
+describe("Scheme B: public Quick Save 480P cap note", () => {
+  it("covers true-480 static badge, capped multi-tier, recorder click, no-recorder compact ZH, and viewport four-state geometry", async () => {
+    const results = await withPage(async (evalInPage, sendCdp) => {
+      const { waitFlag, setViewport, clickRole } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await setViewport(760)
 
-          await evalInPage(INSTALL)
-          await setViewport(760)
+      const guestSnap = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        C.setLanguageMode("en");
+        const a = C.mount("light");
+        window.__live = a;
+        const ctrl = C.makeCtrl(a.shadow, C.grantGuest, true, false);
+        window.__ctrl = ctrl;
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return C.capSnap(a.shadow);
+      })()`)
+      await clickRole("clip-quality-cap-switch")
+      const engineAfterSwitch = await evalInPage<string>(`window.__ctrl.getPreferredEngine()`)
+      await clickRole("clip-toggle-engine-btn")
+      const engineAfterBack = await evalInPage<string>(`window.__ctrl.getPreferredEngine()`)
+      await evalInPage(`window.__ctrl.destroy(); window.__live.host.remove();`)
 
-          const guestSnap = await evalInPage<any>(`(async () => {
+      const true480Only = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        const b = C.mount("light");
+        const ctrl = C.makeCtrl(b.shadow, C.grantTrue480, true, false);
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const snap = C.capSnap(b.shadow);
+        window.__true480 = { ctrl, ...b, staticEl: C.q(b.shadow, "clip-quality-cap-static") };
+        return snap;
+      })()`)
+      const staticBox = await evalInPage<{ x: number; y: number }>(
+        `(() => { const r = window.__true480.staticEl.getBoundingClientRect(); return { x: r.x + r.width/2, y: r.y + r.height/2 }; })()`
+      )
+      await sessionTools(evalInPage, sendCdp).mouseAt(staticBox.x, staticBox.y, 1)
+      const true480AfterClick = await evalInPage<any>(`({
+        ...window.__cap.capSnap(window.__true480.shadow),
+        activeIsStatic: window.__true480.shadow.activeElement === window.__true480.staticEl
+      })`)
+      await evalInPage(`window.__true480.ctrl.destroy(); window.__true480.host.remove();`)
+
+      const singleCap = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        const m = C.mount("light");
+        const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const out = C.capSnap(m.shadow);
+        ctrl.destroy(); m.host.remove();
+        return out;
+      })()`)
+
+      const multiTier = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        const c = C.mount("light");
+        const ctrl = C.makeCtrl(c.shadow, C.grantMultiCap, true, false);
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sel = C.q(c.shadow, "clip-quality-select");
+        const out = {
+          selectHidden: sel.hidden,
+          options: Array.from(sel.options).map((o) => o.value + ":" + o.textContent),
+          capText: C.q(c.shadow, "clip-quality-cap-note").textContent
+        };
+        ctrl.destroy(); c.host.remove();
+        return out;
+      })()`)
+
+      const noRecorder = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        const orig = MediaRecorder.isTypeSupported.bind(MediaRecorder);
+        MediaRecorder.isTypeSupported = () => false;
+        C.setLanguageMode("en");
+        const nr = C.mount("light");
+        const ctrl = C.makeCtrl(nr.shadow, C.grantGuest, true, false);
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const outEn = C.capSnap(nr.shadow);
+        C.setLanguageMode("zh");
+        ctrl.refreshLocale();
+        const outZh = C.capSnap(nr.shadow);
+        MediaRecorder.isTypeSupported = orig;
+        ctrl.destroy(); nr.host.remove();
+        C.setLanguageMode("en");
+        return { outEn, outZh };
+      })()`)
+
+      const fourState = async (width: number, lang: string, theme: string, noRec = false) => {
+        await setViewport(width, 800)
+        await evalInPage(
+          `(async () => {
             const C = window.__cap;
-            C.setLanguageMode("en");
-            const a = C.mount("light");
-            window.__live = a;
-            const ctrl = C.makeCtrl(a.shadow, C.grantGuest, true, false);
-            window.__ctrl = ctrl;
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            return {
-              selectHidden: C.q(a.shadow, "clip-quality-select").hidden,
-              labelHidden: C.q(a.shadow, "clip-quality-cap-label").hidden,
-              labelText: C.q(a.shadow, "clip-quality-cap-label").textContent,
-              capHidden: C.q(a.shadow, "clip-quality-cap-note").hidden
-            };
-          })()`)
-          await clickRole("clip-quality-cap-switch")
-          const engineAfterSwitch = await evalInPage<string>(`window.__ctrl.getPreferredEngine()`)
-          await clickRole("clip-toggle-engine-btn")
-          const engineAfterBack = await evalInPage<string>(`window.__ctrl.getPreferredEngine()`)
-          await evalInPage(`window.__ctrl.destroy(); window.__live.host.remove();`)
-
-          const true480Only = await evalInPage<any>(`(async () => {
-            const C = window.__cap;
-            const b = C.mount("light");
-            const ctrl = C.makeCtrl(b.shadow, C.grantTrue480, true, false);
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            const staticEl = C.q(b.shadow, "clip-quality-cap-static");
-            const labelBtn = C.q(b.shadow, "clip-quality-cap-label");
-            const out = {
-              capHidden: C.q(b.shadow, "clip-quality-cap-note").hidden,
-              selectHidden: C.q(b.shadow, "clip-quality-select").hidden,
-              labelHidden: labelBtn.hidden,
-              staticHidden: staticEl.hidden,
-              staticTag: staticEl.tagName,
-              staticText: staticEl.textContent.trim(),
-              staticAria: staticEl.getAttribute("aria-label") || "",
-              staticTab: staticEl.tabIndex,
-              hasInfoIcon: Boolean(staticEl.querySelector("svg")),
-              staticLooksLikeButton: staticEl.tagName === "BUTTON"
-            };
-            window.__true480 = { ctrl, ...b, staticEl };
-            return out;
-          })()`)
-          const staticBox = await evalInPage<{ x: number; y: number }>(
-            `(() => { const r = window.__true480.staticEl.getBoundingClientRect(); return { x: r.x + r.width/2, y: r.y + r.height/2 }; })()`
-          )
-          await sendCdp("Input.dispatchMouseEvent", {
-            type: "mousePressed",
-            x: staticBox.x,
-            y: staticBox.y,
-            button: "left",
-            clickCount: 1
-          })
-          await sendCdp("Input.dispatchMouseEvent", {
-            type: "mouseReleased",
-            x: staticBox.x,
-            y: staticBox.y,
-            button: "left",
-            clickCount: 1
-          })
-          const true480AfterClick = await evalInPage<any>(`({
-            capHidden: window.__true480.shadow.querySelector('[data-role="clip-quality-cap-note"]').hidden,
-            activeIsStatic: window.__true480.shadow.activeElement === window.__true480.staticEl
-          })`)
-          await evalInPage(`window.__true480.ctrl.destroy(); window.__true480.host.remove();`)
-
-          const singleCap = await evalInPage<any>(`(async () => {
-            const C = window.__cap;
-            const m = C.mount("light");
-            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            const out = {
-              selectHidden: C.q(m.shadow, "clip-quality-select").hidden,
-              labelHidden: C.q(m.shadow, "clip-quality-cap-label").hidden,
-              labelText: C.q(m.shadow, "clip-quality-cap-label").textContent.trim(),
-              capText: C.q(m.shadow, "clip-quality-cap-note").textContent
-            };
-            ctrl.destroy(); m.host.remove();
-            return out;
-          })()`)
-
-          const multiTier = await evalInPage<any>(`(async () => {
-            const C = window.__cap;
-            const c = C.mount("light");
-            const ctrl = C.makeCtrl(c.shadow, C.grantMultiCap, true, false);
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            const sel = C.q(c.shadow, "clip-quality-select");
-            const out = {
-              selectHidden: sel.hidden,
-              options: Array.from(sel.options).map((o) => o.value + ":" + o.textContent),
-              capText: C.q(c.shadow, "clip-quality-cap-note").textContent
-            };
-            ctrl.destroy(); c.host.remove();
-            return out;
-          })()`)
-
-          const noRecorder = await evalInPage<any>(`(async () => {
-            const C = window.__cap;
-            const orig = MediaRecorder.isTypeSupported.bind(MediaRecorder);
-            MediaRecorder.isTypeSupported = () => false;
-            const nr = C.mount("light");
-            const ctrl = C.makeCtrl(nr.shadow, C.grantGuest, true, false);
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            const outEn = {
-              switchHidden: C.q(nr.shadow, "clip-quality-cap-switch").hidden,
-              capText: C.q(nr.shadow, "clip-quality-cap-text").textContent,
-              labelAria: C.q(nr.shadow, "clip-quality-cap-label").getAttribute("aria-label") || ""
-            };
-            C.setLanguageMode("zh");
-            ctrl.refreshLocale();
-            const outZh = {
-              capText: C.q(nr.shadow, "clip-quality-cap-text").textContent,
-              compact: C.q(nr.shadow, "clip-quality-cap-note").classList.contains("is-compact")
-                ? C.q(nr.shadow, "clip-quality-cap-text").textContent
-                : null
-            };
-            MediaRecorder.isTypeSupported = orig;
-            ctrl.destroy(); nr.host.remove();
-            C.setLanguageMode("en");
-            return { outEn, outZh };
-          })()`)
-
-          const busyInvalid = await evalInPage<any>(`(async () => {
-            const C = window.__cap;
-            C.setLanguageMode("en");
-            const m = C.mount("light");
-            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, true);
-            ctrl.show();
-            await new Promise((r) => setTimeout(r, 40));
-            const before = {
-              tag: C.q(m.shadow, "clip-quality-cap-label").tagName,
-              hidden: C.q(m.shadow, "clip-quality-cap-label").hidden,
-              aria: C.q(m.shadow, "clip-quality-cap-label").getAttribute("aria-label") || "",
-              staticHidden: C.q(m.shadow, "clip-quality-cap-static").hidden
-            };
-            window.__busy = { ctrl, ...m };
-            return before;
-          })()`)
-          await clickRole("clip-export-btn")
-          const waitFlag = async (expr: string, want: boolean) => {
-            const deadline = Date.now() + 4000
-            while (Date.now() < deadline) {
-              if ((await evalInPage<boolean>(expr)) === want) return
-              await new Promise((r) => setTimeout(r, 20))
-            }
-            throw new Error("timeout waiting for " + expr + " === " + want)
-          }
-          await waitFlag("window.__busy.ctrl.isBusy()", true)
-          const duringExport = await evalInPage<any>(`(() => {
-            const C = window.__cap;
-            const m = window.__busy;
-            const label = C.q(m.shadow, "clip-quality-cap-label");
-            const staticEl = C.q(m.shadow, "clip-quality-cap-static");
-            return {
-              busy: window.__busy.ctrl.isBusy(),
-              labelHidden: label.hidden,
-              aria: label.getAttribute("aria-label") || "",
-              staticHidden: staticEl.hidden,
-              tabIndex: label.tabIndex
-            };
-          })()`)
-          await evalInPage(`window.__finishDash && window.__finishDash()`)
-          await waitFlag("window.__busy.ctrl.isBusy()", false)
-          const afterExport = await evalInPage<any>(`(() => {
-            const C = window.__cap;
-            const label = C.q(window.__busy.shadow, "clip-quality-cap-label");
-            return { aria: label.getAttribute("aria-label") || "", hidden: label.hidden };
-          })()`)
-          await evalInPage(`window.__busy.shadow.getElementById("bs-clip-end").focus()`)
-          await sendCdp("Input.dispatchKeyEvent", {
-            type: "keyDown",
-            key: "a",
-            code: "KeyA",
-            modifiers: 2,
-            windowsVirtualKeyCode: 65
-          })
-          await sendCdp("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: "a",
-            code: "KeyA",
-            modifiers: 2,
-            windowsVirtualKeyCode: 65
-          })
-          await sendCdp("Input.insertText", { text: "00:10" })
-          await sendCdp("Input.dispatchKeyEvent", {
-            type: "keyDown",
-            key: "Enter",
-            code: "Enter",
-            windowsVirtualKeyCode: 13
-          })
-          await sendCdp("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: "Enter",
-            code: "Enter",
-            windowsVirtualKeyCode: 13
-          })
-          const invalidRange = await evalInPage<any>(`(() => {
-            const C = window.__cap;
-            const label = C.q(window.__busy.shadow, "clip-quality-cap-label");
-            const staticEl = C.q(window.__busy.shadow, "clip-quality-cap-static");
-            const out = {
-              aria: label.getAttribute("aria-label") || "",
-              labelHidden: label.hidden,
-              staticHidden: staticEl.hidden,
-              tabIndex: label.tabIndex
-            };
-            window.__busy.ctrl.destroy();
-            window.__busy.host.remove();
-            return out;
-          })()`)
-
-          const fourState = async (width: number, lang: string, theme: string) => {
-            await setViewport(width, 800)
-            await evalInPage(
-              `(async () => {
-                const C = window.__cap;
-                C.setLanguageMode("${lang}");
-                const m = C.mount("${theme}");
-                const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
-                ctrl.show();
-                await new Promise((r) => setTimeout(r, 40));
-                window.__four = { ctrl, ...m };
-              })()`
-            )
-            await clickRole("clip-end-minus")
-            await waitFlag(
-              'document.getElementById("bilishot-overlay-host").shadowRoot.querySelector(\'[data-role="clip-frame-preview-pill"]\').hidden === false',
-              true
-            )
-            const out = await evalInPage<any>(
-              `(() => {
-                const C = window.__cap;
-                const m = window.__four;
-                const bar = m.shadow.querySelector(".bs-clip-bar");
-                const status = m.shadow.querySelector(".bs-clip-status");
-                const actions = m.shadow.querySelector(".bs-clip-actions");
-                const perm = C.q(m.shadow, "clip-perm-pre-notice");
-                const save = C.q(m.shadow, "clip-export-btn");
-                const preview = C.q(m.shadow, "clip-preview-btn");
-                const permCs = getComputedStyle(perm);
-                const pairs = C.pairActions(actions);
-                return {
-                  width: ${width},
-                  lang: "${lang}",
-                  innerWidth: window.innerWidth,
-                  classes: bar.className,
-                  barH: Math.round(bar.getBoundingClientRect().height),
-                  overflow: bar.scrollWidth > bar.clientWidth + 0.5,
-                  statusIntersect: C.maxPairIntersection(status),
-                  textIntersect: C.maxTextIntersect(status),
-                  statusKids: C.kidGeom(status),
-                  actionKids: C.kidGeom(actions),
-                  actionPair: pairs.maxPair,
-                  ctaGap: pairs.ctaGap,
-                  permVisible: Boolean(perm && !perm.hidden && permCs.display !== "none"),
-                  permText: (perm.textContent || "").replace(/\\s+/g, " ").trim(),
-                  permClipped: perm.scrollWidth > perm.clientWidth + 0.5,
-                  previewText: (preview.textContent || "").trim(),
-                  saveText: (save.textContent || "").trim(),
-                  pill: C.q(m.shadow, "clip-frame-preview-pill").hidden === false
-                };
-              })()`
-            )
-            await evalInPage(`window.__four.ctrl.destroy(); window.__four.host.remove();`)
-            return out
-          }
-
-          const default390 = await (async () => {
-            await setViewport(390, 800)
-            return evalInPage<any>(`(async () => {
-              const C = window.__cap;
-              C.setLanguageMode("en");
-              const m = C.mount("light");
-              const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
-              ctrl.show();
-              await new Promise((r) => setTimeout(r, 40));
-              window.dispatchEvent(new Event("resize"));
-              await new Promise((r) => requestAnimationFrame(() => r(null)));
-              const perm = C.q(m.shadow, "clip-perm-pre-notice");
-              const out = {
-                permVisible: !perm.hidden && getComputedStyle(perm).display !== "none",
-                permText: (perm.textContent || "").trim(),
-                innerWidth: window.innerWidth
-              };
-              ctrl.destroy(); m.host.remove();
-              return out;
-            })()`)
-          })()
-
-          const four390en = await fourState(390, "en", "light")
-          const four520en = await fourState(520, "en", "light")
-          const four390zh = await fourState(390, "zh", "dark")
-          const four520zh = await fourState(520, "zh", "dark")
-          const four760en = await fourState(760, "en", "light")
-
-          await setViewport(930, 235)
-          await evalInPage(`(async () => {
-            const C = window.__cap;
-            C.setLanguageMode("en");
-            const player = C.player;
-            player.style.height = "235px";
-            const m = C.mount("light");
+            window.__restoreRec = MediaRecorder.isTypeSupported.bind(MediaRecorder);
+            if (${noRec ? "true" : "false"}) MediaRecorder.isTypeSupported = () => false;
+            C.setLanguageMode("${lang}");
+            const m = C.mount("${theme}");
             const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
             ctrl.show();
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            document.getElementById("enter-fs").addEventListener("click", () => {
-              void document.documentElement.requestFullscreen();
-            }, { once: true });
-            window.__micro = { ctrl, ...m };
-          })()`)
-          await sendCdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 12, y: 12 })
-          await sendCdp("Input.dispatchMouseEvent", {
-            type: "mousePressed",
-            x: 12,
-            y: 12,
-            button: "left",
-            clickCount: 1
-          })
-          await sendCdp("Input.dispatchMouseEvent", {
-            type: "mouseReleased",
-            x: 12,
-            y: 12,
-            button: "left",
-            clickCount: 1
-          })
-          const enteredFs = await evalInPage<boolean>("Boolean(document.fullscreenElement)")
-          if (!enteredFs) {
-            await evalInPage(`window.__cap.player.setAttribute("data-screen", "full")`)
-          }
-          const micro = await evalInPage<any>(`(async () => {
             window.dispatchEvent(new Event("resize"));
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__four = { ctrl, ...m };
+          })()`
+        )
+        await clickRole("clip-end-minus")
+        await waitFlag(
+          'document.getElementById("bilishot-overlay-host").shadowRoot.querySelector(\'[data-role="clip-frame-preview-pill"]\').hidden === false',
+          true
+        )
+        const out = await evalInPage<any>(
+          `(() => {
             const C = window.__cap;
-            const m = window.__micro;
+            const m = window.__four;
             const bar = m.shadow.querySelector(".bs-clip-bar");
-            const foot = m.shadow.querySelector(".bs-clip-foot");
+            const status = m.shadow.querySelector(".bs-clip-status");
+            const actions = m.shadow.querySelector(".bs-clip-actions");
             const perm = C.q(m.shadow, "clip-perm-pre-notice");
-            const preview = C.q(m.shadow, "clip-preview-btn");
             const save = C.q(m.shadow, "clip-export-btn");
-            const out = {
-              fullscreen: Boolean(document.fullscreenElement),
-              screenAttr: C.player.getAttribute("data-screen"),
+            const preview = C.q(m.shadow, "clip-preview-btn");
+            const pairs = C.pairActions(actions);
+            const snap = C.capSnap(m.shadow);
+            return {
+              width: ${width},
+              lang: "${lang}",
+              innerWidth: window.innerWidth,
               classes: bar.className,
-              height: Math.round(bar.getBoundingClientRect().height),
-              footDisplay: getComputedStyle(foot).display,
-              permDisplay: getComputedStyle(perm).display,
+              barH: Math.round(bar.getBoundingClientRect().height * 100) / 100,
+              overflow: bar.scrollWidth > bar.clientWidth + 0.5,
+              statusIntersect: C.maxPairIntersection(status),
+              textIntersect: C.maxTextIntersect(status),
+              statusKids: C.kidGeom(status),
+              actionKids: C.kidGeom(actions),
+              actionPair: pairs.maxPair,
+              ctaGap: pairs.ctaGap,
+              sameRow: pairs.sameRow,
+              previewVisible: pairs.previewVisible,
+              loopVisible: pairs.loopVisible,
+              permVisible: pairs.permVisible,
+              saveVisible: pairs.saveVisible,
+              permText: (perm.textContent || "").replace(/\\s+/g, " ").trim(),
+              permClipped: perm.scrollWidth > perm.clientWidth + 0.5,
               previewText: (preview.textContent || "").trim(),
-              saveText: (save.textContent || "").trim()
+              saveText: (save.textContent || "").trim(),
+              pill: C.q(m.shadow, "clip-frame-preview-pill").hidden === false,
+              capText: snap.capText,
+              switchHidden: snap.switchHidden,
+              toggleHidden: snap.toggleHidden
             };
-            if (document.fullscreenElement) await document.exitFullscreen();
-            m.ctrl.destroy(); m.host.remove();
-            return out;
-          })()`)
-
-          return {
-            guestSnap: { ...guestSnap, engineAfterSwitch, engineAfterBack },
-            true480Only,
-            true480AfterClick,
-            singleCap,
-            multiTier,
-            noRecorder,
-            busyInvalid,
-            duringExport,
-            afterExport,
-            invalidRange,
-            default390,
-            four390en,
-            four520en,
-            four390zh,
-            four520zh,
-            four760en,
-            micro
-          }
-        }
-      )
-
-      expect(results.guestSnap.selectHidden).toBe(true)
-      expect(results.guestSnap.labelHidden).toBe(false)
-      expect(results.guestSnap.engineAfterSwitch).toBe("recorder")
-      expect(results.guestSnap.engineAfterBack).toBe("dash")
-
-      expect(results.true480Only.capHidden).toBe(true)
-      expect(results.true480Only.staticHidden).toBe(false)
-      expect(results.true480Only.staticTag).toBe("SPAN")
-      expect(results.true480Only.hasInfoIcon).toBe(false)
-      expect(results.true480Only.staticAria).toBe("Video max quality: 480P")
-      expect(results.true480AfterClick.capHidden).toBe(true)
-      expect(results.true480AfterClick.activeIsStatic).toBe(false)
-
-      expect(results.singleCap.selectHidden).toBe(true)
-      expect(results.singleCap.labelHidden).toBe(false)
-      expect(results.singleCap.labelText).toContain("480P")
-      expect(results.singleCap.capText).toContain("480P")
-
-      expect(results.multiTier.selectHidden).toBe(false)
-      expect(results.multiTier.options).toEqual(["64:720P", "32:480P"])
-      expect(results.multiTier.capText).toContain("720P")
-      expect(results.multiTier.capText).toContain("1080P")
-
-      expect(results.noRecorder.outEn.switchHidden).toBe(true)
-      expect(results.noRecorder.outEn.capText).not.toMatch(/Record while playing|边播边录|switch player/i)
-      expect(results.noRecorder.outEn.labelAria).not.toMatch(/record while playing|边播边录/i)
-      expect(results.noRecorder.outZh.capText).not.toMatch(/边播边录/)
-
-      expect(results.duringExport.busy).toBe(true)
-      expect(results.duringExport.labelHidden).toBe(false)
-      expect(results.duringExport.staticHidden).toBe(true)
-      expect(results.duringExport.aria).not.toMatch(/Video max quality/)
-      expect(results.duringExport.aria).toMatch(/Quick Save caps at 480P/)
-      expect(results.afterExport.aria).toMatch(/Quick Save caps at 480P|record while playing/i)
-      expect(results.invalidRange.labelHidden).toBe(false)
-      expect(results.invalidRange.staticHidden).toBe(true)
-      expect(results.invalidRange.aria).not.toMatch(/Video max quality/)
-      expect(results.invalidRange.aria).toMatch(/Quick Save caps at 480P/)
-
-      expect(results.default390.innerWidth).toBe(390)
-      expect(results.default390.permVisible).toBe(true)
-      expect(results.default390.permText).toMatch(/permission|授权/)
-
-      expect(results.four760en.innerWidth).toBe(760)
-      expect(results.four760en.barH).toBeLessThanOrEqual(228)
-      expect(results.four760en.ctaGap).toBeGreaterThanOrEqual(8)
-      expect(results.four760en.pill).toBe(true)
-
-      for (const row of [results.four390en, results.four520en, results.four390zh, results.four520zh, results.four760en]) {
-        expect(row.overflow, `${row.width}-${row.lang} overflow`).toBe(false)
-        expect(row.statusIntersect, `${row.width}-${row.lang} intersect`).toBe(0)
-        expect(row.textIntersect, `${row.width}-${row.lang} text`).toBe(0)
-        expect(row.actionPair, `${row.width}-${row.lang} actions`).toBe(0)
-        expect(row.permVisible, `${row.width}-${row.lang} perm`).toBe(true)
-        expect(row.permClipped, `${row.width}-${row.lang} perm clip`).toBe(false)
-        expect(row.previewText.length).toBeGreaterThan(0)
-        expect(row.saveText.length).toBeGreaterThan(0)
-        for (const kid of [...row.statusKids, ...row.actionKids]) {
-          expect(kid.clipped, `${row.width}-${row.lang} ${kid.role}`).toBe(false)
-          expect(kid.overflowRight, `${row.width}-${row.lang} ${kid.role}`).toBeLessThanOrEqual(0.5)
-        }
+          })()`
+        )
+        await evalInPage(
+          `MediaRecorder.isTypeSupported = window.__restoreRec; window.__four.ctrl.destroy(); window.__four.host.remove();`
+        )
+        return out
       }
 
-      expect(results.micro.fullscreen || results.micro.screenAttr === "full").toBe(true)
-      expect(results.micro.classes).toContain("bs-clip-micro")
-      expect(results.micro.height).toBeLessThanOrEqual(56)
-      expect(results.micro.footDisplay).toBe("none")
-      expect(results.micro.permDisplay).toBe("none")
-      expect(results.micro.previewText).toMatch(/Preview|试看/)
-      expect(results.micro.saveText).toMatch(/Save clip|保存片段/)
-    } finally {
-      server.close()
+      const default390 = await (async () => {
+        await setViewport(390, 800)
+        return evalInPage<any>(`(async () => {
+          const C = window.__cap;
+          C.setLanguageMode("en");
+          const m = C.mount("light");
+          const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
+          ctrl.show();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          window.dispatchEvent(new Event("resize"));
+          await new Promise((r) => requestAnimationFrame(() => r(null)));
+          const perm = C.q(m.shadow, "clip-perm-pre-notice");
+          const cs = getComputedStyle(perm);
+          const r = perm.getBoundingClientRect();
+          const out = {
+            permVisible: !perm.hidden && cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0,
+            permText: (perm.textContent || "").trim(),
+            innerWidth: window.innerWidth
+          };
+          ctrl.destroy(); m.host.remove();
+          return out;
+        })()`)
+      })()
+
+      const four390en = await fourState(390, "en", "light")
+      const four520en = await fourState(520, "en", "light")
+      const four390zh = await fourState(390, "zh", "dark")
+      const four520zh = await fourState(520, "zh", "dark")
+      const four760en = await fourState(760, "en", "light")
+      const four390zhNoRec = await fourState(390, "zh", "dark", true)
+
+      return {
+        guestSnap: { ...guestSnap, engineAfterSwitch, engineAfterBack },
+        true480Only,
+        true480AfterClick,
+        singleCap,
+        multiTier,
+        noRecorder,
+        default390,
+        four390en,
+        four520en,
+        four390zh,
+        four520zh,
+        four760en,
+        four390zhNoRec
+      }
+    })
+
+    expect(results.guestSnap.labelHidden).toBe(false)
+    expect(results.guestSnap.engineAfterSwitch).toBe("recorder")
+    expect(results.guestSnap.engineAfterBack).toBe("dash")
+
+    expect(results.true480Only.noteHidden).toBe(true)
+    expect(results.true480Only.staticHidden).toBe(false)
+    expect(results.true480Only.staticTag).toBe("SPAN")
+    expect(results.true480Only.hasInfoIcon).toBe(false)
+    expect(results.true480Only.staticAria).toBe("Video max quality: 480P")
+    expect(results.true480Only.staticTitle).toBe("Video max quality: 480P")
+    expect(results.true480Only.staticTab).toBe(-1)
+    expect(results.true480Only.staticPointer).toBe("none")
+    expect(results.true480AfterClick.noteHidden).toBe(true)
+    expect(results.true480AfterClick.activeIsStatic).toBe(false)
+
+    expect(results.singleCap.labelHidden).toBe(false)
+    expect(results.singleCap.labelText).toContain("480P")
+    expect(results.singleCap.capText).toContain("480P")
+
+    expect(results.multiTier.selectHidden).toBe(false)
+    expect(results.multiTier.options).toEqual(["64:720P", "32:480P"])
+    expect(results.multiTier.capText).toContain("720P")
+    expect(results.multiTier.capText).toContain("1080P")
+
+    expect(results.noRecorder.outEn.switchHidden).toBe(true)
+    expect(results.noRecorder.outEn.capText).not.toMatch(/Record while playing|边播边录|switch player/i)
+    expect(results.noRecorder.outEn.labelAria).not.toMatch(/record while playing|边播边录/i)
+    expect(results.noRecorder.outZh.capText).not.toMatch(/边播边录/)
+
+    expect(results.default390.innerWidth).toBe(390)
+    expect(results.default390.permVisible).toBe(true)
+    expect(results.default390.permText).toMatch(/permission|授权/)
+
+    expect(results.four760en.innerWidth).toBe(760)
+    expect(results.four760en.barH).toBeLessThanOrEqual(228)
+    expect(results.four760en.sameRow).toBe(true)
+    expect(results.four760en.ctaGap).toBeGreaterThanOrEqual(8)
+    expect(results.four760en.pill).toBe(true)
+
+    for (const row of [
+      results.four390en,
+      results.four520en,
+      results.four390zh,
+      results.four520zh,
+      results.four760en
+    ]) {
+      expect(row.innerWidth, `${row.width}-${row.lang} innerWidth`).toBe(row.width)
+      expect(row.overflow, `${row.width}-${row.lang} overflow`).toBe(false)
+      expect(row.statusIntersect, `${row.width}-${row.lang} intersect`).toBe(0)
+      expect(row.textIntersect, `${row.width}-${row.lang} text`).toBe(0)
+      expect(row.actionPair, `${row.width}-${row.lang} actions`).toBe(0)
+      expect(row.permVisible, `${row.width}-${row.lang} perm`).toBe(true)
+      expect(row.previewVisible).toBe(true)
+      expect(row.loopVisible).toBe(true)
+      expect(row.saveVisible).toBe(true)
+      expect(row.permClipped, `${row.width}-${row.lang} perm clip`).toBe(false)
+      expect(row.previewText.length).toBeGreaterThan(0)
+      expect(row.saveText.length).toBeGreaterThan(0)
+      for (const kid of [...row.statusKids, ...row.actionKids]) {
+        expect(kid.clipped, `${row.width}-${row.lang} ${kid.role}`).toBe(false)
+        expect(kid.overflowRight, `${row.width}-${row.lang} ${kid.role}`).toBeLessThanOrEqual(0.5)
+      }
+    }
+
+    expect(results.four390zhNoRec.innerWidth).toBe(390)
+    expect(results.four390zhNoRec.capText).toBe("公开最高 480P")
+    expect(results.four390zhNoRec.capText.endsWith("·")).toBe(false)
+    expect(results.four390zhNoRec.switchHidden).toBe(true)
+    expect(results.four390zhNoRec.toggleHidden).toBe(true)
+  }, 90_000)
+
+  it("keeps public cap badge during busy export and restores row 4 after (en+zh)", async () => {
+    const results = await withPage(async (evalInPage, sendCdp) => {
+      const { waitFlag, setViewport, clickRole } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await setViewport(760)
+      const runLocale = async (lang: "en" | "zh") => {
+        await evalInPage(
+          `(async () => {
+            const C = window.__cap;
+            C.setLanguageMode("${lang}");
+            const m = C.mount("light");
+            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, true);
+            ctrl.show();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__busy = { ctrl, ...m };
+          })()`
+        )
+        const before = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
+        await clickRole("clip-export-btn")
+        await waitFlag("window.__busy.ctrl.isBusy()", true)
+        const during = await evalInPage<any>(
+          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
+        )
+        await evalInPage(`window.__finishDash && window.__finishDash()`)
+        await waitFlag("window.__busy.ctrl.isBusy()", false)
+        const after = await evalInPage<any>(
+          `({ busy: window.__busy.ctrl.isBusy(), ...window.__cap.capSnap(window.__busy.shadow) })`
+        )
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return { before, during, after }
+      }
+      return { en: await runLocale("en"), zh: await runLocale("zh") }
+    })
+    for (const [lang, pack] of Object.entries(results) as Array<
+      ["en" | "zh", (typeof results)["en"]]
+    >) {
+      expect(pack.during.busy, lang).toBe(true)
+      expect(pack.during.noteHidden, lang).toBe(true)
+      expect(pack.during.labelHidden, lang).toBe(false)
+      expect(pack.during.staticHidden, lang).toBe(true)
+      expect(pack.during.labelAria, lang).not.toMatch(/Video max quality|当前视频最高清晰度/)
+      expect(pack.during.labelAria, lang).toMatch(/Quick Save caps at 480P|公开快存最高仅支持 480P/)
+      expect(pack.after.busy, lang).toBe(false)
+      expect(pack.after.noteHidden, lang).toBe(false)
+      expect(pack.after.noteDisplay, lang).not.toBe("none")
+      expect(pack.after.switchHidden, lang).toBe(false)
+      expect(pack.after.saveDisabled, lang).toBe(false)
+      expect(pack.after.saveHidden, lang).toBe(false)
+      expect(pack.after.labelAria, lang).toMatch(/record while playing|边播边录/)
+      expect(pack.before.labelHidden).toBe(false)
     }
   }, 60_000)
+
+  it("keeps public cap badge on B < A range error (en+zh)", async () => {
+    const results = await withPage(async (evalInPage, sendCdp) => {
+      const { setViewport, typeInput } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await setViewport(760)
+      const runLocale = async (lang: "en" | "zh") => {
+        await evalInPage(
+          `(async () => {
+            const C = window.__cap;
+            C.setLanguageMode("${lang}");
+            const m = C.mount("light");
+            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
+            ctrl.show();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__busy = { ctrl, ...m };
+          })()`
+        )
+        await typeInput("bs-clip-start", "00:50")
+        await typeInput("bs-clip-end", "00:10")
+        const snap = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return snap
+      }
+      return { en: await runLocale("en"), zh: await runLocale("zh") }
+    })
+    expect(results.en.inputA).toBe("00:50")
+    expect(results.en.inputB).toBe("00:10")
+    expect(results.en.statusText).toBe("End time must be after start time.")
+    expect(results.en.saveDisabled).toBe(true)
+    expect(results.en.noteHidden).toBe(true)
+    expect(results.en.labelHidden).toBe(false)
+    expect(results.en.labelText).toContain("480P")
+    expect(results.en.labelAria).toMatch(/Quick Save caps at 480P/)
+    expect(results.en.labelAria).not.toMatch(/Video max quality/)
+    expect(results.zh.inputA).toBe("00:50")
+    expect(results.zh.inputB).toBe("00:10")
+    expect(results.zh.statusText).toBe("结束要晚于开始")
+    expect(results.zh.saveDisabled).toBe(true)
+    expect(results.zh.noteHidden).toBe(true)
+    expect(results.zh.labelHidden).toBe(false)
+    expect(results.zh.labelAria).toMatch(/公开快存最高仅支持 480P/)
+    expect(results.zh.labelAria).not.toMatch(/当前视频最高清晰度/)
+  }, 60_000)
+
+  it("keeps public cap badge on illegal time string (en+zh)", async () => {
+    const results = await withPage(async (evalInPage, sendCdp) => {
+      const { setViewport, typeInput } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await setViewport(760)
+      const runLocale = async (lang: "en" | "zh") => {
+        await evalInPage(
+          `(async () => {
+            const C = window.__cap;
+            C.setLanguageMode("${lang}");
+            const m = C.mount("light");
+            const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false);
+            ctrl.show();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__busy = { ctrl, ...m };
+          })()`
+        )
+        await typeInput("bs-clip-end", "not-a-time")
+        const snap = await evalInPage<any>(`window.__cap.capSnap(window.__busy.shadow)`)
+        await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
+        return snap
+      }
+      return { en: await runLocale("en"), zh: await runLocale("zh") }
+    })
+    expect(results.en.inputB).toBe("not-a-time")
+    expect(results.en.endErrHidden).toBe(false)
+    expect(results.en.endErr).toBe("Enter valid time, e.g. 01:25")
+    expect(results.en.saveDisabled).toBe(true)
+    expect(results.en.labelHidden).toBe(false)
+    expect(results.en.labelAria).toMatch(/Quick Save caps at 480P/)
+    expect(results.en.labelAria).toMatch(/record while playing/)
+    expect(results.en.labelAria).not.toMatch(/Video max quality/)
+    expect(results.zh.inputB).toBe("not-a-time")
+    expect(results.zh.endErr).toBe("请填写视频以内的时间，如 01:25")
+    expect(results.zh.saveDisabled).toBe(true)
+    expect(results.zh.labelAria).toMatch(/公开快存最高仅支持 480P/)
+    expect(results.zh.labelAria).toMatch(/边播边录/)
+  }, 60_000)
+
+  it("enters .bs-clip-micro via real Fullscreen API", async () => {
+    const micro = await withPage(async (evalInPage, sendCdp) => {
+      const { mouseAt } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await sendCdp("Page.bringToFront")
+      await sendCdp("Emulation.clearDeviceMetricsOverride")
+      await evalInPage(`(async () => {
+        const C = window.__cap;
+        C.setLanguageMode("en");
+        const player = C.player;
+        const m = C.mount("light");
+        const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
+        ctrl.show();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__micro = { ctrl, ...m, player };
+        window.__fsSettled = null;
+        document.addEventListener("fullscreenchange", () => {
+          window.__fsChange = document.fullscreenElement && document.fullscreenElement.id;
+        }, { once: true });
+      })()`)
+      await mouseAt(12, 12, 1)
+      const fs = await evalInPage<any>(`(async () => {
+        const p = window.__micro.player;
+        try {
+          await p.requestFullscreen();
+          return { ok: true, el: document.fullscreenElement && document.fullscreenElement.id, change: window.__fsChange || null };
+        } catch (e) {
+          return { ok: false, err: String(e), el: document.fullscreenElement && document.fullscreenElement.id, enabled: document.fullscreenEnabled };
+        }
+      })()`)
+      if (!fs.ok || fs.el !== "bilibili-player") {
+        throw new Error("Fullscreen API did not enter player container: " + JSON.stringify(fs))
+      }
+      const wroteScreen = await evalInPage<string | null>(
+        `document.getElementById("bilibili-player").getAttribute("data-screen")`
+      )
+      if (wroteScreen) throw new Error("must not write data-screen during Fullscreen API path")
+      await sendCdp("Emulation.setDeviceMetricsOverride", {
+        width: 930,
+        height: 235,
+        deviceScaleFactor: 1,
+        mobile: false,
+        screenWidth: 930,
+        screenHeight: 235
+      })
+      await evalInPage(`(async () => {
+        window.dispatchEvent(new Event("resize"));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`)
+      const out = await evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        const m = window.__micro;
+        const bar = m.shadow.querySelector(".bs-clip-bar");
+        const foot = m.shadow.querySelector(".bs-clip-foot");
+        const perm = C.q(m.shadow, "clip-perm-pre-notice");
+        const preview = C.q(m.shadow, "clip-preview-btn");
+        const save = C.q(m.shadow, "clip-export-btn");
+        const note = C.q(m.shadow, "clip-quality-cap-note");
+        const pr = preview.getBoundingClientRect();
+        const sr = save.getBoundingClientRect();
+        const out = {
+          fullscreenEl: document.fullscreenElement && document.fullscreenElement.id,
+          screenAttr: m.player.getAttribute("data-screen"),
+          classes: bar.className,
+          height: Math.round(bar.getBoundingClientRect().height * 100) / 100,
+          footDisplay: getComputedStyle(foot).display,
+          permDisplay: getComputedStyle(perm).display,
+          noteHidden: note.hidden,
+          previewText: (preview.textContent || "").trim(),
+          saveText: (save.textContent || "").trim(),
+          previewClipped: preview.scrollWidth > preview.clientWidth + 0.5,
+          saveClipped: save.scrollWidth > save.clientWidth + 0.5,
+          overlap: Math.max(0, Math.min(pr.right, sr.right) - Math.max(pr.left, sr.left)) *
+            Math.max(0, Math.min(pr.bottom, sr.bottom) - Math.max(pr.top, sr.top)),
+          gap: Math.round((sr.left - pr.right) * 100) / 100,
+          centerDelta: Math.abs((pr.top + pr.height / 2) - (sr.top + sr.height / 2))
+        };
+        if (document.fullscreenElement) await document.exitFullscreen();
+        m.ctrl.destroy(); m.host.remove();
+        return out;
+      })()`)
+      return out
+    })
+    expect(micro.fullscreenEl).toBe("bilibili-player")
+    expect(micro.screenAttr).toBe(null)
+    expect(micro.classes).toContain("bs-clip-micro")
+    expect(micro.height).toBeLessThanOrEqual(44)
+    expect(micro.footDisplay).toBe("none")
+    expect(micro.permDisplay).toBe("none")
+    expect(micro.previewText).toMatch(/Preview|试看/)
+    expect(micro.saveText).toMatch(/Save clip|保存片段/)
+    expect(micro.previewClipped).toBe(false)
+    expect(micro.saveClipped).toBe(false)
+    expect(micro.overlap).toBe(0)
+    expect(micro.gap).toBeGreaterThan(0)
+    expect(micro.centerDelta).toBeLessThanOrEqual(2)
+  }, 45_000)
+
+  it("enters .bs-clip-micro via Bilibili data-screen=full without fullscreenElement", async () => {
+    const micro = await withPage(async (evalInPage, sendCdp) => {
+      const { setViewport } = sessionTools(evalInPage, sendCdp)
+      await evalInPage(INSTALL)
+      await setViewport(930, 235)
+      return evalInPage<any>(`(async () => {
+        const C = window.__cap;
+        C.setLanguageMode("en");
+        const player = C.player;
+        player.style.height = "235px";
+        if (document.fullscreenElement) throw new Error("fullscreenElement must be null for fallback path");
+        player.setAttribute("data-screen", "full");
+        const m = C.mount("light");
+        const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false);
+        ctrl.show();
+        window.dispatchEvent(new Event("resize"));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const bar = m.shadow.querySelector(".bs-clip-bar");
+        const foot = m.shadow.querySelector(".bs-clip-foot");
+        const perm = C.q(m.shadow, "clip-perm-pre-notice");
+        const preview = C.q(m.shadow, "clip-preview-btn");
+        const save = C.q(m.shadow, "clip-export-btn");
+        const out = {
+          fullscreenEl: document.fullscreenElement && document.fullscreenElement.id,
+          screenAttr: player.getAttribute("data-screen"),
+          classes: bar.className,
+          height: Math.round(bar.getBoundingClientRect().height * 100) / 100,
+          footDisplay: getComputedStyle(foot).display,
+          permDisplay: getComputedStyle(perm).display,
+          previewText: (preview.textContent || "").trim(),
+          saveText: (save.textContent || "").trim(),
+          saveDisabled: save.disabled
+        };
+        ctrl.destroy(); m.host.remove();
+        return out;
+      })()`)
+    })
+    expect(micro.fullscreenEl).toBe(null)
+    expect(micro.screenAttr).toBe("full")
+    expect(micro.classes).toContain("bs-clip-micro")
+    expect(micro.height).toBeLessThanOrEqual(44)
+    expect(micro.footDisplay).toBe("none")
+    expect(micro.permDisplay).toBe("none")
+    expect(micro.previewText).toMatch(/Preview|试看/)
+    expect(micro.saveText).toMatch(/Save clip|保存片段/)
+    expect(micro.saveDisabled).toBe(false)
+  }, 45_000)
 })

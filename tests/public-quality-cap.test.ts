@@ -93,14 +93,14 @@ describe("scheme B copy", () => {
         higherLabel: "1080P",
         compact: true
       })
-    ).toBe("公开最高 480P ·")
+    ).toBe("公开最高 480P")
     expect(
       formatPublicQualityCapBannerText("en", {
         maxPublicLabel: "480P",
         higherLabel: "1080P",
         compact: true
       })
-    ).toBe("Max 480P ·")
+    ).toBe("Max 480P")
     expect(formatPublicQualityCapSwitchLabel("zh")).toBe("改用边播边录 →")
     expect(formatPublicQualityCapSwitchLabel("en")).toBe("Record while playing →")
     expect(formatPublicQualityCapControlHint("zh", "480P")).toContain("480P")

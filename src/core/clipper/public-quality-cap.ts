@@ -88,10 +88,7 @@ export function formatPublicQualityCapBannerText(
 ): string {
   const canRecord = opts.canRecord !== false
   if (opts.compact) {
-    if (!canRecord) {
-      return t(`公开最高 ${opts.maxPublicLabel}`, `Max ${opts.maxPublicLabel}`, locale)
-    }
-    return t(`公开最高 ${opts.maxPublicLabel} ·`, `Max ${opts.maxPublicLabel} ·`, locale)
+    return t(`公开最高 ${opts.maxPublicLabel}`, `Max ${opts.maxPublicLabel}`, locale)
   }
   if (!canRecord) {
     return t(
