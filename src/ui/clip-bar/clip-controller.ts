@@ -286,6 +286,7 @@ export class ClipBarController {
   private layoutResizeObserver: ResizeObserver | null = null
   private subtitleMutationObserver: MutationObserver | null = null
   private dockLayoutRafId: number | null = null
+  private dockLayoutFallbackTimer: number | null = null
   public dockPreference: ClipDockPreference = "external"
   private fullscreenInnerDock: "auto" | "top" | "bottom" = "auto"
   private currentDockEdge: "external" | "top" | "bottom" = "external"
@@ -916,16 +917,26 @@ export class ClipBarController {
     )
     if (!hasOpenBar && !hasComplianceBanner) return
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      if (this.dockLayoutRafId !== null) return
-      this.dockLayoutRafId = window.requestAnimationFrame(() => {
-        this.dockLayoutRafId = null
+      if (this.dockLayoutRafId !== null || this.dockLayoutFallbackTimer !== null) return
+      const flush = () => {
+        if (this.dockLayoutRafId !== null) {
+          window.cancelAnimationFrame(this.dockLayoutRafId)
+          this.dockLayoutRafId = null
+        }
+        if (this.dockLayoutFallbackTimer !== null) {
+          window.clearTimeout(this.dockLayoutFallbackTimer)
+          this.dockLayoutFallbackTimer = null
+        }
         if (this.open && this.barEl) {
           this.updateBarDockingLayout()
         }
         if (this.complianceBlockedBanner) {
           this.updateComplianceBannerLayout()
         }
-      })
+      }
+      this.dockLayoutRafId = window.requestAnimationFrame(flush)
+      // Bounded 24ms timer guarantee so layout updates settle promptly even if rAF is throttled under heavy CPU contention
+      this.dockLayoutFallbackTimer = window.setTimeout(flush, 24)
     } else {
       if (this.open && this.barEl) {
         this.updateBarDockingLayout()
@@ -1025,6 +1036,10 @@ export class ClipBarController {
     if (this.dockLayoutRafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.dockLayoutRafId)
       this.dockLayoutRafId = null
+    }
+    if (this.dockLayoutFallbackTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.dockLayoutFallbackTimer)
+      this.dockLayoutFallbackTimer = null
     }
     if (this.layoutResizeObserver) {
       this.layoutResizeObserver.disconnect()

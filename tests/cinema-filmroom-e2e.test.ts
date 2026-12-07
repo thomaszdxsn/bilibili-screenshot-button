@@ -1682,6 +1682,7 @@ w.__checkGripAndClipSubtitleDock = async () => {
   ccEl.style.display = "block";
   ccEl.textContent = "这是一句正在试看的底部对白字幕";
   await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const dockEdgeWithCc = barEl.dataset.dockEdge;
   const barRectWithCc = barEl.getBoundingClientRect();
   const subRect = ccEl.getBoundingClientRect();
@@ -1720,6 +1721,7 @@ w.__checkGripAndClipSubtitleDock = async () => {
   newWrap.appendChild(newCc);
   oldWrap.replaceWith(newWrap);
   await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const dockEdgeAfterSubRootReplacedEmpty = barEl.dataset.dockEdge;
 
   // === P2-R3-2: 505x545 compact clip bar MUST NOT overlap visible subtitle OR native progress bar! ===
@@ -1729,6 +1731,7 @@ w.__checkGripAndClipSubtitleDock = async () => {
   newCc.style.display = "block";
   newCc.textContent = "505px 紧凑态底部字幕测试";
   await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const compactBarRect = barEl.getBoundingClientRect();
   const compactSubRect = newCc.getBoundingClientRect();
   const compactProgRect = document.querySelector(".bpx-player-progress-wrap")!.getBoundingClientRect();
