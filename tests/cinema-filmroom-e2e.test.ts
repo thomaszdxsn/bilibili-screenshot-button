@@ -607,7 +607,7 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
     expect(res.hasClearInCapsule).toBe(false)
     expect(res.hasDimInCapsule).toBe(false)
 
-    expect(res.microMenuCount).toBe(6)
+    expect(res.microMenuCount).toBe(7)
     expect(res.stitchMenuText).toContain("继续拼台词长图（1 张）")
     expect(res.stitchMenuKbd).toBe("")
 
@@ -1013,12 +1013,21 @@ import { setLocaleOverride } from "./src/shared/i18n.ts";
   });
   clip.getComplianceStatus = () => ({ allowed: true });
   clip.show();
-  const clipBarRect = shadow.querySelector(".bs-clip-bar")!.getBoundingClientRect();
+  const barNode = shadow.querySelector(".bs-clip-bar") as HTMLElement;
+  const playerRect = document.getElementById("bilibili-player")!.getBoundingClientRect();
+  const extBarRect = barNode.getBoundingClientRect();
+  const clipDefaultDockedExternalBelowPlayer =
+    barNode.dataset.dockEdge === "external" && extBarRect.top >= playerRect.bottom;
+  (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
+  const clipBarRect = barNode.getBoundingClientRect();
   const ctrlBarRect = document.querySelector(".bpx-player-control-bottom")!.getBoundingClientRect();
   const moveGripRect = shadow.querySelector('[data-role="clip-move-grip"]')!.getBoundingClientRect();
   const startThumbRect = shadow.querySelector('[data-role="clip-start-thumb"]')!.getBoundingClientRect();
   const endThumbRect = shadow.querySelector('[data-role="clip-end-thumb"]')!.getBoundingClientRect();
-  const clipDockedAboveCtrl = clipBarRect.bottom <= ctrlBarRect.top && clipBarRect.top > 200;
+  const clipDockedAboveCtrl =
+    clipDefaultDockedExternalBelowPlayer &&
+    clipBarRect.bottom <= ctrlBarRect.top &&
+    clipBarRect.top > 200;
   const durationClearOfFlags = moveGripRect.bottom <= startThumbRect.top + 1 && moveGripRect.bottom <= endThumbRect.top + 1;
   clip.close();
 
@@ -1662,7 +1671,12 @@ w.__checkGripAndClipSubtitleDock = async () => {
   clip.getComplianceStatus = () => ({ allowed: true });
   clip.show();
   const barEl = shadow.querySelector(".bs-clip-bar") as HTMLElement;
-  const dockEdgeWithoutCc = barEl.dataset.dockEdge;
+  const defaultExternalDock = barEl.dataset.dockEdge;
+  // Switch from default external bottom dock into in-player bottom dock to verify subtitle-aware inner avoidance
+  if (defaultExternalDock === "external") {
+    (shadow.querySelector('[data-role="clip-dock-toggle-btn"]') as HTMLButtonElement).click();
+  }
+  const dockEdgeWithoutCc = defaultExternalDock === "external" ? barEl.dataset.dockEdge : defaultExternalDock;
 
   // Show bottom visible subtitle [bottom:50px, height:28px] -> bar MUST auto-relocate clear of subtitle!
   ccEl.style.display = "block";

@@ -26,7 +26,10 @@ import {
   type StitchFrame,
   type StitchLayoutResult
 } from "../../core/stitch-engine"
-import { extractVisibleSubtitle } from "../../core/subtitle-adapter"
+import {
+  extractVisibleSubtitle,
+  getExplicitPlayerCcControlState as sharedGetExplicitPlayerCcControlState
+} from "../../core/subtitle-adapter"
 import {
   AdaptiveSubtitleChangeDetector,
   startVideoFrameCadence,
@@ -51,7 +54,11 @@ import type { ToastOptions } from "../../content/player/player-controller"
 export interface StitchControllerDeps {
   getVideo: () => HTMLVideoElement | null
   getOverlayRoot: () => ShadowRoot
-  getSettings: () => BiliShotSettings
+  getSettings: () => Pick<
+    BiliShotSettings,
+    "stitchSubtitleHeightPct" | "stitchBottomOffsetPct"
+  > &
+    Partial<BiliShotSettings>
   showToast: (
     message: string,
     variant?: "success" | "info" | "error",
@@ -60,6 +67,7 @@ export interface StitchControllerDeps {
   dismissProtectedToast?: (protectedId: string) => void
   onExpandPrimaryPanel?: () => boolean | void
   onOverlayPanelStateChange?: () => void
+  isExternalVideoPreviewActive?: () => boolean
 }
 
 export interface StitchPreset {
@@ -283,7 +291,9 @@ export class StitchWorkbenchController {
     invalidationReason: "none" | "export" | "manual-seek" | "source-change" | "superseded"
     startedAtExportGen: number
     abortCtrl: AbortController
+    originTimeSec?: number
   } | null = null
+  private externalVideoPreviewLocked = false
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -430,9 +440,74 @@ export class StitchWorkbenchController {
 
   constructor(private readonly deps: StitchControllerDeps) {}
 
-  public applyPersistedDefaults(settings: BiliShotSettings): void {
+  public applyPersistedDefaults(
+    settings: Pick<BiliShotSettings, "stitchSubtitleHeightPct" | "stitchBottomOffsetPct">
+  ): void {
     this.config.globalSubtitleHeightPct = settings.stitchSubtitleHeightPct
     this.config.globalBottomOffsetPct = settings.stitchBottomOffsetPct
+  }
+
+  private isExternalPreviewActive(): boolean {
+    return this.externalVideoPreviewLocked || Boolean(this.deps.isExternalVideoPreviewActive?.())
+  }
+
+  /**
+   * Returns any pre-seek origin playback timestamp currently held by an in-flight Stitch
+   * back-capture or frame-recapture transaction so ClipBar never snapshots a transient seek time.
+   */
+  public getTransientSeekOriginTime(): number | null {
+    if (this.activeRetroTx && Number.isFinite(this.activeRetroTx.originTime)) {
+      return this.activeRetroTx.originTime
+    }
+    if (
+      this.activeRecaptureTx &&
+      typeof this.activeRecaptureTx.originTimeSec === "number" &&
+      Number.isFinite(this.activeRecaptureTx.originTimeSec)
+    ) {
+      return this.activeRecaptureTx.originTimeSec
+    }
+    return null
+  }
+
+  /**
+   * Isolates Stitch auto-capture (both CC DOM observer and WebGPU/CPU visual hard-subtitle diff)
+   * and recent-CC history from ClipBar frame-preview / range-preview / restore seeks.
+   */
+  public setExternalVideoPreviewActive(active: boolean): void {
+    const prev = this.externalVideoPreviewLocked
+    this.externalVideoPreviewLocked = active
+    if (active) {
+      // Immediately drop any in-flight async visual evaluation, pending auto-capture, or background frame recapture
+      this.autoVisualEvalGen++
+      this.activeVisualEvalToken++
+      this.autoVisualEvalInFlight = false
+      this.hardSubtitleDetector?.clearPending()
+      this.cancelActiveRecaptureTx("manual-seek")
+      return
+    }
+    if (prev && !active && !this.destroyed && this.autoCaptureArmed) {
+      const video = this.deps.getVideo()
+      if (video) {
+        const subtitleRoot = resolvePlayerSubtitleRoot(video)
+        const visibleNow = this.extractEffectiveCcText(subtitleRoot, video)
+        this.currentVisibleCcText = visibleNow
+        const latestFrame = this.frames[this.frames.length - 1]
+        if (this.autoCcPriorityActive) {
+          if (visibleNow && latestFrame && latestFrame.subtitleText.trim() === visibleNow) {
+            this.lastAutoCcText = visibleNow
+          }
+        } else if (this.hardSubtitleDetector) {
+          this.hardSubtitleDetector.reset()
+          if (
+            latestFrame &&
+            Number.isFinite(video.currentTime) &&
+            Math.abs(video.currentTime - latestFrame.timestampSec) < 0.6
+          ) {
+            void this.hardSubtitleDetector.seedCapturedVideo(video)
+          }
+        }
+      }
+    }
   }
 
   public refreshLocale(): void {
@@ -471,7 +546,9 @@ export class StitchWorkbenchController {
 
   public async evaluateHardSubtitleFrame(nowMs?: number): Promise<AutoCaptureDecision> {
     const video = this.deps.getVideo()
-    if (this.destroyed || !video || this.isModalOpen()) return "idle"
+    if (this.destroyed || !video || this.isModalOpen() || this.isExternalPreviewActive()) {
+      return "idle"
+    }
     if (!this.hardSubtitleDetector) {
       this.hardSubtitleDetector = new AdaptiveSubtitleChangeDetector()
     }
@@ -499,7 +576,7 @@ export class StitchWorkbenchController {
   }
 
   private cancelActiveRecaptureTx(
-    reason: "source-change" | "superseded" = "source-change"
+    reason: "manual-seek" | "source-change" | "superseded" = "source-change"
   ): void {
     const rtx = this.activeRecaptureTx
     if (rtx) {
@@ -667,8 +744,15 @@ export class StitchWorkbenchController {
   }
 
   private pollVisibleCcSubtitle(): void {
-    // P2-6: Never pollute recent CC history during retro seek round-trip, cross-video lock, or when idle/destroyed
-    if (this.destroyed || this.retroInFlight || this.isCrossVideoLocked()) return
+    // P2-6: Never pollute recent CC history during retro seek round-trip, ClipBar preview seek, cross-video lock, or when idle/destroyed
+    if (
+      this.destroyed ||
+      this.retroInFlight ||
+      this.isExternalPreviewActive() ||
+      this.isCrossVideoLocked()
+    ) {
+      return
+    }
     if (this.frames.length === 0 && !this.autoCaptureArmed) {
       this.stopCcObserver()
       return
@@ -2341,81 +2425,7 @@ export class StitchWorkbenchController {
     subtitleRoot: Document | Element,
     video?: HTMLVideoElement | null
   ): "on" | "off" | "unknown" {
-    const playerContainer =
-      video?.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
-      (subtitleRoot instanceof Element
-        ? subtitleRoot.closest?.("#bilibili-player, .bpx-player-container, .bilibili-player") ??
-          subtitleRoot
-        : typeof document !== "undefined"
-          ? document
-          : subtitleRoot)
-    const queryScope: ParentNode =
-      playerContainer instanceof Element
-        ? playerContainer
-        : subtitleRoot instanceof Element
-          ? subtitleRoot
-          : document
-
-    const closeSwitch = queryScope.querySelector(".bpx-player-ctrl-subtitle-close-switch")
-    if (
-      closeSwitch &&
-      (closeSwitch.classList.contains("bpx-state-active") ||
-        closeSwitch.getAttribute("aria-checked") === "true")
-    ) {
-      return "off"
-    }
-
-    const activeLangItems = queryScope.querySelectorAll(
-      ".bpx-player-ctrl-subtitle-language-item.bpx-state-active"
-    )
-    for (const item of Array.from(activeLangItems)) {
-      const lan = (item.getAttribute("data-lan") || "").trim().toLowerCase()
-      if (lan && lan !== "close" && lan !== "off") {
-        return "on"
-      }
-      if (lan === "close" || lan === "off") {
-        return "off"
-      }
-    }
-
-    if (
-      queryScope.querySelector(".bpx-player-ctrl-subtitle-language-unlogin-content") &&
-      activeLangItems.length === 0
-    ) {
-      return "off"
-    }
-
-    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-on")) {
-      return "on"
-    }
-    if (queryScope.querySelector(".bilibili-player-iconfont-subtitle-off")) {
-      return "off"
-    }
-
-    const ctrlBtn = queryScope.querySelector(
-      ".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle"
-    )
-    if (ctrlBtn) {
-      if (
-        ctrlBtn.classList.contains("bpx-state-active") ||
-        ctrlBtn.getAttribute("aria-pressed") === "true" ||
-        ctrlBtn.getAttribute("data-state-subtitle") === "on"
-      ) {
-        return "on"
-      }
-      if (
-        ctrlBtn.getAttribute("aria-pressed") === "false" ||
-        ctrlBtn.getAttribute("data-state-subtitle") === "off"
-      ) {
-        return "off"
-      }
-      const allLangItems = queryScope.querySelectorAll(".bpx-player-ctrl-subtitle-language-item")
-      if (closeSwitch && allLangItems.length > 0 && activeLangItems.length === 0) {
-        return "off"
-      }
-    }
-
-    return "unknown"
+    return sharedGetExplicitPlayerCcControlState(subtitleRoot, video)
   }
 
   private extractEffectiveCcText(
@@ -2665,7 +2675,13 @@ export class StitchWorkbenchController {
   private pollAutoCcTick(
     nowMs: number = typeof performance !== "undefined" ? performance.now() : Date.now()
   ): void {
-    if (!this.autoCaptureArmed || this.autoCaptureInFlight || this.retroInFlight || this.isModalOpen()) {
+    if (
+      !this.autoCaptureArmed ||
+      this.autoCaptureInFlight ||
+      this.retroInFlight ||
+      this.isExternalPreviewActive() ||
+      this.isModalOpen()
+    ) {
       return
     }
     const video = this.deps.getVideo()
@@ -2820,6 +2836,7 @@ export class StitchWorkbenchController {
           this.autoCcPriorityActive ||
           this.autoCaptureInFlight ||
           this.retroInFlight ||
+          this.isExternalPreviewActive() ||
           this.isModalOpen()
         ) {
           return
@@ -5567,6 +5584,7 @@ export class StitchWorkbenchController {
         rawPrevTime
       )
     )
+    tx.originTimeSec = clampedPrevTime
     const rawTarget = Math.max(0, frame.timestampSec)
     let actualSeekTarget = rawTarget
     let ownSeekIssued = false
@@ -5575,7 +5593,7 @@ export class StitchWorkbenchController {
     let snap: CapturedFrameBlobSnapshot | null = null
     let bitmapCommitted = false
 
-    const isTxStillCommitValid = (): boolean => {
+      const isTxStillCommitValid = (): boolean => {
       if (
         tx.invalidationReason !== "none" ||
         tx.startedAtExportGen !== this.exportGeneration ||
@@ -5583,6 +5601,7 @@ export class StitchWorkbenchController {
         this.destroyed ||
         this.exportInFlight ||
         this.retroInFlight ||
+        this.isExternalPreviewActive() ||
         gen !== this.queueGeneration
       ) {
         return false
@@ -5705,6 +5724,7 @@ export class StitchWorkbenchController {
         shouldRestorePrevTime &&
         !this.destroyed &&
         !this.retroInFlight &&
+        !this.isExternalPreviewActive() &&
         curVideo === video &&
         sameSrc &&
         getVideoMetadata().videoKey === expectedVideoKey &&

@@ -1,6 +1,10 @@
 import type { ImageFormat, SubtitleRenderStyle } from "../shared/settings"
 import { canvasToBlob, stripBilibiliTitleSuffix } from "./exporter"
-import { drawSubtitleOverlay, extractVisibleSubtitle } from "./subtitle-adapter"
+import {
+  drawSubtitleOverlay,
+  extractEffectiveVisibleSubtitle,
+  extractVisibleSubtitle
+} from "./subtitle-adapter"
 
 export interface VideoMetadata {
   title: string
@@ -19,6 +23,8 @@ export interface CapturedFrameResult {
 
 export interface CaptureOptions {
   overlaySubtitle?: boolean
+  /** When false (force-ON mode), extracts any visible subtitle DOM text even if player control bar switch looks off. Defaults to true. */
+  respectPlayerSubtitleSwitch?: boolean
   subtitleStyle?: SubtitleRenderStyle
   subtitleRoot?: Document | Element
 }
@@ -442,7 +448,10 @@ export function captureVideoFrame(
   ctx.drawImage(video, 0, 0, width, height)
 
   const subtitleRoot = resolvePlayerSubtitleRoot(video, options.subtitleRoot)
-  const detectedSubtitle = extractVisibleSubtitle(subtitleRoot)
+  const detectedSubtitle =
+    options.respectPlayerSubtitleSwitch === false
+      ? extractVisibleSubtitle(subtitleRoot)
+      : extractEffectiveVisibleSubtitle(subtitleRoot, video)
   if (options.overlaySubtitle && detectedSubtitle) {
     drawSubtitleOverlay(
       ctx,
@@ -484,7 +493,10 @@ export function captureVideoFrameSnapshot(
   const height = video.videoHeight
   const currentTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : 0
   const subtitleRoot = resolvePlayerSubtitleRoot(video, options.subtitleRoot)
-  const detectedSubtitle = extractVisibleSubtitle(subtitleRoot)
+  const detectedSubtitle =
+    options.respectPlayerSubtitleSwitch === false
+      ? extractVisibleSubtitle(subtitleRoot)
+      : extractEffectiveVisibleSubtitle(subtitleRoot, video)
   const mimeType = format === "jpeg" ? "image/jpeg" : "image/png"
   const quality =
     format === "jpeg"

@@ -8,8 +8,10 @@ import {
   captureVideoFrameSnapshot,
   extractBvidFromUrl,
   getVideoKeyFromUrl,
-  getVideoMetadata
+  getVideoMetadata,
+  resolvePlayerSubtitleRoot
 } from "../../core/frame-capturer"
+import { resolveShotSubtitleCaptureOptions } from "../../core/subtitle-adapter"
 import {
   formatComplianceReason,
   getPlatformKeys,
@@ -30,6 +32,7 @@ import {
   type FilenameTemplate,
   type ImageFormat,
   type LanguageMode,
+  type SubtitleCaptureMode,
   type SubtitleRenderStyle,
   type ThemeMode
 } from "../../shared/settings"
@@ -216,6 +219,9 @@ export class BiliShotPlayerController {
   private onboardResizeObserver: ResizeObserver | null = null
   private settingsModalEl: HTMLDivElement | null = null
   private settingsModalReturnEl: HTMLElement | null = null
+  private settingsModalSyncFn: ((s: BiliShotSettings) => void) | null = null
+  private hostHeaderSyncBound = false
+  private hostHeaderRafId: number | null = null
 
   private splitWrapEl: HTMLDivElement | null = null
   private cameraBtnEl: HTMLButtonElement | null = null
@@ -248,6 +254,7 @@ export class BiliShotPlayerController {
   private readonly onVideoEncryptedBound = () => this.handleVideoEncrypted()
   private readonly onVideoSourceResetBound = () => this.handleVideoSourceReset()
   private readonly onOnboardLayoutBound = () => this.scheduleOnboardingTipPosition()
+  private readonly onHostHeaderLayoutBound = () => this.scheduleHostHeaderSafeOffset()
 
   private readonly stitchController: StitchWorkbenchController
   private readonly clipController: ClipBarController
@@ -276,8 +283,10 @@ export class BiliShotPlayerController {
         return true
       },
       onOverlayPanelStateChange: () => {
+        this.syncHostHeaderSafeOffset()
         this.positionOnboardingTip()
-      }
+      },
+      isExternalVideoPreviewActive: () => this.clipController.isControllingVideo()
     })
 
     this.clipController = new ClipBarController({
@@ -296,7 +305,15 @@ export class BiliShotPlayerController {
       onDockLayoutChange: (info) => {
         this.stitchController.onClipBarDockLayoutChanged(info)
         this.positionOnboardingTip()
-      }
+      },
+      onDockPreferenceChange: (pref) => {
+        this.settings = { ...this.settings, clipDockPreference: pref }
+        void saveSettings({ clipDockPreference: pref })
+      },
+      onVideoPreviewActiveChange: (active) => {
+        this.stitchController.setExternalVideoPreviewActive(active)
+      },
+      getTransientSeekOriginTime: () => this.stitchController.getTransientSeekOriginTime()
     })
   }
 
@@ -305,6 +322,7 @@ export class BiliShotPlayerController {
     if (this.destroyed) return
     setLanguageMode(this.settings.languageMode)
     this.stitchController.applyPersistedDefaults(this.settings)
+    this.clipController.applyPersistedDockPreference(this.settings.clipDockPreference)
 
     this.unsubscribeSettings = subscribeSettings((next, changedKeys) => {
       if (this.destroyed) return
@@ -313,6 +331,7 @@ export class BiliShotPlayerController {
       this.settings = next
       setLanguageMode(next.languageMode)
       this.stitchController.applyPersistedDefaults(next)
+      this.clipController.applyPersistedDockPreference(next.clipDockPreference)
       this.syncCameraButtonLabels()
       this.syncOverlayTheme()
       if (next.onboardingTipSeen && (this.onboardTipEl || this.onboardShowTimer !== null)) {
@@ -320,8 +339,16 @@ export class BiliShotPlayerController {
       }
       if (langChanged) {
         this.refreshAllUiLocale()
-      } else if (this.microMenuEl) {
-        this.renderMicroMenuContent()
+      } else {
+        if (this.microMenuEl && this.microMenuEl.isConnected) {
+          this.renderMicroMenuContent()
+          if (this.activeAnchorBtn) {
+            this.positionMicroMenu(this.activeAnchorBtn)
+          }
+        }
+        if (this.settingsModalEl && this.settingsModalEl.isConnected) {
+          this.settingsModalSyncFn?.(next)
+        }
       }
     })
 
@@ -534,7 +561,191 @@ export class BiliShotPlayerController {
       this.overlayHost.setAttribute("data-narrow", w > 0 && w < 560 ? "1" : "0")
     }
 
+    this.syncHostHeaderSafeOffset()
     return this.shadowRoot!
+  }
+
+  private isWebFullscreenPlayer(container: HTMLElement): boolean {
+    const ds = typeof container.getAttribute === "function" ? container.getAttribute("data-screen") : null
+    if (ds === "web" || ds === "full") return true
+    const hasContainerClass =
+      typeof container.classList?.contains === "function" &&
+      (container.classList.contains("bpx-state-web-fullscreen") ||
+        container.classList.contains("bilibili-player-webfullscreen"))
+    const hasBodyClass =
+      typeof document !== "undefined" &&
+      typeof document.body?.classList?.contains === "function" &&
+      document.body.classList.contains("player-mode-webfullscreen")
+    if (hasContainerClass || hasBodyClass) {
+      return true
+    }
+    return false
+  }
+
+  private setOverlayHeaderOffsetVar(px: number): void {
+    if (!this.overlayHost) return
+    if (typeof this.overlayHost.style?.setProperty === "function") {
+      this.overlayHost.style.setProperty("--bs-site-header-offset", `${px}px`)
+    }
+  }
+
+  private updateHostHeaderLayoutListeners(shouldListen: boolean): void {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return
+    if (shouldListen && !this.hostHeaderSyncBound && !this.destroyed) {
+      window.addEventListener("resize", this.onHostHeaderLayoutBound, { passive: true })
+      window.addEventListener("scroll", this.onHostHeaderLayoutBound, {
+        passive: true,
+        capture: true
+      })
+      this.hostHeaderSyncBound = true
+    } else if (!shouldListen && this.hostHeaderSyncBound) {
+      window.removeEventListener("resize", this.onHostHeaderLayoutBound)
+      window.removeEventListener("scroll", this.onHostHeaderLayoutBound, true)
+      this.hostHeaderSyncBound = false
+      if (this.hostHeaderRafId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(this.hostHeaderRafId)
+        this.hostHeaderRafId = null
+      }
+    }
+  }
+
+  private scheduleHostHeaderSafeOffset(): void {
+    if (this.destroyed || this.hostHeaderRafId !== null) return
+    if (typeof window.requestAnimationFrame !== "function") {
+      this.syncHostHeaderSafeOffset()
+      return
+    }
+    this.hostHeaderRafId = window.requestAnimationFrame(() => {
+      this.hostHeaderRafId = null
+      if (!this.destroyed) this.syncHostHeaderSafeOffset()
+    })
+  }
+
+  /**
+   * Keeps full-viewport modals (Stitch Workbench & Inline Settings) clear of Bilibili's fixed top
+   * navigation header (e.g. `.bili-header__bar` at `height: 64px; z-index: 1002` above `.bpx-player-container`'s
+   * stacking context on `1200x773` short viewports) so top controls (`Back to video / 返回视频`) are 100% hit-testable.
+   */
+  public syncHostHeaderSafeOffset(): void {
+    if (!this.overlayHost) return
+    const hasModalOpen =
+      this.stitchController.isModalOpen() ||
+      Boolean(this.settingsModalEl && this.settingsModalEl.isConnected)
+    this.updateHostHeaderLayoutListeners(hasModalOpen)
+
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      this.setOverlayHeaderOffsetVar(0)
+      return
+    }
+
+    const vp = this.getVisibleViewportSize()
+    const maxAllowedHeaderBottom = Math.min(128, Math.max(0, Math.floor(vp.height - 280)))
+    if (maxAllowedHeaderBottom <= 0) {
+      this.setOverlayHeaderOffsetVar(0)
+      return
+    }
+
+    const container = this.findPlayerContainer()
+    const inWebFs = container ? this.isWebFullscreenPlayer(container) : false
+    let offsetPx = 0
+
+    if (!inWebFs && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      const candidates = document.querySelectorAll<HTMLElement>(
+        ".bili-header__bar, .bili-header .mini-header, #biliMainHeader .bili-header__bar, header, nav, [data-role='host-fixed-header']"
+      )
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i]
+        if (!el || !el.isConnected) continue
+        if (
+          el === this.overlayHost ||
+          this.overlayHost.contains(el) ||
+          el.contains(this.overlayHost)
+        ) {
+          continue
+        }
+        if (typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(el)
+          if (
+            cs.display === "none" ||
+            cs.visibility === "hidden" ||
+            Number(cs.opacity) === 0 ||
+            cs.pointerEvents === "none"
+          ) {
+            continue
+          }
+          if (cs.position !== "fixed" && cs.position !== "sticky") {
+            continue
+          }
+        }
+        if (typeof el.getBoundingClientRect !== "function") continue
+        const r = el.getBoundingClientRect()
+        if (
+          r.width >= Math.max(180, vp.width * 0.45) &&
+          r.height >= 20 &&
+          r.height <= 128 &&
+          r.top >= -24 &&
+          r.top <= 16 &&
+          r.bottom > 0 &&
+          r.bottom <= maxAllowedHeaderBottom
+        ) {
+          offsetPx = Math.max(offsetPx, Math.ceil(r.bottom))
+        }
+      }
+    }
+
+    this.setOverlayHeaderOffsetVar(offsetPx)
+
+    // Self-healing hit-test check when a modal is actively rendered: if an unlisted host fixed header
+    // still intercepts the top edge of `.bs-modal-header` / `[data-role="modal-close-btn"]`, shift clear immediately!
+    if (
+      hasModalOpen &&
+      this.shadowRoot &&
+      typeof document.elementFromPoint === "function" &&
+      vp.width > 0 &&
+      vp.height > 0
+    ) {
+      const activeModal = this.shadowRoot.querySelector<HTMLElement>(
+        ".bs-stitch-modal, .bs-settings-modal"
+      )
+      const targetEl =
+        activeModal?.querySelector<HTMLElement>('[data-role="modal-close-btn"]') ??
+        activeModal?.querySelector<HTMLElement>(".bs-modal-header") ??
+        null
+      if (targetEl && typeof targetEl.getBoundingClientRect === "function") {
+        const tr = targetEl.getBoundingClientRect()
+        if (tr.width > 0 && tr.height > 0) {
+          const samplePoints: ReadonlyArray<readonly [number, number]> = [
+            [tr.left + tr.width / 2, tr.top + 3],
+            [tr.left + Math.min(14, tr.width / 2), tr.top + 3]
+          ]
+          let bumpedOffset = offsetPx
+          for (const [sx, sy] of samplePoints) {
+            const px = Math.round(sx)
+            const py = Math.round(sy)
+            if (px < 0 || py < 0 || px >= vp.width || py >= vp.height) continue
+            const hit = document.elementFromPoint(px, py)
+            if (!hit || hit === this.overlayHost || this.overlayHost.contains(hit)) continue
+            let cur: Element | null = hit
+            let blockerBottom = 0
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+              if (typeof cur.getBoundingClientRect === "function") {
+                const cr = cur.getBoundingClientRect()
+                if (cr.top <= 24 && cr.bottom > 0 && cr.bottom <= maxAllowedHeaderBottom) {
+                  blockerBottom = Math.max(blockerBottom, Math.ceil(cr.bottom))
+                }
+              }
+              cur = cur.parentElement
+            }
+            if (blockerBottom > 0) {
+              bumpedOffset = Math.min(maxAllowedHeaderBottom, Math.max(bumpedOffset, blockerBottom + 2))
+            }
+          }
+          if (bumpedOffset !== offsetPx) {
+            this.setOverlayHeaderOffsetVar(bumpedOffset)
+          }
+        }
+      }
+    }
   }
 
   public dismissToastByProtectedId(protectedId: string): void {
@@ -1452,13 +1663,17 @@ export class BiliShotPlayerController {
     menu.style.maxHeight = ""
     menu.style.overflowY = ""
 
-    const btnRect = anchorBtn.getBoundingClientRect()
-    const menuRect = menu.getBoundingClientRect()
-    const menuW = menuRect.width || 248
-    const naturalH = menuRect.height || 248
-
     const vp = this.getVisibleViewportSize()
     const edge = 8
+    const maxMenuW = vp.width > 0 ? Math.max(180, vp.width - edge * 2) : 304
+    menu.style.maxWidth = `${Math.min(304, maxMenuW)}px`
+    menu.style.minWidth = `${Math.min(248, maxMenuW)}px`
+
+    const btnRect = anchorBtn.getBoundingClientRect()
+    const menuRect = menu.getBoundingClientRect()
+    const menuW = menuRect.width || Math.min(248, maxMenuW)
+    const naturalH = menuRect.height || 248
+
     const gapTarget = 4
     const availAbove = Math.floor(btnRect.top - gapTarget - edge)
     const availBelow = Math.floor(vp.height - btnRect.bottom - gapTarget - edge)
@@ -1538,7 +1753,9 @@ export class BiliShotPlayerController {
         title?: string
         requireTrusted?: boolean
         badgeText?: string
+        badgeTone?: "amber" | "teal" | "muted"
         roleTag?: string
+        keepOpen?: boolean
       } = {}
     ) => {
       const btn = document.createElement("button")
@@ -1560,7 +1777,12 @@ export class BiliShotPlayerController {
 
       if (opts.badgeText) {
         const badge = document.createElement("span")
-        badge.className = "bs-menu-pill-amber"
+        badge.className =
+          opts.badgeTone === "teal"
+            ? "bs-menu-pill-teal"
+            : opts.badgeTone === "muted"
+              ? "bs-menu-pill-muted"
+              : "bs-menu-pill-amber"
         badge.textContent = opts.badgeText
         btn.appendChild(badge)
       } else if (showKbd && kbd) {
@@ -1572,8 +1794,20 @@ export class BiliShotPlayerController {
 
       btn.addEventListener("click", (e) => {
         if (opts.requireTrusted && !e.isTrusted) return
+        e.preventDefault()
         e.stopPropagation()
         const viaMouse = e.detail > 0
+        if (opts.keepOpen) {
+          this.cancelMenuClose()
+          this.menuPinnedOpen = true
+          onClick()
+          if (!viaMouse && opts.roleTag && this.microMenuEl?.isConnected) {
+            this.microMenuEl
+              .querySelector<HTMLButtonElement>(`[data-menu-item="${opts.roleTag}"]`)
+              ?.focus({ preventScroll: true })
+          }
+          return
+        }
         const restoreToTrigger = !viaMouse && this.menuOpenedByKeyboard
         this.closeMicroMenu(restoreToTrigger)
         onClick()
@@ -1599,7 +1833,7 @@ export class BiliShotPlayerController {
       {
         requireTrusted: true,
         roleTag: "copy-shot",
-        title: t("复制当前纯净原画到剪贴板", "Copy clean video frame to clipboard", locale)
+        title: t("复制当前画面截图到剪贴板", "Copy current video screenshot to clipboard", locale)
       }
     )
     addItem(
@@ -1622,6 +1856,48 @@ export class BiliShotPlayerController {
         requireTrusted: true,
         roleTag: "save-jpg",
         title: t("保存较小体积 JPG 截图", "Save compact JPG frame", locale)
+      }
+    )
+
+    const subMode = this.settings.subtitleCaptureMode
+    const subBadgeText =
+      subMode === "follow"
+        ? t("随字幕自动", "Auto", locale)
+        : subMode === "on"
+          ? t("含字幕：开", "On", locale)
+          : t("含字幕：关", "Off", locale)
+    const subBadgeTone: "teal" | "amber" | "muted" =
+      subMode === "follow" ? "teal" : subMode === "on" ? "amber" : "muted"
+    const subTitle =
+      subMode === "follow"
+        ? t(
+            "播放器开字幕就带上，关字幕就截纯净画面（点击切换）",
+            "Follows player subtitle switch automatically (click to toggle)",
+            locale
+          )
+        : subMode === "on"
+          ? t(
+              "当前每次截图都会带上画面里的外挂字幕（点击切换）",
+              "Always include visible player subtitles in screenshots (click to toggle)",
+              locale
+            )
+          : t(
+              "当前只截纯净原画，不带外挂字幕（点击切换）",
+              "Clean video frame only, without player subtitles (click to toggle)",
+              locale
+            )
+
+    addItem(
+      "cc",
+      t("截图含字幕", "Shot subtitles", locale),
+      "",
+      () => this.cycleSubtitleCaptureModeFromMenu(),
+      {
+        roleTag: "subtitle-mode",
+        badgeText: subBadgeText,
+        badgeTone: subBadgeTone,
+        title: subTitle,
+        keepOpen: true
       }
     )
     addDivider()
@@ -1668,6 +1944,63 @@ export class BiliShotPlayerController {
     )
   }
 
+  private cycleSubtitleCaptureModeFromMenu(): void {
+    const cur = this.settings.subtitleCaptureMode
+    const nextMode: SubtitleCaptureMode =
+      cur === "follow" ? "on" : cur === "on" ? "off" : "follow"
+    const nextInclude = nextMode !== "off"
+    const prevSettings = this.settings
+    this.settings = {
+      ...this.settings,
+      subtitleCaptureMode: nextMode,
+      includeExternalSubtitle: nextInclude
+    }
+    if (this.microMenuEl?.isConnected) {
+      this.renderMicroMenuContent()
+      if (this.activeAnchorBtn) {
+        this.positionMicroMenu(this.activeAnchorBtn)
+      }
+    }
+    if (this.settingsModalEl?.isConnected) {
+      this.settingsModalSyncFn?.(this.settings)
+    }
+
+    void saveSettingsStrict({
+      subtitleCaptureMode: nextMode,
+      includeExternalSubtitle: nextInclude
+    })
+      .then((saved) => {
+        if (this.destroyed) return
+        this.settings = saved
+        if (this.microMenuEl?.isConnected) {
+          this.renderMicroMenuContent()
+          if (this.activeAnchorBtn) {
+            this.positionMicroMenu(this.activeAnchorBtn)
+          }
+        }
+        if (this.settingsModalEl?.isConnected) {
+          this.settingsModalSyncFn?.(saved)
+        }
+      })
+      .catch(() => {
+        if (this.destroyed) return
+        this.settings = prevSettings
+        if (this.microMenuEl?.isConnected) {
+          this.renderMicroMenuContent()
+          if (this.activeAnchorBtn) {
+            this.positionMicroMenu(this.activeAnchorBtn)
+          }
+        }
+        if (this.settingsModalEl?.isConnected) {
+          this.settingsModalSyncFn?.(prevSettings)
+        }
+        this.showToast(
+          t("设置未能保存，请重试", "Could not save setting. Please try again.", getUiLocale()),
+          "error"
+        )
+      })
+  }
+
   private closeMicroMenu(restoreFocus = false): void {
     this.cancelMenuOpen()
     this.cancelMenuClose()
@@ -1693,6 +2026,7 @@ export class BiliShotPlayerController {
     if (this.settingsModalEl) {
       this.settingsModalEl.remove()
     }
+    this.settingsModalSyncFn = null
     const locale = getUiLocale()
     const keys = getPlatformKeys()
     const activeEl = document.activeElement as HTMLElement | null
@@ -1719,6 +2053,8 @@ export class BiliShotPlayerController {
     const closeModal = () => {
       backdrop.remove()
       this.settingsModalEl = null
+      this.settingsModalSyncFn = null
+      this.syncHostHeaderSafeOffset()
       this.positionOnboardingTip()
       const target =
         this.settingsModalReturnEl && this.settingsModalReturnEl.isConnected
@@ -1887,7 +2223,7 @@ export class BiliShotPlayerController {
     }
 
     // 1) Appearance Theme 3-way segmented control
-    addSegmentedField<ThemeMode>(
+    const themeField = addSegmentedField<ThemeMode>(
       t("外观主题", "Appearance", locale),
       [
         ["system", t("跟随系统", "System", locale)],
@@ -1904,7 +2240,7 @@ export class BiliShotPlayerController {
     )
 
     // 1.5) UI Language 3-way segmented control
-    addSegmentedField<LanguageMode>(
+    const langField = addSegmentedField<LanguageMode>(
       t("界面语言", "Language", locale),
       [
         ["system", t("跟随浏览器", "Auto", locale)],
@@ -1922,7 +2258,7 @@ export class BiliShotPlayerController {
     )
 
     // 2) Default Camera Action 2-way segmented control
-    addSegmentedField<DefaultAction>(
+    const actionField = addSegmentedField<DefaultAction>(
       t("点相机图标时的默认动作", "Camera click action", locale),
       [
         ["save", t("保存截图到本地", "Save to disk", locale)],
@@ -1950,7 +2286,7 @@ export class BiliShotPlayerController {
       filenameSample.textContent = t(`示例：${sample}`, `Example: ${sample}`, locale)
     }
 
-    addSelectField(
+    const formatField = addSelectField(
       t("默认保存格式", "Default file format", locale),
       [
         ["png", t("清晰图片 (PNG 无损)", "Crisp image (Lossless PNG)", locale)],
@@ -2015,7 +2351,7 @@ export class BiliShotPlayerController {
     kbdBox.className = "bs-shortcut-box"
     kbdBox.style.opacity = this.settings.shortcutsEnabled ? "1" : "0.45"
 
-    addSwitch(
+    const shortcutsInput = addSwitch(
       t("启用快捷键", "Enable shortcuts", locale),
       t("在评论框或弹幕输入框打字时自动暂停", "Paused automatically while typing", locale),
       this.settings.shortcutsEnabled,
@@ -2043,16 +2379,38 @@ export class BiliShotPlayerController {
     body.appendChild(kbdBox)
 
     const subStyleSelRef: { sel?: HTMLSelectElement; note?: HTMLDivElement } = {}
-    addSwitch(
-      t("截图时带上播放器外挂字幕", "Include player subtitles", locale),
-      t("自动叠加 B 站 CC / AI 软字幕", "Overlay visible CC / AI subtitles", locale),
-      this.settings.includeExternalSubtitle,
+    const subModeField = addSegmentedField<SubtitleCaptureMode>(
+      t("截图带播放器字幕", "Player subtitles in shots", locale),
+      [
+        ["follow", t("随字幕自动", "Auto", locale)],
+        ["on", t("始终带上", "Always on", locale)],
+        ["off", t("不带字幕", "Off", locale)]
+      ],
+      this.settings.subtitleCaptureMode,
       (v) => {
-        if (subStyleSelRef.sel) subStyleSelRef.sel.disabled = !v
-        if (subStyleSelRef.note) subStyleSelRef.note.hidden = v
-        persist({ includeExternalSubtitle: v })
-      }
+        const includeSub = v !== "off"
+        this.settings = {
+          ...this.settings,
+          subtitleCaptureMode: v,
+          includeExternalSubtitle: includeSub
+        }
+        if (subStyleSelRef.sel) subStyleSelRef.sel.disabled = !includeSub
+        if (subStyleSelRef.note) subStyleSelRef.note.hidden = includeSub
+        if (this.microMenuEl?.isConnected) {
+          this.renderMicroMenuContent()
+        }
+        persist({ subtitleCaptureMode: v, includeExternalSubtitle: includeSub })
+      },
+      "subtitleCaptureMode"
     )
+    const subModeHint = document.createElement("span")
+    subModeHint.className = "bs-sub-note"
+    subModeHint.textContent = t(
+      "随字幕自动：播放器开 CC / AI 字幕就带上，关字幕就截纯净画面（不含弹幕）",
+      "Auto: includes visible Bilibili CC / AI subtitles when on; clean frame when off",
+      locale
+    )
+    subModeField.wrap.appendChild(subModeHint)
 
     const subStyleField = addSelectField(
       t("字幕外观样式", "Subtitle style", locale),
@@ -2063,18 +2421,38 @@ export class BiliShotPlayerController {
       this.settings.subtitleRenderStyle,
       (v) => persist({ subtitleRenderStyle: v as SubtitleRenderStyle })
     )
-    subStyleField.sel.disabled = !this.settings.includeExternalSubtitle
+    const subStyleActive = this.settings.subtitleCaptureMode !== "off"
+    subStyleField.sel.disabled = !subStyleActive
     const subDisabledNote = document.createElement("div")
     subDisabledNote.className = "bs-sub-note"
     subDisabledNote.textContent = t(
-      "先开启「截图时带上播放器外挂字幕」，再调整字幕外观",
-      "Turn on \"Include player subtitles\" first to change style",
+      "当前设为「不带字幕」；切到「随字幕自动」或「始终带上」后可调整字幕外观",
+      "Switch to \"Auto\" or \"Always on\" first to change subtitle style",
       locale
     )
-    subDisabledNote.hidden = this.settings.includeExternalSubtitle
+    subDisabledNote.hidden = subStyleActive
     subStyleField.lbl.appendChild(subDisabledNote)
     subStyleSelRef.sel = subStyleField.sel
     subStyleSelRef.note = subDisabledNote
+
+    this.settingsModalSyncFn = (live) => {
+      themeField.syncActive(live.themeMode)
+      langField.syncActive(live.languageMode)
+      actionField.syncActive(live.defaultAction)
+      formatField.sel.value = live.defaultFormat
+      qField.hidden = live.defaultFormat !== "jpeg"
+      qInput.value = String(live.jpegQuality)
+      qStrong.textContent = `${live.jpegQuality}%`
+      tplField.sel.value = live.filenameTemplate
+      updateSample(live.filenameTemplate, live.defaultFormat)
+      shortcutsInput.checked = live.shortcutsEnabled
+      kbdBox.style.opacity = live.shortcutsEnabled ? "1" : "0.45"
+      subModeField.syncActive(live.subtitleCaptureMode)
+      const enabled = live.subtitleCaptureMode !== "off"
+      subStyleField.sel.value = live.subtitleRenderStyle
+      subStyleField.sel.disabled = !enabled
+      subDisabledNote.hidden = enabled
+    }
 
     const footerPill = document.createElement("div")
     footerPill.className = "bs-settings-footer-pill"
@@ -2089,6 +2467,7 @@ export class BiliShotPlayerController {
     backdrop.appendChild(modal)
     root.appendChild(backdrop)
     this.settingsModalEl = backdrop
+    this.syncHostHeaderSafeOffset()
     this.positionOnboardingTip()
     if (typeof options?.restoreScrollTop === "number" && options.restoreScrollTop > 0) {
       body.scrollTop = options.restoreScrollTop
@@ -2119,13 +2498,17 @@ export class BiliShotPlayerController {
       return
     }
     try {
+      const subtitleRoot = resolvePlayerSubtitleRoot(video)
+      const subOpts = resolveShotSubtitleCaptureOptions(this.settings, subtitleRoot, video)
       const snap = captureVideoFrameSnapshot(
         video,
         format,
         this.settings.jpegQuality,
         {
-          overlaySubtitle: this.settings.includeExternalSubtitle,
-          subtitleStyle: this.settings.subtitleRenderStyle
+          overlaySubtitle: subOpts.overlaySubtitle,
+          respectPlayerSubtitleSwitch: subOpts.respectPlayerSwitch,
+          subtitleStyle: this.settings.subtitleRenderStyle,
+          subtitleRoot
         }
       )
       const blob = await snap.blobPromise
@@ -2160,9 +2543,13 @@ export class BiliShotPlayerController {
       return
     }
     try {
+      const subtitleRoot = resolvePlayerSubtitleRoot(video)
+      const subOpts = resolveShotSubtitleCaptureOptions(this.settings, subtitleRoot, video)
       const snap = captureVideoFrameSnapshot(video, "png", 92, {
-        overlaySubtitle: this.settings.includeExternalSubtitle,
-        subtitleStyle: this.settings.subtitleRenderStyle
+        overlaySubtitle: subOpts.overlaySubtitle,
+        respectPlayerSubtitleSwitch: subOpts.respectPlayerSwitch,
+        subtitleStyle: this.settings.subtitleRenderStyle,
+        subtitleRoot
       })
       const meta = getVideoMetadata()
       const pngBlobPromise = snap.blobPromise
@@ -2231,6 +2618,7 @@ export class BiliShotPlayerController {
     if (this.overlayHost) {
       this.ensureOverlayRoot()
     }
+    this.syncHostHeaderSafeOffset()
     this.syncSplitButtonAlignment()
     if (
       !this.isNativeVideoFullscreen() &&
@@ -2371,9 +2759,11 @@ export class BiliShotPlayerController {
     }
     this.closeMicroMenu(false)
     this.teardownOnboardingTipUi()
+    this.updateHostHeaderLayoutListeners(false)
     this.settingsModalEl?.remove()
     this.settingsModalEl = null
     this.settingsModalReturnEl = null
+    this.settingsModalSyncFn = null
     this.stitchController.destroy()
     this.clipController.destroy()
     this.overlayHost?.remove()

@@ -41,7 +41,7 @@ import {
   toFriendlyClipError
 } from "../../shared/i18n"
 import { createIconElement } from "../../shared/icons"
-import { clampNumber } from "../../shared/settings"
+import { clampNumber, type ClipDockPreference } from "../../shared/settings"
 import type { ToastOptions } from "../../content/player/player-controller"
 
 export interface MediaIdentitySnapshot {
@@ -72,6 +72,9 @@ export interface ClipControllerDeps {
   ) => void
   onOpenStateChange?: (isOpen: boolean) => void
   onDockLayoutChange?: (info: ClipBarDockLayoutInfo) => void
+  onDockPreferenceChange?: (pref: ClipDockPreference) => void
+  onVideoPreviewActiveChange?: (active: boolean) => void
+  getTransientSeekOriginTime?: () => number | null
   /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
@@ -170,6 +173,8 @@ interface ClipBarRefs {
   startThumb: HTMLButtonElement
   endThumb: HTMLButtonElement
   filmTicksEl: HTMLDivElement
+  startGroupEl: HTMLDivElement
+  endGroupEl: HTMLDivElement
   startInput: HTMLInputElement
   endInput: HTMLInputElement
   startErrEl: HTMLSpanElement
@@ -190,6 +195,9 @@ interface ClipBarRefs {
   closeBtn: HTMLButtonElement
   microSummaryEl: HTMLSpanElement
   microExpandBtn: HTMLButtonElement
+  framePreviewPillEl: HTMLSpanElement
+  framePreviewTextEl: HTMLSpanElement
+  framePreviewRestoreBtn: HTMLButtonElement
   preNoticeEl: HTMLSpanElement
   exportBtn: HTMLButtonElement
   cancelBtn: HTMLButtonElement
@@ -253,19 +261,37 @@ export class ClipBarController {
   private selectedVideoStreamId: number | null = null
   private lastQualitySignature = ""
 
-  // Preview playback & live playhead state
+  // Preview playback, live frame-scrub preview & playhead state
   private previewing = false
   private loopPreview = false
+  private framePreviewPoint: "start" | "end" | null = null
+  private pendingFrameSeekSec: number | null = null
+  private frameSeekThrottleTimer: number | null = null
+  private lastFrameSeekIssuedAtMs = -Infinity
+  private lastOwnSeekTargetSec: number | null = null
+  private lastOwnSeekIssuedAtMs = -Infinity
+  private ownPauseExpectedCount = 0
+  private ownPlayExpectedCount = 0
+  private restoreSeekInFlight = false
+  private restoreSeekCleanup: (() => void) | null = null
+  private videoControlActive = false
   private previewGeneration = 0
   private previewRestore: PreviewRestoreState | null = null
   private previewTimer: number | null = null
   private playheadBoundVideo: HTMLVideoElement | null = null
   private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
+  private readonly onVideoSeekingBound = () => this.handleVideoSeekingEvent()
+  private readonly onVideoSeekedBound = () => this.handleVideoSeekedEvent()
+  private readonly onVideoPlayBound = () => this.handleVideoPlayEvent()
   private layoutResizeObserver: ResizeObserver | null = null
   private subtitleMutationObserver: MutationObserver | null = null
   private dockLayoutRafId: number | null = null
-  private dockPreference: "auto" | "top" | "bottom" = "auto"
-  private currentDockEdge: "top" | "bottom" = "bottom"
+  public dockPreference: ClipDockPreference = "external"
+  private fullscreenInnerDock: "auto" | "top" | "bottom" = "auto"
+  private currentDockEdge: "external" | "top" | "bottom" = "external"
+  private triedManualBottomDuringDodge = false
+  private externalSpacerEl: HTMLDivElement | null = null
+  private pendingInitialExternalScroll = false
   private microExpanded = false
   private readonly onViewportLayoutBound = () => this.scheduleDockLayoutUpdate()
 
@@ -281,6 +307,28 @@ export class ClipBarController {
 
   public getRange(): { startSec: number; endSec: number } {
     return { startSec: this.startSec, endSec: this.endSec }
+  }
+
+  public getCurrentDockEdge(): "external" | "top" | "bottom" {
+    return this.currentDockEdge
+  }
+
+  public getFramePreviewPoint(): "start" | "end" | null {
+    return this.framePreviewPoint
+  }
+
+  public isControllingVideo(): boolean {
+    return this.videoControlActive
+  }
+
+  public applyPersistedDockPreference(pref: ClipDockPreference): void {
+    if (pref !== "external" && pref !== "bottom" && pref !== "top") return
+    if (this.dockPreference === pref) return
+    this.dockPreference = pref
+    if (this.open && this.barEl) {
+      this.updateBarDockingLayout()
+      this.syncDockToggleLabel()
+    }
   }
 
   public getVerifiedGrant(): VerifiedPublicMediaGrantResponse | null {
@@ -477,8 +525,13 @@ export class ClipBarController {
     const video = this.deps.getVideo()
     const duration =
       video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0
+    const transientOrigin = this.deps.getTransientSeekOriginTime?.()
     const now =
-      video && Number.isFinite(video.currentTime) ? video.currentTime : 0
+      typeof transientOrigin === "number" && Number.isFinite(transientOrigin)
+        ? transientOrigin
+        : video && Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : 0
 
     // Freeze current playback time and default to "just watched 15s" ([max(0, now - 15), now])!
     this.anchorNowSec = now
@@ -494,8 +547,9 @@ export class ClipBarController {
     this.setNoticeSource(null)
     this.progress = null
     this.setVerificationErrorSource(null)
-    this.dockPreference = "auto"
+    this.fullscreenInnerDock = "auto"
     this.microExpanded = false
+    this.pendingInitialExternalScroll = this.dockPreference === "external"
     this.open = true
     this.attachPlayheadVideoListener(video)
     this.deps.onOpenStateChange?.(true)
@@ -659,13 +713,200 @@ export class ClipBarController {
     return null
   }
 
+  private resolveExternalSpacerAnchor(container: HTMLElement): HTMLElement | null {
+    if (
+      typeof document === "undefined" ||
+      container === document.body ||
+      container === document.documentElement
+    ) {
+      return null
+    }
+    let anchor: HTMLElement = container
+    let cur: HTMLElement | null = container.parentElement
+    for (let depth = 0; depth < 6 && cur; depth++) {
+      if (cur === document.body || cur === document.documentElement) break
+      const pid = cur.id || ""
+      const isPlayerWrapper =
+        pid === "playerWrap" ||
+        pid === "bilibili-player" ||
+        (typeof cur.classList?.contains === "function" &&
+          (cur.classList.contains("player-wrap") ||
+            cur.classList.contains("bili-player") ||
+            cur.classList.contains("bilibili-player")))
+      if (isPlayerWrapper) {
+        anchor = cur
+      }
+      cur = cur.parentElement
+    }
+    return anchor
+  }
+
+  private ensureExternalSpacer(anchor: HTMLElement, heightPx: number): void {
+    if (typeof document === "undefined" || !anchor.parentElement) return
+    if (!this.externalSpacerEl) {
+      const sp = document.createElement("div")
+      sp.dataset.bilishotClipSpacer = "1"
+      sp.setAttribute("aria-hidden", "true")
+      sp.style.pointerEvents = "none"
+      sp.style.width = "100%"
+      sp.style.flexShrink = "0"
+      sp.style.transition = "none"
+      this.externalSpacerEl = sp
+    }
+    if (this.externalSpacerEl.previousElementSibling !== anchor) {
+      anchor.insertAdjacentElement("afterend", this.externalSpacerEl)
+    }
+    const safeH = Math.max(0, Math.round(heightPx))
+    const targetStr = `${safeH}px`
+    if (this.externalSpacerEl.style.height !== targetStr) {
+      this.externalSpacerEl.style.height = targetStr
+    }
+  }
+
+  private removeExternalSpacer(): void {
+    if (this.externalSpacerEl) {
+      this.externalSpacerEl.remove()
+      this.externalSpacerEl = null
+    }
+  }
+
+  private isFullscreenOrWebFullscreen(
+    container: HTMLElement,
+    cRect: DOMRect,
+    vw: number
+  ): boolean {
+    const doc =
+      typeof document !== "undefined"
+        ? (document as Document & { webkitFullscreenElement?: Element | null })
+        : null
+    if (doc && (doc.fullscreenElement || doc.webkitFullscreenElement)) {
+      return true
+    }
+    const screenMode = (container.getAttribute?.("data-screen") || "").trim().toLowerCase()
+    if (screenMode === "web" || screenMode === "full" || screenMode === "fullscreen") {
+      return true
+    }
+    const cl = container.classList
+    if (
+      cl &&
+      (cl.contains("bpx-state-web-fullscreen") ||
+        cl.contains("bilibili-player-fullscreen-web") ||
+        cl.contains("webfullscreen"))
+    ) {
+      return true
+    }
+    if (doc?.body?.classList?.contains?.("player-mode-webfullscreen")) {
+      return true
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const cs = window.getComputedStyle(container)
+      const vh = typeof window.innerHeight === "number" ? window.innerHeight : 0
+      if (
+        cs.position === "fixed" &&
+        cRect.top <= 2 &&
+        vh > 0 &&
+        cRect.bottom >= vh - 2 &&
+        vw > 0 &&
+        cRect.width >= vw - 2
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private canCurrentlyUseExternalDock(): boolean {
+    if (typeof window === "undefined" || typeof window.innerHeight !== "number") return false
+    const rawInnerH = window.innerHeight
+    const rawDocClientH =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientHeight === "number" &&
+      document.documentElement.clientHeight > 0
+        ? document.documentElement.clientHeight
+        : 0
+    const vh =
+      rawInnerH > 0 && rawDocClientH > 0
+        ? Math.min(rawInnerH, rawDocClientH)
+        : rawDocClientH || rawInnerH
+    if (vh < 340) return false
+    const container = this.resolvePlayerContainerElement()
+    if (!container || typeof container.getBoundingClientRect !== "function") return false
+    const cRect = container.getBoundingClientRect()
+    if (cRect.width <= 0 || cRect.height <= 0) return false
+    const rawInnerW =
+      typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 0
+    const rawDocClientW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    const vw =
+      rawInnerW > 0 && rawDocClientW > 0
+        ? Math.min(rawInnerW, rawDocClientW)
+        : rawDocClientW || rawInnerW
+    if (this.isFullscreenOrWebFullscreen(container, cRect, vw)) return false
+    if (this.externalSpacerEl && this.externalSpacerEl.isConnected) return true
+    const anchor = this.resolveExternalSpacerAnchor(container) ?? container
+    const anchorRect =
+      anchor !== container && typeof anchor.getBoundingClientRect === "function"
+        ? anchor.getBoundingClientRect()
+        : cRect
+    const playerBottom = Math.max(cRect.bottom, anchorRect.bottom)
+    const availBelow = Math.floor(vh - Math.ceil(playerBottom) - 10)
+    if (availBelow >= 64) return true
+    // On scrollable pages where player sits low in the initial viewport, spacer + gentle scroll can accommodate external dock
+    const docEl = typeof document !== "undefined" ? document.documentElement : null
+    const canScrollPage = Boolean(
+      anchor !== document.body &&
+        playerBottom > 164 &&
+        docEl &&
+        typeof window.scrollBy === "function"
+    )
+    return canScrollPage
+  }
+
   private syncDockToggleLabel(): void {
     if (!this.refs?.dockToggleBtn) return
     const locale = getUiLocale()
-    this.refs.dockToggleBtn.textContent =
-      this.currentDockEdge === "bottom"
-        ? t("移至顶部", "Dock top", locale)
-        : t("移至底部", "Dock bottom", locale)
+    const btn = this.refs.dockToggleBtn
+    if (this.currentDockEdge !== "top" || this.dockPreference !== "bottom") {
+      this.triedManualBottomDuringDodge = false
+    }
+    if (this.currentDockEdge === "external") {
+      btn.textContent = t("移入画面", "Inside", locale)
+      const tip = t(
+        "当前停在播放器下方外侧（不挡画面）；点击移入画面内底部",
+        "Docked below player (zero video overlap); click to dock inside player",
+        locale
+      )
+      btn.title = tip
+      btn.setAttribute("aria-label", tip)
+    } else if (this.currentDockEdge === "bottom") {
+      btn.textContent = t("移至顶部", "Dock top", locale)
+      const tip = t("移至播放器画面内顶部", "Move clip bar to top of player", locale)
+      btn.title = tip
+      btn.setAttribute("aria-label", tip)
+    } else if (
+      this.canCurrentlyUseExternalDock() &&
+      (this.dockPreference !== "bottom" || this.triedManualBottomDuringDodge)
+    ) {
+      btn.textContent = t("外置底部", "Outside", locale)
+      const tip = t(
+        "移回播放器下方外侧（不挡画面）",
+        "Dock below player outside video",
+        locale
+      )
+      btn.title = tip
+      btn.setAttribute("aria-label", tip)
+    } else {
+      btn.textContent = t("移至底部", "Dock bottom", locale)
+      const tip = t("移至播放器画面内底部", "Move clip bar to bottom of player", locale)
+      btn.title = tip
+      btn.setAttribute("aria-label", tip)
+    }
   }
 
   private scheduleDockLayoutUpdate(): void {
@@ -770,7 +1011,7 @@ export class ClipBarController {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["style", "class", "hidden"]
+        attributeFilter: ["style", "class", "hidden", "data-screen"]
       })
       this.subtitleMutationObserver = mo
     }
@@ -807,11 +1048,168 @@ export class ClipBarController {
     const container = this.resolvePlayerContainerElement()
     if (!container || typeof container.getBoundingClientRect !== "function") return
 
-    const cRect = container.getBoundingClientRect()
+    let cRect = container.getBoundingClientRect()
     if (cRect.width <= 0 || cRect.height <= 0) return
 
     const barRect = this.barEl.getBoundingClientRect()
-    const isFullscreen = Boolean(typeof document !== "undefined" && document.fullscreenElement)
+
+    // R3-P2-3: Respect `document.documentElement.clientWidth` so desktop vertical scrollbars (~15px)
+    // never clip the right edge of ClipBar or its buttons!
+    const rawInnerW =
+      typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 0
+    const rawDocClientW =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientWidth === "number" &&
+      document.documentElement.clientWidth > 0
+        ? document.documentElement.clientWidth
+        : 0
+    const vw =
+      rawInnerW > 0 && rawDocClientW > 0
+        ? Math.min(rawInnerW, rawDocClientW)
+        : rawDocClientW || rawInnerW
+
+    const rawInnerH =
+      typeof window.innerHeight === "number" && window.innerHeight > 0 ? window.innerHeight : 0
+    const rawDocClientH =
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      typeof document.documentElement.clientHeight === "number" &&
+      document.documentElement.clientHeight > 0
+        ? document.documentElement.clientHeight
+        : 0
+    const vh =
+      rawInnerH > 0 && rawDocClientH > 0
+        ? Math.min(rawInnerH, rawDocClientH)
+        : rawDocClientH || rawInnerH
+
+    const isFsOrWebFs = this.isFullscreenOrWebFullscreen(container, cRect, vw)
+
+    // === 1) Non-fullscreen External Bottom Dock (default `dockPreference === "external"`) ===
+    if (!isFsOrWebFs && this.dockPreference === "external" && vh >= 340) {
+      const spacerAnchor = this.resolveExternalSpacerAnchor(container)
+      let anchorRect =
+        spacerAnchor &&
+        spacerAnchor !== container &&
+        typeof spacerAnchor.getBoundingClientRect === "function"
+          ? spacerAnchor.getBoundingClientRect()
+          : cRect
+      const gap = 4
+      const extVw = vw > 0 ? vw : Math.max(cRect.width, anchorRect.width)
+      const computeExternalHoriz = (rect: DOMRect) => {
+        const rawLeft = extVw > 0 ? Math.max(0, rect.left) : rect.left
+        const rawRight = extVw > 0 ? Math.min(extVw, rect.right) : rect.right
+        const touchesEdge = rect.left < 4 || (extVw > 0 && rect.right > extVw - 4)
+        const sidePad = touchesEdge ? 6 : 0
+        const safeLeft = Math.max(sidePad, Math.round(rawLeft))
+        const safeRight =
+          extVw > 0 ? Math.min(extVw - sidePad, Math.round(rawRight)) : Math.round(rawRight)
+        const maxAllowedW = extVw > 0 ? Math.max(168, extVw - sidePad * 2) : 1200
+        const barW = clampNumber(safeRight - safeLeft, 168, maxAllowedW)
+        return { safeLeft, barW }
+      }
+
+      const prevMaxH = this.barEl.style.maxHeight
+      let horiz = computeExternalHoriz(anchorRect.width > 0 ? anchorRect : cRect)
+      this.barEl.classList.add("bs-clip-external")
+      this.barEl.classList.remove("bs-clip-micro", "is-micro-expanded")
+      this.barEl.classList.toggle("bs-clip-compact", horiz.barW < 560)
+      this.barEl.classList.toggle("bs-clip-ultra-narrow", horiz.barW < 430)
+      this.barEl.style.width = `${Math.round(horiz.barW)}px`
+      this.barEl.style.maxHeight = "none"
+      const naturalExternalH = Math.ceil(
+        this.barEl.getBoundingClientRect().height ||
+          this.barEl.scrollHeight ||
+          barRect.height ||
+          156
+      )
+
+      if (spacerAnchor) {
+        this.ensureExternalSpacer(spacerAnchor, naturalExternalH + gap + 10)
+      }
+
+      let playerBottom = Math.max(cRect.bottom, anchorRect.bottom)
+      let topBelow = Math.ceil(playerBottom) + gap
+      let availBelow = Math.floor(vh - topBelow - 6)
+
+      // On first open / explicit switch to external on a scrollable widescreen/short-laptop page
+      // where the player sits near the bottom of the viewport, insert spacer & nudge scroll once
+      // so both the player and the entire external clip dock sit comfortably in view!
+      if (
+        this.pendingInitialExternalScroll &&
+        availBelow < naturalExternalH + 4 &&
+        spacerAnchor &&
+        typeof window.scrollBy === "function"
+      ) {
+        if (!this.verifyingMedia) {
+          this.pendingInitialExternalScroll = false
+        }
+        const maxSafeScroll = Math.max(0, Math.floor(playerBottom - 160))
+        const desiredScroll = Math.min(
+          maxSafeScroll,
+          Math.max(0, naturalExternalH + 8 - Math.max(0, availBelow))
+        )
+        if (desiredScroll > 4) {
+          window.scrollBy(0, desiredScroll)
+          cRect = container.getBoundingClientRect()
+          anchorRect =
+            spacerAnchor !== container ? spacerAnchor.getBoundingClientRect() : cRect
+          horiz = computeExternalHoriz(anchorRect.width > 0 ? anchorRect : cRect)
+          playerBottom = Math.max(cRect.bottom, anchorRect.bottom)
+          topBelow = Math.ceil(playerBottom) + gap
+          availBelow = Math.floor(vh - topBelow - 6)
+        }
+      } else if (!this.verifyingMedia) {
+        this.pendingInitialExternalScroll = false
+      }
+
+      const alreadyMountedExternal = this.currentDockEdge === "external"
+      if (availBelow >= 64 || alreadyMountedExternal) {
+        this.currentDockEdge = "external"
+        this.barEl.dataset.dockEdge = "external"
+        if (this.refs?.microExpandBtn) {
+          this.refs.microExpandBtn.hidden = true
+        }
+
+        const safeMaxH = Math.max(naturalExternalH + 6, vh - 16)
+        this.barEl.style.width = `${Math.round(horiz.barW)}px`
+        this.barEl.style.left = `${Math.round(horiz.safeLeft)}px`
+        this.barEl.style.right = "auto"
+        this.barEl.style.transform = "none"
+        this.barEl.style.top = `${topBelow}px`
+        this.barEl.style.bottom = "auto"
+        this.barEl.style.maxHeight = `${safeMaxH}px`
+
+        const actualRect = this.barEl.getBoundingClientRect()
+        if (actualRect.width > 0 && actualRect.height > 0) {
+          const dx = Math.round(horiz.safeLeft) - Math.round(actualRect.left)
+          const dy = topBelow - Math.round(actualRect.top)
+          if (Math.abs(dx) > 1) {
+            this.barEl.style.left = `${Math.round(horiz.safeLeft + dx)}px`
+          }
+          if (Math.abs(dy) > 1) {
+            this.barEl.style.top = `${Math.round(topBelow + dy)}px`
+          }
+        }
+
+        if (spacerAnchor) {
+          const renderedH = Math.ceil(
+            this.barEl.getBoundingClientRect().height || naturalExternalH
+          )
+          this.ensureExternalSpacer(spacerAnchor, renderedH + gap + 10)
+        }
+        this.syncDockToggleLabel()
+        this.syncThumbSplay()
+        this.emitDockLayoutInfo(cRect, true)
+        return
+      }
+
+      this.barEl.style.maxHeight = prevMaxH
+      this.removeExternalSpacer()
+    }
+
+    this.pendingInitialExternalScroll = false
+    this.removeExternalSpacer()
 
     // P2-R3-2: Measure the HIGHEST top edge across native progress bar & bottom control bar
     // so neither standard nor compact clip bar ever overlaps the progress bar even by 1px!
@@ -836,22 +1234,6 @@ export class ClipBarController {
         bottomOffsetPx = Math.round(clampNumber(cRect.bottom - minCtrlTop + 10, 48, 120))
       }
     }
-
-    // R3-P2-3: Respect `document.documentElement.clientWidth` so desktop vertical scrollbars (~15px)
-    // never clip the right edge of ClipBar or its buttons!
-    const rawInnerW =
-      typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 0
-    const rawDocClientW =
-      typeof document !== "undefined" &&
-      document.documentElement &&
-      typeof document.documentElement.clientWidth === "number" &&
-      document.documentElement.clientWidth > 0
-        ? document.documentElement.clientWidth
-        : 0
-    const vw =
-      rawInnerW > 0 && rawDocClientW > 0
-        ? Math.min(rawInnerW, rawDocClientW)
-        : rawDocClientW || rawInnerW
     const visLeft = vw > 0 ? Math.max(0, cRect.left) : cRect.left
     const visRight = vw > 0 ? Math.min(vw, cRect.right) : cRect.right
     const visWidth = vw > 0 ? Math.max(168, Math.floor(visRight - visLeft)) : cRect.width
@@ -944,8 +1326,12 @@ export class ClipBarController {
       // Unified safe-zone policy for BOTH standard and `.bs-clip-compact`:
       // Manual "bottom" is strictly a safe-range preference — if bottom collides with visible
       // subtitles (now or appearing during preview), automatically relocate to top safe-zone!
+      const effectiveInnerPref =
+        this.dockPreference === "top" || this.dockPreference === "bottom"
+          ? this.dockPreference
+          : this.fullscreenInnerDock
       let dockEdge: "top" | "bottom" = "bottom"
-      if (this.dockPreference === "top") {
+      if (effectiveInnerPref === "top") {
         dockEdge = !topOccludesSub || bottomOccludesSub ? "top" : "bottom"
       } else if (bottomOccludesSub && !topOccludesSub) {
         dockEdge = "top"
@@ -987,52 +1373,12 @@ export class ClipBarController {
       return
     }
 
-    const naturalBarH = Math.max(120, this.barEl.scrollHeight || barRect.height || 175)
-
-    if (!isFullscreen) {
-      const gap = 8
-      const edgeMargin = 8
-      const minExternalHeight = 56
-      const topBelow = Math.ceil(cRect.bottom + gap)
-      const availBelow = Math.floor(window.innerHeight - topBelow - edgeMargin)
-      const availAbove = Math.floor(cRect.top - gap - edgeMargin)
-
-      if (availBelow >= minExternalHeight || availAbove >= minExternalHeight) {
-        this.barEl.classList.remove("bs-clip-compact")
-        this.barEl.classList.remove("bs-clip-ultra-narrow")
-        this.barEl.classList.remove("bs-clip-micro")
-        this.barEl.classList.add("bs-clip-external")
-        this.barEl.style.right = ""
-        this.barEl.style.transform = ""
-        const extVw = vw > 0 ? vw : cRect.width
-        const barW = Math.min(720, Math.max(180, extVw - 16))
-        this.barEl.style.width = `${Math.round(barW)}px`
-        const left = clampNumber(
-          visLeft + (visWidth - barW) / 2,
-          8,
-          Math.max(8, extVw - barW - 8)
-        )
-        const dockBelow = availBelow >= naturalBarH || availBelow >= availAbove
-        this.barEl.style.left = `${Math.round(left)}px`
-        if (dockBelow) {
-          // Strict invariant: NEVER pull top above cRect.bottom + gap; constrain maxHeight to available space below.
-          this.barEl.style.top = `${topBelow}px`
-          this.barEl.style.bottom = ""
-          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availBelow)}px`
-        } else {
-          // Strict invariant: pin bottom edge above cRect.top - gap; constrain maxHeight to available space above.
-          this.barEl.style.top = "auto"
-          this.barEl.style.bottom = `${Math.ceil(window.innerHeight - cRect.top + gap)}px`
-          this.barEl.style.maxHeight = `${Math.max(minExternalHeight, availAbove)}px`
-        }
-        this.syncThumbSplay()
-        this.emitDockLayoutInfo(cRect, true)
-        return
-      }
-    }
-
     // P2-R5-3 & P2-R4-3: Ultra-short viewport fallback (e.g. 930x235) — strictly respect BOTH visible
-    // subtitle rect AND native progress bar, AND honor `dockPreference` when no subtitle blocks bottom!
+    // subtitle rect AND native progress bar, AND honor inner dock preference when no subtitle blocks bottom!
+    const effectiveShortInnerPref =
+      this.dockPreference === "top" || this.dockPreference === "bottom"
+        ? this.dockPreference
+        : this.fullscreenInnerDock
     this.barEl.classList.remove("bs-clip-external")
     this.barEl.classList.add("bs-clip-compact")
     this.barEl.classList.toggle("bs-clip-ultra-narrow", isUltraNarrowViewport)
@@ -1042,12 +1388,12 @@ export class ClipBarController {
     if (!subRect) {
       // No visible subtitles -> entire band above native progress/control bar is safe!
       const availInside = Math.max(36, Math.floor(bottomLimit - topBarTop - 6))
-      useBottomBand = this.dockPreference !== "top"
+      useBottomBand = effectiveShortInnerPref !== "top"
       strictMaxH = availInside
-    } else if (this.dockPreference !== "top" && rawAvailBelowSub >= 44) {
+    } else if (effectiveShortInnerPref !== "top" && rawAvailBelowSub >= 44) {
       useBottomBand = true
       strictMaxH = rawAvailBelowSub
-    } else if (this.dockPreference === "top" && rawAvailAboveSub >= 36) {
+    } else if (effectiveShortInnerPref === "top" && rawAvailAboveSub >= 36) {
       useBottomBand = false
       strictMaxH = rawAvailAboveSub
     } else {
@@ -1147,19 +1493,267 @@ export class ClipBarController {
     r.endThumb.style.setProperty("--bs-thumb-dx", "0px")
   }
 
+  private syncVideoControlActive(): void {
+    const next = Boolean(
+      this.previewing ||
+        this.framePreviewPoint !== null ||
+        this.restoreSeekInFlight ||
+        (this.busy && (this.preferredEngine === "recorder" || !this.hasVerifiedDash()))
+    )
+    if (this.videoControlActive !== next) {
+      this.videoControlActive = next
+      this.deps.onVideoPreviewActiveChange?.(next)
+    }
+  }
+
+  private clearFrameSeekThrottle(): void {
+    if (this.frameSeekThrottleTimer !== null) {
+      if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+        window.clearTimeout(this.frameSeekThrottleTimer)
+      } else {
+        globalThis.clearTimeout(this.frameSeekThrottleTimer)
+      }
+      this.frameSeekThrottleTimer = null
+    }
+    this.pendingFrameSeekSec = null
+  }
+
+  private clearRestoreSeekIsolation(): void {
+    if (this.restoreSeekCleanup) {
+      const fn = this.restoreSeekCleanup
+      this.restoreSeekCleanup = null
+      fn()
+    }
+    this.restoreSeekInFlight = false
+  }
+
+  private beginRestoreSeekIsolation(video: HTMLVideoElement): void {
+    this.clearRestoreSeekIsolation()
+    if (typeof video.addEventListener !== "function") {
+      return
+    }
+    this.restoreSeekInFlight = true
+    this.syncVideoControlActive()
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (typeof video.removeEventListener === "function") {
+        video.removeEventListener("seeked", onSeeked)
+      }
+      globalThis.clearTimeout(timer)
+      this.restoreSeekCleanup = null
+      this.restoreSeekInFlight = false
+      this.syncVideoControlActive()
+    }
+    const onSeeked = () => finish()
+    video.addEventListener("seeked", onSeeked, { once: true })
+    const timer = globalThis.setTimeout(finish, 360)
+    this.restoreSeekCleanup = () => {
+      if (settled) return
+      settled = true
+      if (typeof video.removeEventListener === "function") {
+        video.removeEventListener("seeked", onSeeked)
+      }
+      globalThis.clearTimeout(timer)
+    }
+  }
+
+  private performOwnVideoSeek(video: HTMLVideoElement, targetSec: number): void {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    this.lastOwnSeekTargetSec = targetSec
+    this.lastOwnSeekIssuedAtMs = now
+    video.currentTime = targetSec
+  }
+
+  private ensurePreviewRestoreCaptured(video: HTMLVideoElement): void {
+    const curSnapshot = this.deps.getMediaSnapshot()
+    if (
+      this.previewRestore &&
+      this.previewRestore.video === video &&
+      isSameMediaSnapshot(this.previewRestore.snapshot, curSnapshot)
+    ) {
+      return
+    }
+    const transientOrigin = this.deps.getTransientSeekOriginTime?.()
+    const originTime =
+      typeof transientOrigin === "number" && Number.isFinite(transientOrigin)
+        ? transientOrigin
+        : Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : 0
+    this.previewRestore = {
+      video,
+      snapshot: curSnapshot,
+      previewGen: ++this.previewGeneration,
+      currentTime: originTime,
+      paused: Boolean(video.paused),
+      muted: Boolean(video.muted),
+      playbackRate:
+        Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1
+    }
+  }
+
+  private abandonPreviewControlOnExternalUserAction(): void {
+    if (this.previewTimer !== null) {
+      window.clearInterval(this.previewTimer)
+      this.previewTimer = null
+    }
+    this.clearFrameSeekThrottle()
+    this.clearRestoreSeekIsolation()
+    this.previewing = false
+    this.framePreviewPoint = null
+    this.previewRestore = null
+    this.lastOwnSeekTargetSec = null
+    this.syncVideoControlActive()
+    if (this.open) {
+      this.syncDom()
+    }
+  }
+
+  private handleVideoSeekingEvent(): void {
+    if (this.busy || !this.previewRestore || this.restoreSeekInFlight) return
+    const video = this.playheadBoundVideo
+    if (!video) return
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    const isOwnTarget =
+      this.lastOwnSeekTargetSec !== null &&
+      Math.abs(video.currentTime - this.lastOwnSeekTargetSec) <= 0.45 &&
+      now - this.lastOwnSeekIssuedAtMs < 1600
+    const isLoopTarget = this.previewing && Math.abs(video.currentTime - this.startSec) <= 0.45
+    if (isOwnTarget || isLoopTarget) {
+      return
+    }
+    // User dragged the native Bilibili progress bar externally -> relinquish preview restore!
+    this.abandonPreviewControlOnExternalUserAction()
+  }
+
+  private handleVideoSeekedEvent(): void {
+    this.syncPlayheadPosition()
+    const video = this.playheadBoundVideo
+    if (
+      video &&
+      this.pendingFrameSeekSec !== null &&
+      this.framePreviewPoint !== null &&
+      !this.busy
+    ) {
+      this.flushPendingFrameSeek(video, true)
+    }
+  }
+
+  private handleVideoPlayEvent(): void {
+    if (this.ownPlayExpectedCount > 0) {
+      this.ownPlayExpectedCount--
+      return
+    }
+    if (
+      this.framePreviewPoint !== null &&
+      !this.previewing &&
+      !this.busy &&
+      !this.restoreSeekInFlight
+    ) {
+      // User resumed normal playback outside ClipBar -> exit freeze-frame preview & relinquish restore
+      this.abandonPreviewControlOnExternalUserAction()
+    }
+  }
+
+  private flushPendingFrameSeek(video: HTMLVideoElement, immediate: boolean): void {
+    if (this.pendingFrameSeekSec === null || this.busy) return
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    const isStillSeeking =
+      Boolean((video as HTMLVideoElement & { seeking?: boolean }).seeking) &&
+      now - this.lastOwnSeekIssuedAtMs < 240
+    const withinThrottle = !immediate && now - this.lastFrameSeekIssuedAtMs < 48
+
+    if (isStillSeeking || withinThrottle) {
+      if (this.frameSeekThrottleTimer === null) {
+        const waitMs = isStillSeeking
+          ? 48
+          : Math.max(12, Math.ceil(48 - (now - this.lastFrameSeekIssuedAtMs)))
+        const setT =
+          typeof window !== "undefined" && typeof window.setTimeout === "function"
+            ? window.setTimeout.bind(window)
+            : globalThis.setTimeout.bind(globalThis)
+        this.frameSeekThrottleTimer = setT(() => {
+          this.frameSeekThrottleTimer = null
+          const curVideo = this.deps.getVideo()
+          if (curVideo && this.open && !this.busy && this.framePreviewPoint !== null) {
+            this.flushPendingFrameSeek(curVideo, false)
+          }
+        }, waitMs) as unknown as number
+      }
+      return
+    }
+
+    if (this.frameSeekThrottleTimer !== null) {
+      globalThis.clearTimeout(this.frameSeekThrottleTimer)
+      this.frameSeekThrottleTimer = null
+    }
+    const target = this.pendingFrameSeekSec
+    this.pendingFrameSeekSec = null
+    this.lastFrameSeekIssuedAtMs = now
+    if (Math.abs(video.currentTime - target) >= 0.01) {
+      this.performOwnVideoSeek(video, target)
+    }
+    this.syncPlayheadPosition()
+  }
+
+  /**
+   * Freezes playback and seeks `<video>` to the active A/B handle frame with coalescing throttle
+   * (preventing decoder seek storms while keeping Stitch auto-capture 100% isolated).
+   */
+  public previewFrameAt(
+    which: "start" | "end",
+    targetSec: number,
+    options: { immediate?: boolean } = {}
+  ): void {
+    if (this.busy) return
+    const snapshot = this.deps.getMediaSnapshot()
+    const video = snapshot.videoEl
+    if (!video) return
+
+    // If range playback preview was running, pause the loop interval while keeping the original `previewRestore`!
+    if (this.previewTimer !== null) {
+      window.clearInterval(this.previewTimer)
+      this.previewTimer = null
+    }
+    this.previewing = false
+
+    this.clearRestoreSeekIsolation()
+    this.ensurePreviewRestoreCaptured(video)
+    this.framePreviewPoint = which
+    // Activate isolation guard BEFORE pausing/seeking so zero synchronous or microtask listeners misfire!
+    this.syncVideoControlActive()
+
+    if (!video.paused && typeof video.pause === "function") {
+      this.ownPauseExpectedCount++
+      video.pause()
+    }
+
+    const dur = this.getEffectiveDuration()
+    const clampedTarget =
+      dur > 0 ? clampNumber(targetSec, 0, Math.max(0, dur)) : Math.max(0, targetSec)
+    this.pendingFrameSeekSec = Math.round(clampedTarget * 100) / 100
+    this.flushPendingFrameSeek(video, Boolean(options.immediate))
+  }
+
   private attachPlayheadVideoListener(video: HTMLVideoElement | null): void {
     this.detachPlayheadVideoListener()
     if (!video || typeof video.addEventListener !== "function") return
     this.playheadBoundVideo = video
     video.addEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
-    video.addEventListener("seeked", this.onPlayheadTimeUpdateBound)
+    video.addEventListener("seeking", this.onVideoSeekingBound)
+    video.addEventListener("seeked", this.onVideoSeekedBound)
+    video.addEventListener("play", this.onVideoPlayBound)
   }
 
   private detachPlayheadVideoListener(): void {
     if (!this.playheadBoundVideo) return
     if (typeof this.playheadBoundVideo.removeEventListener === "function") {
       this.playheadBoundVideo.removeEventListener("timeupdate", this.onPlayheadTimeUpdateBound)
-      this.playheadBoundVideo.removeEventListener("seeked", this.onPlayheadTimeUpdateBound)
+      this.playheadBoundVideo.removeEventListener("seeking", this.onVideoSeekingBound)
+      this.playheadBoundVideo.removeEventListener("seeked", this.onVideoSeekedBound)
+      this.playheadBoundVideo.removeEventListener("play", this.onVideoPlayBound)
     }
     this.playheadBoundVideo = null
   }
@@ -1261,7 +1855,9 @@ export class ClipBarController {
       window.clearInterval(this.previewTimer)
       this.previewTimer = null
     }
+    this.clearFrameSeekThrottle()
     this.previewing = false
+    this.framePreviewPoint = null
     const snap = this.previewRestore
     this.previewRestore = null
     if (
@@ -1271,18 +1867,30 @@ export class ClipBarController {
       !this.deps.isDrmDetected() &&
       isSameMediaSnapshot(snap.snapshot, this.deps.getMediaSnapshot())
     ) {
+      // Keep isolation active while restoring original time & playback state
+      this.videoControlActive = true
+      this.deps.onVideoPreviewActiveChange?.(true)
       snap.video.playbackRate = snap.playbackRate
       snap.video.muted = snap.muted
-      if (snap.paused) {
+      if (snap.paused && typeof snap.video.pause === "function") {
+        if (!snap.video.paused) this.ownPauseExpectedCount++
         snap.video.pause()
       }
       if (Number.isFinite(snap.currentTime)) {
-        snap.video.currentTime = snap.currentTime
+        const needsSeek = Math.abs(snap.video.currentTime - snap.currentTime) >= 0.02
+        if (needsSeek) {
+          this.beginRestoreSeekIsolation(snap.video)
+        }
+        this.performOwnVideoSeek(snap.video, snap.currentTime)
       }
-      if (!snap.paused) {
+      if (!snap.paused && typeof snap.video.play === "function") {
+        this.ownPlayExpectedCount++
         void snap.video.play().catch(() => {})
       }
+    } else if (!restoreState) {
+      this.clearRestoreSeekIsolation()
     }
+    this.syncVideoControlActive()
     this.syncDom()
   }
 
@@ -1298,18 +1906,18 @@ export class ClipBarController {
     const val = validateClipRange(this.startSec, this.endSec, this.getEffectiveDuration())
     if (!val.valid) return
 
+    this.clearFrameSeekThrottle()
+    this.clearRestoreSeekIsolation()
+    this.ensurePreviewRestoreCaptured(video)
     const previewGen = ++this.previewGeneration
-    this.previewRestore = {
-      video,
-      snapshot,
-      previewGen,
-      currentTime: video.currentTime,
-      paused: video.paused,
-      muted: video.muted,
-      playbackRate: video.playbackRate
+    if (this.previewRestore) {
+      this.previewRestore.previewGen = previewGen
     }
+    this.framePreviewPoint = null
     this.previewing = true
-    video.currentTime = this.startSec
+    this.syncVideoControlActive()
+    this.performOwnVideoSeek(video, this.startSec)
+    this.ownPlayExpectedCount++
     void video.play().catch(() => {})
 
     this.previewTimer = window.setInterval(() => {
@@ -1330,8 +1938,11 @@ export class ClipBarController {
       this.syncPlayheadPosition()
       if (v.currentTime >= this.endSec - 0.04) {
         if (this.loopPreview) {
-          v.currentTime = this.startSec
-          void v.play().catch(() => {})
+          this.performOwnVideoSeek(v, this.startSec)
+          if (v.paused) {
+            this.ownPlayExpectedCount++
+            void v.play().catch(() => {})
+          }
         } else {
           this.stopPreview(true)
         }
@@ -1344,6 +1955,8 @@ export class ClipBarController {
   public close(options: { restorePreview?: boolean } = {}): void {
     const hadComplianceBanner = Boolean(this.complianceBlockedBanner)
     this.removeComplianceBlockedBanner(false)
+    this.removeExternalSpacer()
+    this.pendingInitialExternalScroll = false
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
     this.detachLayoutObservers()
@@ -1352,6 +1965,7 @@ export class ClipBarController {
     this.cancelActiveJob()
     const wasOpen = this.open
     this.open = false
+    this.syncVideoControlActive()
     this.setNoticeSource(null)
     this.setVerificationErrorSource(null)
     this.progress = null
@@ -1413,9 +2027,15 @@ export class ClipBarController {
       this.endSec = w.endSec
     } else {
       const now =
-        !this.previewing && video && Number.isFinite(video.currentTime)
+        !this.previewing &&
+        this.framePreviewPoint === null &&
+        !this.previewRestore &&
+        video &&
+        Number.isFinite(video.currentTime)
           ? video.currentTime
-          : this.anchorNowSec
+          : this.previewRestore
+            ? this.previewRestore.currentTime
+            : this.anchorNowSec
       const safeStart = Math.max(0, Math.round(now * 10) / 10)
       const safeEnd =
         dur > 0 ? Math.min(dur, safeStart + 15) : safeStart + 15
@@ -1424,6 +2044,7 @@ export class ClipBarController {
     }
     this.startDraftError = null
     this.endDraftError = null
+    this.previewFrameAt("start", this.startSec, { immediate: true })
     this.syncDom(true)
   }
 
@@ -1552,6 +2173,7 @@ export class ClipBarController {
     }
     this.busy = false
     this.progress = null
+    this.syncVideoControlActive()
   }
 
   private adjustPoint(which: "start" | "end", delta: number): void {
@@ -1562,9 +2184,11 @@ export class ClipBarController {
     if (which === "start") {
       this.startSec = Math.round(clampNumber(this.startSec + delta, 0, maxDur) * 10) / 10
       this.startDraftError = null
+      this.previewFrameAt("start", this.startSec, { immediate: true })
     } else {
       this.endSec = Math.round(clampNumber(this.endSec + delta, 0, maxDur) * 10) / 10
       this.endDraftError = null
+      this.previewFrameAt("end", this.endSec, { immediate: true })
     }
     this.syncDom(true)
   }
@@ -1636,6 +2260,8 @@ export class ClipBarController {
     if (this.busy) return
     if (this.previewing) {
       this.stopPreview(true)
+    } else {
+      this.clearFrameSeekThrottle()
     }
 
     const compliance = this.getComplianceStatus()
@@ -1697,6 +2323,10 @@ export class ClipBarController {
 
     const useRecorder =
       forceRecorder || this.preferredEngine === "recorder" || !grant.hasDash || !grant.playInfo
+    if (useRecorder) {
+      this.stopPreview(false)
+    }
+    this.syncVideoControlActive()
 
     const checkPerms = this.deps.checkPermissions ?? checkClipPermissions
     const reqPerms = this.deps.requestPermissions ?? requestClipPermissions
@@ -1940,6 +2570,7 @@ export class ClipBarController {
         this.busy = false
         this.activeJobController = null
         this.progress = null
+        this.syncVideoControlActive()
         this.syncDom()
       }
     }
@@ -2043,10 +2674,55 @@ export class ClipBarController {
     dockToggleBtn.textContent = t("移至顶部", "Move top", locale)
     dockToggleBtn.addEventListener("click", (e) => {
       e.stopPropagation()
-      const wantEdge = this.currentDockEdge === "bottom" ? "top" : "bottom"
-      this.dockPreference = wantEdge
+      const canExternal = this.canCurrentlyUseExternalDock()
+      if (!canExternal) {
+        // In fullscreen / web-fullscreen / ultra-short viewport: toggle inner bottom <-> top
+        // WITHOUT overwriting a saved `"external"` preference so exiting fullscreen auto-returns external!
+        const nextInner: "top" | "bottom" = this.currentDockEdge === "bottom" ? "top" : "bottom"
+        if (this.dockPreference === "external") {
+          this.fullscreenInnerDock = nextInner
+        } else {
+          this.dockPreference = nextInner
+          this.deps.onDockPreferenceChange?.(nextInner)
+        }
+        this.updateBarDockingLayout()
+        if (nextInner === "bottom" && this.currentDockEdge !== "bottom") {
+          this.deps.showToast(
+            t(
+              "底部正显示字幕，已先留在上方避让；字幕消失后自动回底",
+              "Subtitles are visible at the bottom; keeping top dock until clear.",
+              getUiLocale()
+            ),
+            "info"
+          )
+        }
+        return
+      }
+
+      // Non-fullscreen 3-state cycle: external (default) -> bottom (in-player) -> top (in-player) -> external
+      // If currently dodging bottom subtitles from `dockPreference === "bottom"` without having tried manual bottom yet,
+      // test manual `"bottom"` once (preserving auto-return when subtitles clear) before advancing to `"external"`.
+      const isDodgingFromBottom =
+        this.currentDockEdge === "top" &&
+        this.dockPreference === "bottom" &&
+        !this.triedManualBottomDuringDodge
+      const wantPref: ClipDockPreference = isDodgingFromBottom
+        ? "bottom"
+        : this.currentDockEdge === "external"
+          ? "bottom"
+          : this.currentDockEdge === "bottom"
+            ? "top"
+            : "external"
+      this.dockPreference = wantPref
+      if (wantPref === "external") {
+        this.triedManualBottomDuringDodge = false
+        this.pendingInitialExternalScroll = true
+      }
+      this.deps.onDockPreferenceChange?.(wantPref)
       this.updateBarDockingLayout()
-      if (wantEdge === "bottom" && this.currentDockEdge !== "bottom") {
+      if (wantPref === "bottom" && this.currentDockEdge !== "bottom") {
+        this.triedManualBottomDuringDodge = true
+        this.syncDockToggleLabel()
         this.deps.showToast(
           t(
             "底部正显示字幕，已先留在上方避让；字幕消失后自动回底",
@@ -2152,6 +2828,7 @@ export class ClipBarController {
         this.endSec = next.endSec
         this.startDraftError = null
         this.endDraftError = null
+        this.previewFrameAt("start", this.startSec, { immediate: true })
         this.syncDom(true)
       }
     })
@@ -2175,8 +2852,11 @@ export class ClipBarController {
       return b
     }
     const preset15Btn = makePresetBtn(t("刚看完 15 秒", "Last 15s", locale), "last15")
+    preset15Btn.dataset.role = "clip-preset-15"
     const preset30Btn = makePresetBtn(t("刚看完 30 秒", "Last 30s", locale), "last30")
+    preset30Btn.dataset.role = "clip-preset-30"
     const presetFromNowBtn = makePresetBtn(t("从此开始", "From here", locale), "fromNow")
+    presetFromNowBtn.dataset.role = "clip-preset-from-now"
     presetWell.append(preset15Btn, preset30Btn, presetFromNowBtn)
 
     // Start & End Numeric Inputs with bound <label> + inline field error
@@ -2219,10 +2899,12 @@ export class ClipBarController {
           this.startSec = Math.round(parsed * 10) / 10
           this.startDraftError = null
           this.startInputDirty = false
+          this.previewFrameAt("start", this.startSec, { immediate: true })
         } else {
           this.endSec = Math.round(parsed * 10) / 10
           this.endDraftError = null
           this.endInputDirty = false
+          this.previewFrameAt("end", this.endSec, { immediate: true })
         }
         this.syncDom(true)
       }
@@ -2239,6 +2921,7 @@ export class ClipBarController {
       const minusBtn = document.createElement("button")
       minusBtn.type = "button"
       minusBtn.className = "bs-step-btn"
+      minusBtn.dataset.role = `clip-${which}-minus`
       minusBtn.textContent = "-1s"
       minusBtn.addEventListener("click", (e) => {
         e.stopPropagation()
@@ -2248,6 +2931,7 @@ export class ClipBarController {
       const plusBtn = document.createElement("button")
       plusBtn.type = "button"
       plusBtn.className = "bs-step-btn"
+      plusBtn.dataset.role = `clip-${which}-plus`
       plusBtn.textContent = "+1s"
       plusBtn.addEventListener("click", (e) => {
         e.stopPropagation()
@@ -2257,6 +2941,7 @@ export class ClipBarController {
       const nowBtn = document.createElement("button")
       nowBtn.type = "button"
       nowBtn.className = "bs-step-btn"
+      nowBtn.dataset.role = `clip-${which}-now`
       nowBtn.textContent = t("当前", "Now", locale)
       nowBtn.title = t("设为当前播放位置", "Set to current playhead", locale)
       nowBtn.addEventListener("click", (e) => {
@@ -2285,6 +2970,7 @@ export class ClipBarController {
     const previewBtn = document.createElement("button")
     previewBtn.type = "button"
     previewBtn.className = "bs-step-btn"
+    previewBtn.dataset.role = "clip-preview-btn"
     previewBtn.addEventListener("click", (e) => {
       e.stopPropagation()
       this.togglePreview()
@@ -2293,6 +2979,7 @@ export class ClipBarController {
     const loopBtn = document.createElement("button")
     loopBtn.type = "button"
     loopBtn.className = "bs-step-btn"
+    loopBtn.dataset.role = "clip-loop-btn"
     loopBtn.setAttribute("aria-pressed", String(this.loopPreview))
     const loopTextEl = document.createElement("span")
     loopTextEl.textContent = t("循环", "Loop", locale)
@@ -2343,6 +3030,26 @@ export class ClipBarController {
       e.stopPropagation()
       void this.verifyCurrentMediaNow()
     })
+    const framePreviewPillEl = document.createElement("span")
+    framePreviewPillEl.className = "bs-clip-preview-pill"
+    framePreviewPillEl.dataset.role = "clip-frame-preview-pill"
+    framePreviewPillEl.hidden = true
+    const framePreviewDot = document.createElement("span")
+    framePreviewDot.className = "bs-dot amber"
+    const framePreviewTextEl = document.createElement("span")
+    framePreviewTextEl.dataset.role = "clip-frame-preview-text"
+    framePreviewPillEl.append(framePreviewDot, framePreviewTextEl)
+
+    const framePreviewRestoreBtn = document.createElement("button")
+    framePreviewRestoreBtn.type = "button"
+    framePreviewRestoreBtn.className = "bs-link-btn"
+    framePreviewRestoreBtn.dataset.role = "clip-frame-preview-restore-btn"
+    framePreviewRestoreBtn.hidden = true
+    framePreviewRestoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation()
+      this.stopPreview(true)
+    })
+
     const preNoticeEl = document.createElement("span")
     preNoticeEl.className = "bs-sub-note"
     preNoticeEl.hidden = true
@@ -2350,7 +3057,14 @@ export class ClipBarController {
     qualityCapNoteEl.className = "bs-clip-quality-cap-note"
     qualityCapNoteEl.dataset.role = "clip-quality-cap-note"
     qualityCapNoteEl.hidden = true
-    statusDiv.append(statusTextEl, retryVerifyBtn, preNoticeEl, qualityCapNoteEl)
+    statusDiv.append(
+      framePreviewPillEl,
+      framePreviewRestoreBtn,
+      statusTextEl,
+      retryVerifyBtn,
+      preNoticeEl,
+      qualityCapNoteEl
+    )
     foot.append(statusDiv)
 
     // Progress bar (persistent node -> never destroys Cancel!)
@@ -2431,6 +3145,8 @@ export class ClipBarController {
       startThumb,
       endThumb,
       filmTicksEl,
+      startGroupEl: startGrp.grp,
+      endGroupEl: endGrp.grp,
       startInput: startGrp.input,
       endInput: endGrp.input,
       startErrEl: startGrp.errEl,
@@ -2451,6 +3167,9 @@ export class ClipBarController {
       closeBtn,
       microSummaryEl,
       microExpandBtn,
+      framePreviewPillEl,
+      framePreviewTextEl,
+      framePreviewRestoreBtn,
       preNoticeEl,
       exportBtn,
       cancelBtn,
@@ -2508,9 +3227,18 @@ export class ClipBarController {
         // ignore
       }
 
+      const previewWhich: "start" | "end" = mode === "end" ? "end" : "start"
+      this.previewFrameAt(
+        previewWhich,
+        previewWhich === "end" ? this.endSec : this.startSec,
+        { immediate: true }
+      )
+      this.syncDom(false)
+
       const onMove = (moveEv: PointerEvent) => {
         if (moveEv.pointerId !== pointerId) return
         const deltaSec = ((moveEv.clientX - initX) / trackW) * dur
+        this.activePreset = null
         if (mode === "move") {
           const next = clampMovedClipWindow(initStart, initEnd, deltaSec, dur)
           this.startSec = next.startSec
@@ -2526,6 +3254,11 @@ export class ClipBarController {
         }
         this.startDraftError = null
         this.endDraftError = null
+        this.previewFrameAt(
+          previewWhich,
+          previewWhich === "end" ? this.endSec : this.startSec,
+          { immediate: false }
+        )
         this.syncDom(true)
       }
 
@@ -2538,6 +3271,14 @@ export class ClipBarController {
           if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId)
         } catch {
           // ignore
+        }
+        const curVideo = this.deps.getVideo()
+        if (curVideo && !this.busy && this.framePreviewPoint !== null) {
+          this.previewFrameAt(
+            previewWhich,
+            previewWhich === "end" ? this.endSec : this.startSec,
+            { immediate: true }
+          )
         }
       }
 
@@ -2683,6 +3424,38 @@ export class ClipBarController {
 
     r.loopBtn.classList.toggle("is-active-amber", this.loopPreview)
     r.loopBtn.setAttribute("aria-pressed", String(this.loopPreview))
+
+    const isStartFramePreview = !this.busy && !this.previewing && this.framePreviewPoint === "start"
+    const isEndFramePreview = !this.busy && !this.previewing && this.framePreviewPoint === "end"
+    r.startThumb.classList.toggle("is-preview-focus", isStartFramePreview)
+    r.endThumb.classList.toggle("is-preview-focus", isEndFramePreview)
+    r.startGroupEl.classList.toggle("is-preview-focus", isStartFramePreview)
+    r.endGroupEl.classList.toggle("is-preview-focus", isEndFramePreview)
+
+    if ((isStartFramePreview || isEndFramePreview) && this.previewRestore) {
+      const activePointSec = isStartFramePreview ? this.startSec : this.endSec
+      const activePointTime = formatClipInputTime(activePointSec)
+      const originTimeStr = formatDisplayTime(this.previewRestore.currentTime)
+      r.framePreviewPillEl.hidden = false
+      r.framePreviewTextEl.textContent = isStartFramePreview
+        ? t(`定格预览：起点 A (${activePointTime})`, `Frame preview: Start A (${activePointTime})`, locale)
+        : t(`定格预览：终点 B (${activePointTime})`, `Frame preview: End B (${activePointTime})`, locale)
+      r.framePreviewRestoreBtn.hidden = false
+      r.framePreviewRestoreBtn.textContent = t(
+        `回到原位置 (${originTimeStr})`,
+        `Restore (${originTimeStr})`,
+        locale
+      )
+      r.framePreviewRestoreBtn.title = t(
+        `退出定格预览并回到 ${originTimeStr}（关闭切片条也会自动回位）`,
+        `Exit frame preview and return to ${originTimeStr} (closing clip bar also restores)`,
+        locale
+      )
+    } else {
+      r.framePreviewPillEl.hidden = true
+      r.framePreviewTextEl.textContent = ""
+      r.framePreviewRestoreBtn.hidden = true
+    }
 
     r.previewBtn.disabled = this.busy || !validation.valid
     r.previewBtn.replaceChildren(
