@@ -322,6 +322,8 @@ export class BiliShotPlayerController {
       },
       getTransientSeekOriginTime: () => this.stitchController.getTransientSeekOriginTime(),
       isExternalCaptureBusy: () => this.stitchController.isVideoTxInFlight(),
+      isExternalCaptureInternalEvent: (event, video) =>
+        this.stitchController.isInternalVideoEvent(event, video),
       waitForExternalCaptureIdle: () => this.stitchController.waitForVideoTxIdle()
     })
   }

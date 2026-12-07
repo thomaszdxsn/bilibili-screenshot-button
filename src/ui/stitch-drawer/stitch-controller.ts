@@ -92,6 +92,21 @@ interface RecentCcEntry {
   text: string
 }
 
+export type VideoTxIdleOutcome =
+  | "completed-restored"
+  | "preempted-by-user"
+  | "source-changed"
+  | "cancelled"
+
+interface StitchInternalMediaAttempt {
+  readonly attemptId: number
+  readonly kind: "seek" | "play" | "pause"
+  readonly video: HTMLVideoElement
+  readonly targetSec?: number
+  consumed: boolean
+  cleanup: () => void
+}
+
 interface RetroCaptureTransaction {
   txId: number
   queueGeneration: number
@@ -101,12 +116,8 @@ interface RetroCaptureTransaction {
   originTime: number
   wasPaused: boolean
   cancelled: boolean
+  invalidationReason: "none" | "manual-user" | "source-change" | "cancelled"
   abortCtrl: AbortController
-  activeSeekTarget: number | null
-  expectedOwnPauses: number
-  expectedOwnPlays: number
-  awaitingOwnSeeking: boolean
-  pendingOwnSeekTarget: number | null
 }
 
 interface ClearedUndoSnapshot {
@@ -307,14 +318,26 @@ export class StitchWorkbenchController {
   private exportGeneration = 0
   private activeExportAbortCtrl: AbortController | null = null
   private activeRecaptureTx: {
-    invalidationReason: "none" | "export" | "manual-seek" | "source-change" | "superseded"
+    invalidationReason:
+      | "none"
+      | "export"
+      | "manual-seek"
+      | "source-change"
+      | "superseded"
+      | "cancelled"
     startedAtExportGen: number
     abortCtrl: AbortController
+    restoreAbortCtrl: AbortController
     originTimeSec?: number
   } | null = null
   private externalVideoPreviewLocked = false
   private externalPreviewEpoch = 0
-  private videoTxIdleWaiters: Array<() => void> = []
+  private lastVideoTxOutcome: VideoTxIdleOutcome = "completed-restored"
+  private videoTxEpoch = 0
+  private videoTxIdleWaiters: Array<(outcome: VideoTxIdleOutcome) => void> = []
+  private nextInternalMediaAttemptId = 1
+  private internalMediaAttempts: StitchInternalMediaAttempt[] = []
+  private readonly claimedInternalEvents = new WeakSet<Event>()
 
   private sourceVideoKey = ""
   private sourceTitle = ""
@@ -474,14 +497,22 @@ export class StitchWorkbenchController {
 
   /**
    * Returns any pre-seek origin playback timestamp currently held by an in-flight Stitch
-   * back-capture or frame-recapture transaction so ClipBar never snapshots a transient seek time.
+   * back-capture or frame-recapture transaction that will still restore its origin,
+   * so ClipBar never snapshots a transient seek time nor a stale preempted origin.
    */
   public getTransientSeekOriginTime(): number | null {
-    if (this.activeRetroTx && Number.isFinite(this.activeRetroTx.originTime)) {
+    if (
+      this.activeRetroTx &&
+      !this.activeRetroTx.cancelled &&
+      this.activeRetroTx.invalidationReason === "none" &&
+      Number.isFinite(this.activeRetroTx.originTime)
+    ) {
       return this.activeRetroTx.originTime
     }
     if (
       this.activeRecaptureTx &&
+      (this.activeRecaptureTx.invalidationReason === "none" ||
+        this.activeRecaptureTx.invalidationReason === "export") &&
       typeof this.activeRecaptureTx.originTimeSec === "number" &&
       Number.isFinite(this.activeRecaptureTx.originTimeSec)
     ) {
@@ -498,19 +529,126 @@ export class StitchWorkbenchController {
     return this.activeRecaptureTx !== null || this.retroInFlight || this.activeRetroTx !== null
   }
 
-  public async waitForVideoTxIdle(): Promise<void> {
-    while (this.isVideoTxInFlight() && !this.destroyed) {
-      await new Promise<void>((resolve) => {
-        this.videoTxIdleWaiters.push(resolve)
-      })
+  public getLastVideoTxOutcome(): VideoTxIdleOutcome {
+    return this.lastVideoTxOutcome
+  }
+
+  public getVideoTxEpoch(): number {
+    return this.videoTxEpoch
+  }
+
+  private registerInternalMediaAttempt(
+    kind: "seek" | "play" | "pause",
+    video: HTMLVideoElement,
+    targetSec?: number
+  ): StitchInternalMediaAttempt {
+    const attemptId = this.nextInternalMediaAttemptId++
+    let timerId: ReturnType<typeof globalThis.setTimeout> | null = null
+    const cancelFallback = () => {
+      if (timerId !== null) {
+        globalThis.clearTimeout(timerId)
+        timerId = null
+      }
+    }
+    const attempt: StitchInternalMediaAttempt = {
+      attemptId,
+      kind,
+      video,
+      targetSec,
+      consumed: false,
+      cleanup: () => {
+        cancelFallback()
+        attempt.consumed = true
+        const idx = this.internalMediaAttempts.indexOf(attempt)
+        if (idx >= 0) {
+          this.internalMediaAttempts.splice(idx, 1)
+        }
+      }
+    }
+    this.internalMediaAttempts.push(attempt)
+
+    // Non-wall-clock post-yield fallback cleanup: only begins counting after at least two
+    // yielded event-loop macrotasks and confirms `!video.seeking` for seek attempts.
+    let seekCheckRetries = 0
+    const schedulePostYieldCheck = () => {
+      timerId = globalThis.setTimeout(() => {
+        timerId = null
+        if (attempt.consumed) return
+        if (attempt.kind === "seek" && attempt.video.seeking && seekCheckRetries < 8) {
+          seekCheckRetries++
+          schedulePostYieldCheck()
+          return
+        }
+        attempt.cleanup()
+      }, 80)
+    }
+    timerId = globalThis.setTimeout(() => {
+      timerId = globalThis.setTimeout(() => {
+        timerId = null
+        if (!attempt.consumed) {
+          schedulePostYieldCheck()
+        }
+      }, 0)
+    }, 0)
+
+    return attempt
+  }
+
+  private clearUnconsumedInternalMediaAttempts(): void {
+    for (const attempt of [...this.internalMediaAttempts]) {
+      attempt.cleanup()
     }
   }
 
-  private notifyVideoTxIdleWaiters(forceFlush = false): void {
+  /**
+   * Order-independent recognition of Stitch's own internal `seeking` / `play` / `pause` DOM events.
+   * Uses `WeakSet<Event>` so even across Blink's per-listener C++ microtask checkpoints when
+   * dispatching native media events, every co-registered listener inspecting the same `Event`
+   * instance sees `true`, while any subsequent user-initiated `Event` sees `false`.
+   */
+  public isInternalVideoEvent(event: Event, video: HTMLVideoElement): boolean {
+    if (this.claimedInternalEvents.has(event)) {
+      return true
+    }
+    for (const attempt of this.internalMediaAttempts) {
+      if (attempt.consumed || attempt.video !== video) {
+        continue
+      }
+      const matchesKind =
+        (event.type === "seeking" &&
+          attempt.kind === "seek" &&
+          typeof attempt.targetSec === "number" &&
+          Math.abs(video.currentTime - attempt.targetSec) < 0.05) ||
+        (event.type === "play" && attempt.kind === "play") ||
+        (event.type === "pause" && attempt.kind === "pause")
+      if (!matchesKind) continue
+      this.claimedInternalEvents.add(event)
+      attempt.cleanup()
+      return true
+    }
+    return false
+  }
+
+  public async waitForVideoTxIdle(): Promise<VideoTxIdleOutcome> {
+    let outcome: VideoTxIdleOutcome = this.lastVideoTxOutcome
+    while (this.isVideoTxInFlight() && !this.destroyed) {
+      outcome = await new Promise<VideoTxIdleOutcome>((resolve) => {
+        this.videoTxIdleWaiters.push(resolve)
+      })
+    }
+    return this.destroyed ? "cancelled" : outcome
+  }
+
+  private notifyVideoTxIdleWaiters(
+    outcome: VideoTxIdleOutcome,
+    forceFlush = false
+  ): void {
+    this.lastVideoTxOutcome = outcome
+    this.videoTxEpoch++
     if ((!forceFlush && this.isVideoTxInFlight()) || this.videoTxIdleWaiters.length === 0) return
     const waiters = this.videoTxIdleWaiters.splice(0, this.videoTxIdleWaiters.length)
     for (const fn of waiters) {
-      fn()
+      fn(outcome)
     }
   }
 
@@ -521,9 +659,9 @@ export class StitchWorkbenchController {
       fn()
     }
     this.dragFrameId = null
-    this.cancelActiveRecaptureTx("source-change")
-    this.cancelActiveRetroTx()
-    this.notifyVideoTxIdleWaiters(true)
+    this.cancelActiveRecaptureTx("source-change", false)
+    this.cancelActiveRetroTx("source-change", false)
+    this.notifyVideoTxIdleWaiters("source-changed", true)
   }
 
   /**
@@ -638,7 +776,8 @@ export class StitchWorkbenchController {
   }
 
   private cancelActiveRecaptureTx(
-    reason: "manual-seek" | "source-change" | "superseded" = "source-change"
+    reason: "manual-seek" | "source-change" | "superseded" | "cancelled" = "source-change",
+    notifyIdle = true
   ): void {
     const rtx = this.activeRecaptureTx
     if (rtx) {
@@ -646,9 +785,19 @@ export class StitchWorkbenchController {
         rtx.invalidationReason = reason
       }
       this.activeRecaptureTx = null
+      this.clearUnconsumedInternalMediaAttempts()
       rtx.abortCtrl.abort()
+      rtx.restoreAbortCtrl.abort()
     }
-    this.notifyVideoTxIdleWaiters()
+    if (notifyIdle) {
+      const outcome: VideoTxIdleOutcome =
+        reason === "manual-seek"
+          ? "preempted-by-user"
+          : reason === "source-change"
+            ? "source-changed"
+            : "cancelled"
+      this.notifyVideoTxIdleWaiters(outcome)
+    }
   }
 
   private preemptRecaptureForExport(): void {
@@ -685,15 +834,30 @@ export class StitchWorkbenchController {
     return this.retroInFlight
   }
 
-  private cancelActiveRetroTx(): void {
+  private cancelActiveRetroTx(
+    reason: "manual-user" | "source-change" | "cancelled" = "source-change",
+    notifyIdle = true
+  ): void {
     const tx = this.activeRetroTx
     if (tx) {
       tx.cancelled = true
+      if (tx.invalidationReason === "none") {
+        tx.invalidationReason = reason
+      }
       this.activeRetroTx = null
+      this.clearUnconsumedInternalMediaAttempts()
       tx.abortCtrl.abort()
     }
     this.retroInFlight = false
-    this.notifyVideoTxIdleWaiters()
+    if (notifyIdle) {
+      const outcome: VideoTxIdleOutcome =
+        reason === "manual-user"
+          ? "preempted-by-user"
+          : reason === "source-change"
+            ? "source-changed"
+            : "cancelled"
+      this.notifyVideoTxIdleWaiters(outcome)
+    }
   }
 
   private isRetroTxValid(tx: RetroCaptureTransaction): boolean {
@@ -1381,57 +1545,49 @@ export class StitchWorkbenchController {
       originTime,
       wasPaused,
       cancelled: false,
-      abortCtrl: new AbortController(),
-      activeSeekTarget: null,
-      expectedOwnPauses: 0,
-      expectedOwnPlays: 0,
-      awaitingOwnSeeking: false,
-      pendingOwnSeekTarget: null
+      invalidationReason: "none",
+      abortCtrl: new AbortController()
     }
 
     this.activeRetroTx = tx
     this.retroInFlight = true
     this.failedReturnTimeSec = null
 
-    const cancelTx = () => {
+    const cancelTx = (reason: "manual-user" | "source-change" | "cancelled") => {
       if (this.activeRetroTx === tx) {
-        this.cancelActiveRetroTx()
+        this.cancelActiveRetroTx(reason)
       } else {
         tx.cancelled = true
+        if (tx.invalidationReason === "none") {
+          tx.invalidationReason = reason
+        }
         tx.abortCtrl.abort()
       }
     }
 
-    const onSeeking = () => {
-      // P1-A: Consume exactly ONE async `seeking` event belonging to our own `video.currentTime = target` write.
+    const onSeeking = (ev: Event) => {
+      // P1-A & P1-R2-1: Consume at most ONE async `seeking` event belonging to our own `video.currentTime` write.
       // Any second `seeking` or any `seeking` away from our exact target (even 0.5s away) is a user seek -> abort immediately!
-      if (
-        tx.awaitingOwnSeeking &&
-        tx.pendingOwnSeekTarget !== null &&
-        Math.abs(video.currentTime - tx.pendingOwnSeekTarget) < 0.05
-      ) {
-        tx.awaitingOwnSeeking = false
+      if (this.isInternalVideoEvent(ev, video)) {
         return
       }
-      cancelTx()
+      cancelTx("manual-user")
     }
-    const onPause = () => {
+    const onPause = (ev: Event) => {
       // HTMLMediaElement dispatches `pause` asynchronously in a queued task after `video.pause()`.
-      if (tx.expectedOwnPauses > 0) {
-        tx.expectedOwnPauses--
+      if (this.isInternalVideoEvent(ev, video)) {
         return
       }
-      cancelTx()
+      cancelTx("manual-user")
     }
-    const onPlay = () => {
-      if (tx.expectedOwnPlays > 0) {
-        tx.expectedOwnPlays--
+    const onPlay = (ev: Event) => {
+      if (this.isInternalVideoEvent(ev, video)) {
         return
       }
-      cancelTx()
+      cancelTx("manual-user")
     }
     const onSourceReset = () => {
-      cancelTx()
+      cancelTx("source-change")
     }
 
     video.addEventListener("seeking", onSeeking)
@@ -1443,23 +1599,22 @@ export class StitchWorkbenchController {
 
     let capturedOk = false
     let forwardFailed = false
+    let forwardSeekAttempt: StitchInternalMediaAttempt | null = null
 
     try {
       if (!wasPaused && !video.paused) {
-        tx.expectedOwnPauses++
+        const pauseAttempt = this.registerInternalMediaAttempt("pause", video)
         video.pause()
+        if (!video.paused) {
+          pauseAttempt.cleanup()
+        }
       }
 
       if (!this.isRetroTxValid(tx)) return false
 
       await seekVideoAndWait(video, safeTarget, tx.abortCtrl.signal, (clamped) => {
-        tx.activeSeekTarget = clamped
-        tx.pendingOwnSeekTarget = clamped
-        tx.awaitingOwnSeeking = true
+        forwardSeekAttempt = this.registerInternalMediaAttempt("seek", video, clamped)
       })
-      tx.activeSeekTarget = null
-      tx.pendingOwnSeekTarget = null
-      tx.awaitingOwnSeeking = false
 
       if (this.isRetroTxValid(tx) && Math.abs(video.currentTime - safeTarget) < 0.6) {
         capturedOk = await this.addCurrentFrame({
@@ -1469,6 +1624,9 @@ export class StitchWorkbenchController {
         })
       }
     } catch (err) {
+      if (forwardSeekAttempt && !(forwardSeekAttempt as StitchInternalMediaAttempt).consumed) {
+        ;(forwardSeekAttempt as StitchInternalMediaAttempt).cleanup()
+      }
       const isAborted = err instanceof DOMException && err.name === "AbortError"
       if (!isAborted && this.isRetroTxValid(tx)) {
         forwardFailed = true
@@ -1479,24 +1637,27 @@ export class StitchWorkbenchController {
       }
     } finally {
       // ONLY attempt return-trip if this transaction is STILL valid (not superseded by user seek/pause/play/src swap/clear/destroy!)
+      let restoredOk = false
       if (this.isRetroTxValid(tx)) {
+        let returnSeekAttempt: StitchInternalMediaAttempt | null = null
         try {
           await seekVideoAndWait(video, originTime, tx.abortCtrl.signal, (clamped) => {
-            tx.activeSeekTarget = clamped
-            tx.pendingOwnSeekTarget = clamped
-            tx.awaitingOwnSeeking = true
+            returnSeekAttempt = this.registerInternalMediaAttempt("seek", video, clamped)
           })
-          tx.activeSeekTarget = null
-          tx.pendingOwnSeekTarget = null
-          tx.awaitingOwnSeeking = false
           if (this.isRetroTxValid(tx)) {
-            if (!wasPaused) {
-              tx.expectedOwnPlays++
-              void video.play().catch(() => {})
+            restoredOk = true
+            if (!wasPaused && video.paused) {
+              const playAttempt = this.registerInternalMediaAttempt("play", video)
+              void video.play().catch(() => {
+                playAttempt.cleanup()
+              })
             }
             this.failedReturnTimeSec = null
           }
         } catch (retErr) {
+          if (returnSeekAttempt && !(returnSeekAttempt as StitchInternalMediaAttempt).consumed) {
+            ;(returnSeekAttempt as StitchInternalMediaAttempt).cleanup()
+          }
           const isAborted = retErr instanceof DOMException && retErr.name === "AbortError"
           if (!isAborted && this.isRetroTxValid(tx)) {
             this.failedReturnTimeSec = originTime
@@ -1512,8 +1673,22 @@ export class StitchWorkbenchController {
       if (this.activeRetroTx === tx) {
         this.activeRetroTx = null
         this.retroInFlight = false
+        const curVideo = this.deps.getVideo()
+        const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+        const outcome: VideoTxIdleOutcome =
+          tx.invalidationReason === "manual-user"
+            ? "preempted-by-user"
+            : tx.invalidationReason === "source-change" ||
+                this.destroyed ||
+                curVideo !== video ||
+                curSrc !== originSrc ||
+                getVideoMetadata().videoKey !== originVideoKey
+              ? "source-changed"
+              : restoredOk && tx.invalidationReason === "none"
+                ? "completed-restored"
+                : "cancelled"
+        this.notifyVideoTxIdleWaiters(outcome)
       }
-      this.notifyVideoTxIdleWaiters()
       if (!this.destroyed) {
         this.refreshCapsuleOrBadge()
       }
@@ -1908,8 +2083,8 @@ export class StitchWorkbenchController {
       this.exportInFlight = false
     }
     this.closeConfirmModal()
-    this.cancelActiveRetroTx()
-    this.cancelActiveRecaptureTx()
+    this.cancelActiveRetroTx("cancelled")
+    this.cancelActiveRecaptureTx("cancelled")
     this.queueGeneration++
     const clearedAtGen = this.queueGeneration
     this.editRevision++
@@ -2317,8 +2492,8 @@ export class StitchWorkbenchController {
   }
 
   public onVideoRouteChanged(newVideoKey: string): void {
-    this.cancelActiveRetroTx()
-    this.cancelActiveRecaptureTx()
+    this.cancelActiveRetroTx("source-change")
+    this.cancelActiveRecaptureTx("source-change")
     this.stopAutoCapture()
     this.hardSubtitleDetector?.reset()
     this.recentCcEntries = []
@@ -2463,9 +2638,10 @@ export class StitchWorkbenchController {
       this.exportInFlight = false
     }
     this.detachOverlayResizeListener()
-    this.cancelActiveRecaptureTx("source-change")
-    this.cancelActiveRetroTx()
-    this.notifyVideoTxIdleWaiters(true)
+    this.cancelActiveRecaptureTx("source-change", false)
+    this.cancelActiveRetroTx("source-change", false)
+    this.clearUnconsumedInternalMediaAttempts()
+    this.notifyVideoTxIdleWaiters("cancelled", true)
     this.stopCcObserver()
     if (this.persistTimer !== null) {
       window.clearTimeout(this.persistTimer)
@@ -5687,11 +5863,12 @@ export class StitchWorkbenchController {
     const video = this.deps.getVideo()
     if (!frame || !video) return
 
-    this.cancelActiveRecaptureTx("superseded")
+    this.cancelActiveRecaptureTx("superseded", false)
     const tx: NonNullable<StitchWorkbenchController["activeRecaptureTx"]> = {
       invalidationReason: "none",
       startedAtExportGen: this.exportGeneration,
-      abortCtrl: new AbortController()
+      abortCtrl: new AbortController(),
+      restoreAbortCtrl: new AbortController()
     }
     this.activeRecaptureTx = tx
 
@@ -5708,14 +5885,13 @@ export class StitchWorkbenchController {
     )
     tx.originTimeSec = clampedPrevTime
     const rawTarget = Math.max(0, frame.timestampSec)
-    let actualSeekTarget = rawTarget
     let ownSeekIssued = false
-    let awaitingOwnSeeking = false
+    let forwardSeekAttempt: StitchInternalMediaAttempt | null = null
     let newUrl: string | null = null
     let snap: CapturedFrameBlobSnapshot | null = null
     let bitmapCommitted = false
 
-      const isTxStillCommitValid = (): boolean => {
+    const isTxStillCommitValid = (): boolean => {
       if (
         tx.invalidationReason !== "none" ||
         tx.startedAtExportGen !== this.exportGeneration ||
@@ -5736,33 +5912,47 @@ export class StitchWorkbenchController {
       return true
     }
 
-    const onSeeking = () => {
-      if (awaitingOwnSeeking && Math.abs(video.currentTime - actualSeekTarget) < 0.08) {
-        awaitingOwnSeeking = false
-        return
-      }
-      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+    const preemptByUser = () => {
+      if (this.activeRecaptureTx === tx) {
+        this.cancelActiveRecaptureTx("manual-seek")
+      } else if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
         tx.invalidationReason = "manual-seek"
         tx.abortCtrl.abort()
+        tx.restoreAbortCtrl.abort()
       }
     }
+
+    const onSeeking = (ev: Event) => {
+      if (this.isInternalVideoEvent(ev, video)) {
+        return
+      }
+      preemptByUser()
+    }
+    const onPlay = (ev: Event) => {
+      if (this.isInternalVideoEvent(ev, video)) {
+        return
+      }
+      preemptByUser()
+    }
     const onSourceInvalidated = () => {
-      if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+      if (this.activeRecaptureTx === tx) {
+        this.cancelActiveRecaptureTx("source-change")
+      } else if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
         tx.invalidationReason = "source-change"
         tx.abortCtrl.abort()
+        tx.restoreAbortCtrl.abort()
       }
     }
     video.addEventListener("seeking", onSeeking)
+    video.addEventListener("play", onPlay)
     video.addEventListener("emptied", onSourceInvalidated)
     video.addEventListener("loadedmetadata", onSourceInvalidated)
 
     try {
       await seekVideoAndWait(video, rawTarget, tx.abortCtrl.signal, (clampedTarget) => {
-        actualSeekTarget = clampedTarget
         ownSeekIssued = true
-        awaitingOwnSeeking = true
+        forwardSeekAttempt = this.registerInternalMediaAttempt("seek", video, clampedTarget)
       })
-      awaitingOwnSeeking = false
       if (!isTxStillCommitValid()) {
         return
       }
@@ -5817,49 +6007,91 @@ export class StitchWorkbenchController {
         "success"
       )
     } catch (err) {
+      if (forwardSeekAttempt && !(forwardSeekAttempt as StitchInternalMediaAttempt).consumed) {
+        ;(forwardSeekAttempt as StitchInternalMediaAttempt).cleanup()
+      }
       if (newUrl) URL.revokeObjectURL(newUrl)
       if (tx.invalidationReason === "none" && !this.destroyed) {
         const f = toFriendlyImageError(err, "capture", locale)
         this.deps.showToast(f.summary, "error", { detail: f.detail })
       }
     } finally {
-      video.removeEventListener("seeking", onSeeking)
-      video.removeEventListener("emptied", onSourceInvalidated)
-      video.removeEventListener("loadedmetadata", onSourceInvalidated)
       if (!bitmapCommitted && snap) {
         snap.disposeBitmap()
       }
+      let restoreCompleted = false
       try {
-        // R3-P2-4, R4-P2-3 & R5-P2-2: Restore `clampedPrevTime` in unified `finally` on normal completion
-        // OR when preempted by export (`invalidationReason === "export"`), while NEVER overriding a user
-        // manual seek, source/route change, or superseding recapture!
+        // R3-P2-4, R4-P2-3, R5-P2-2 & P1-R2-1: Restore `clampedPrevTime` in unified `finally` on normal completion
+        // OR when preempted by export (`invalidationReason === "export"`), while keeping internal seek ownership
+        // registered so co-listening ClipBar never mistakes restore seek for user seek and user preemption during
+        // restore is still detected immediately.
         const shouldRestorePrevTime =
           tx.invalidationReason === "none" || tx.invalidationReason === "export"
         const curVideo = this.deps.getVideo()
         const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
         const sameSrc = preSrc ? curSrc === preSrc : !curSrc
-        if (
-          ownSeekIssued &&
+        const canStillRestore =
           shouldRestorePrevTime &&
           !this.destroyed &&
           !this.retroInFlight &&
           !this.isExternalPreviewActive() &&
           curVideo === video &&
           sameSrc &&
-          getVideoMetadata().videoKey === expectedVideoKey &&
-          Math.abs(video.currentTime - clampedPrevTime) > 0.05
-        ) {
-          let restoreTarget = clampedPrevTime
-          await seekVideoAndWait(video, clampedPrevTime, undefined, (clamped) => {
-            restoreTarget = clamped
-            void restoreTarget
-          }).catch(() => {})
+          getVideoMetadata().videoKey === expectedVideoKey
+        if (!ownSeekIssued) {
+          restoreCompleted = canStillRestore
+        } else if (canStillRestore) {
+          if (Math.abs(video.currentTime - clampedPrevTime) <= 0.05) {
+            restoreCompleted = true
+          } else {
+            let restoreSeekAttempt: StitchInternalMediaAttempt | null = null
+            try {
+              await seekVideoAndWait(
+                video,
+                clampedPrevTime,
+                tx.restoreAbortCtrl.signal,
+                (clamped) => {
+                  restoreSeekAttempt = this.registerInternalMediaAttempt("seek", video, clamped)
+                }
+              )
+              if (tx.invalidationReason === "none" || tx.invalidationReason === "export") {
+                restoreCompleted = true
+              }
+            } catch {
+              if (
+                restoreSeekAttempt &&
+                !(restoreSeekAttempt as StitchInternalMediaAttempt).consumed
+              ) {
+                ;(restoreSeekAttempt as StitchInternalMediaAttempt).cleanup()
+              }
+            }
+          }
         }
       } finally {
+        video.removeEventListener("seeking", onSeeking)
+        video.removeEventListener("play", onPlay)
+        video.removeEventListener("emptied", onSourceInvalidated)
+        video.removeEventListener("loadedmetadata", onSourceInvalidated)
         if (this.activeRecaptureTx === tx) {
           this.activeRecaptureTx = null
+          const curVideo = this.deps.getVideo()
+          const curSrc = curVideo ? curVideo.currentSrc || curVideo.src || "" : ""
+          const sameSrc = preSrc ? curSrc === preSrc : !curSrc
+          const outcome: VideoTxIdleOutcome =
+            tx.invalidationReason === "manual-seek"
+              ? "preempted-by-user"
+              : tx.invalidationReason === "source-change" ||
+                  this.destroyed ||
+                  curVideo !== video ||
+                  !sameSrc ||
+                  getVideoMetadata().videoKey !== expectedVideoKey
+                ? "source-changed"
+                : restoreCompleted &&
+                    (tx.invalidationReason === "none" || tx.invalidationReason === "export")
+                  ? "completed-restored"
+                  : "cancelled"
+          this.notifyVideoTxIdleWaiters(outcome)
         }
-        this.notifyVideoTxIdleWaiters()
       }
     }
   }

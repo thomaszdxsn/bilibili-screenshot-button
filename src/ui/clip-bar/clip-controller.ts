@@ -43,6 +43,7 @@ import {
 import { createIconElement } from "../../shared/icons"
 import { clampNumber, type ClipDockPreference } from "../../shared/settings"
 import type { ToastOptions } from "../../content/player/player-controller"
+import type { VideoTxIdleOutcome } from "../stitch-drawer/stitch-controller"
 
 export interface MediaIdentitySnapshot {
   videoEl: HTMLVideoElement | null
@@ -76,7 +77,8 @@ export interface ClipControllerDeps {
   onVideoPreviewActiveChange?: (active: boolean) => void
   getTransientSeekOriginTime?: () => number | null
   isExternalCaptureBusy?: () => boolean
-  waitForExternalCaptureIdle?: () => Promise<void>
+  isExternalCaptureInternalEvent?: (event: Event, video: HTMLVideoElement) => boolean
+  waitForExternalCaptureIdle?: () => Promise<VideoTxIdleOutcome | void>
   /** Injectable hooks for deterministic unit tests */
   verifyPublicMedia?: (
     targetWidth: number,
@@ -155,6 +157,17 @@ interface PreviewRestoreState {
   paused: boolean
   muted: boolean
   playbackRate: number
+}
+
+interface ClipMediaActionAttempt {
+  readonly attemptId: number
+  readonly kind: "seek" | "play" | "pause"
+  readonly video: HTMLVideoElement
+  readonly targetTime?: number
+  effectiveTargetTime?: number
+  invalidated: boolean
+  consumed: boolean
+  cleanup: () => void
 }
 
 interface ClipBarRefs {
@@ -271,13 +284,9 @@ export class ClipBarController {
   private pendingFrameSeekSec: number | null = null
   private frameSeekThrottleTimer: number | null = null
   private lastFrameSeekIssuedAtMs = -Infinity
-  private lastOwnSeekTargetSec: number | null = null
-  private lastOwnSeekIssuedAtMs = -Infinity
-  private ownSeekExpectedCount = 0
-  private ownPauseExpectedCount = 0
-  private lastOwnPauseIssuedAtMs = -Infinity
-  private ownPlayExpectedCount = 0
-  private lastOwnPlayIssuedAtMs = -Infinity
+  private nextMediaAttemptId = 1
+  private mediaActionAttempts: ClipMediaActionAttempt[] = []
+  private userActionEpoch = 0
   private restoreSeekInFlight = false
   private restoreSeekCleanup: (() => void) | null = null
   private restoreSeekWaiters: Array<() => void> = []
@@ -294,6 +303,7 @@ export class ClipBarController {
     | {
         kind: "frame"
         token: number
+        userActionEpoch: number
         which: "start" | "end"
         targetSec: number
         immediate: boolean
@@ -303,6 +313,7 @@ export class ClipBarController {
     | {
         kind: "range"
         token: number
+        userActionEpoch: number
         video: HTMLVideoElement
         snapshot: MediaIdentitySnapshot
       }
@@ -313,12 +324,16 @@ export class ClipBarController {
   private previewTimer: number | null = null
   private playheadBoundVideo: HTMLVideoElement | null = null
   private readonly onPlayheadTimeUpdateBound = () => this.syncPlayheadPosition()
-  private readonly onVideoSeekingBound = () => this.handleVideoSeekingEvent()
+  private readonly onVideoSeekingBound = (ev: Event) => this.handleVideoSeekingEvent(ev)
   private readonly onVideoSeekedBound = () => this.handleVideoSeekedEvent()
-  private readonly onVideoPlayBound = () => this.handleVideoPlayEvent()
-  private readonly onVideoPauseBound = () => this.handleVideoPauseEvent()
+  private readonly onVideoPlayBound = (ev: Event) => this.handleVideoPlayEvent(ev)
+  private readonly onVideoPauseBound = (ev: Event) => this.handleVideoPauseEvent(ev)
   private readonly onVideoEmptiedBound = () => this.handleBoundVideoEmptied()
   private readonly onWindowPageHideBound = () => this.onPageHide()
+  private readonly onDocumentNativePointerDownBound = (ev: Event) =>
+    this.handleDocumentNativePointerDown(ev)
+  private readonly onDocumentNativeKeydownBound = (ev: KeyboardEvent) =>
+    this.handleDocumentNativeKeydown(ev)
   private layoutResizeObserver: ResizeObserver | null = null
   private subtitleMutationObserver: MutationObserver | null = null
   private dockLayoutRafId: number | null = null
@@ -809,16 +824,10 @@ export class ClipBarController {
   }
 
   private removeExternalSpacer(): void {
-    if (this.externalSpacerEl) {
-      this.externalSpacerEl.remove()
-      this.externalSpacerEl = null
-    }
-    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-      for (const el of Array.from(
-        document.querySelectorAll<HTMLElement>('[data-bilishot-clip-spacer="1"]')
-      )) {
-        el.remove()
-      }
+    const spacer = this.externalSpacerEl
+    this.externalSpacerEl = null
+    if (spacer) {
+      spacer.remove()
     }
   }
 
@@ -1059,6 +1068,10 @@ export class ClipBarController {
       window.addEventListener("scroll", this.onViewportLayoutBound, { passive: true, capture: true })
       window.addEventListener("pagehide", this.onWindowPageHideBound, true)
     }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("pointerdown", this.onDocumentNativePointerDownBound, true)
+      document.addEventListener("keydown", this.onDocumentNativeKeydownBound, true)
+    }
     const container = this.resolvePlayerContainerElement()
     if (typeof ResizeObserver === "function") {
       const ro = new ResizeObserver(() => this.scheduleDockLayoutUpdate())
@@ -1098,6 +1111,10 @@ export class ClipBarController {
       window.removeEventListener("resize", this.onViewportLayoutBound)
       window.removeEventListener("scroll", this.onViewportLayoutBound, true)
       window.removeEventListener("pagehide", this.onWindowPageHideBound, true)
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("pointerdown", this.onDocumentNativePointerDownBound, true)
+      document.removeEventListener("keydown", this.onDocumentNativeKeydownBound, true)
     }
     if (this.dockLayoutRafId !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(this.dockLayoutRafId)
@@ -1608,14 +1625,217 @@ export class ClipBarController {
     this.deferredPreviewRequest = null
   }
 
-  private resetExpectedMediaEventCounts(): void {
-    this.ownSeekExpectedCount = 0
-    this.lastOwnSeekTargetSec = null
-    this.lastOwnSeekIssuedAtMs = -Infinity
-    this.ownPauseExpectedCount = 0
-    this.lastOwnPauseIssuedAtMs = -Infinity
-    this.ownPlayExpectedCount = 0
-    this.lastOwnPlayIssuedAtMs = -Infinity
+  private registerMediaActionAttempt(
+    kind: "seek" | "play" | "pause",
+    video: HTMLVideoElement,
+    targetTime?: number
+  ): ClipMediaActionAttempt {
+    const attemptId = this.nextMediaAttemptId++
+    let timerId: ReturnType<typeof globalThis.setTimeout> | null = null
+    const clearTimer = () => {
+      if (timerId !== null) {
+        globalThis.clearTimeout(timerId)
+        timerId = null
+      }
+    }
+    const attempt: ClipMediaActionAttempt = {
+      attemptId,
+      kind,
+      video,
+      targetTime,
+      effectiveTargetTime: targetTime,
+      invalidated: false,
+      consumed: false,
+      cleanup: () => {
+        clearTimer()
+        attempt.invalidated = true
+        const idx = this.mediaActionAttempts.indexOf(attempt)
+        if (idx >= 0) {
+          this.mediaActionAttempts.splice(idx, 1)
+        }
+      }
+    }
+    this.mediaActionAttempts.push(attempt)
+
+    // P2-R2-1: Non-wall-clock post-yield fallback cleanup.
+    // Never starts eviction countdown until the event loop has genuinely yielded across at least
+    // two macrotask turns (so synchronous main-thread stalls of 650ms/1500ms+ consume zero budget),
+    // and confirms `!video.seeking` before evicting an unanswered seek attempt.
+    let seekCheckRetries = 0
+    const schedulePostYieldEviction = () => {
+      timerId = globalThis.setTimeout(() => {
+        timerId = null
+        if (attempt.consumed || attempt.invalidated) return
+        if (attempt.kind === "seek" && attempt.video.seeking && seekCheckRetries < 8) {
+          seekCheckRetries++
+          schedulePostYieldEviction()
+          return
+        }
+        attempt.cleanup()
+      }, 80)
+    }
+    timerId = globalThis.setTimeout(() => {
+      timerId = globalThis.setTimeout(() => {
+        timerId = null
+        if (!attempt.consumed && !attempt.invalidated) {
+          schedulePostYieldEviction()
+        }
+      }, 0)
+    }, 0)
+
+    return attempt
+  }
+
+  private invalidateMediaAttemptById(attemptId: number): void {
+    const match = this.mediaActionAttempts.find((a) => a.attemptId === attemptId)
+    if (match) {
+      match.cleanup()
+    }
+  }
+
+  private invalidateMediaAttemptsByKind(kind: "seek" | "play" | "pause"): void {
+    for (const attempt of [...this.mediaActionAttempts]) {
+      if (attempt.kind === kind) {
+        attempt.cleanup()
+      }
+    }
+  }
+
+  private invalidateAllMediaAttempts(): void {
+    for (const attempt of [...this.mediaActionAttempts]) {
+      attempt.cleanup()
+    }
+  }
+
+  private hasActiveOwnSeekAttempt(video: HTMLVideoElement): boolean {
+    return this.mediaActionAttempts.some(
+      (a) => !a.consumed && !a.invalidated && a.kind === "seek" && a.video === video
+    )
+  }
+
+  private consumeMatchingMediaAttempt(
+    kind: "seek" | "play" | "pause",
+    video: HTMLVideoElement
+  ): boolean {
+    for (const attempt of this.mediaActionAttempts) {
+      if (
+        attempt.consumed ||
+        attempt.invalidated ||
+        attempt.kind !== kind ||
+        attempt.video !== video
+      ) {
+        continue
+      }
+      if (kind === "seek") {
+        const cur = video.currentTime
+        const matchesOriginal =
+          typeof attempt.targetTime === "number" && Math.abs(cur - attempt.targetTime) <= 0.05
+        const matchesEffective =
+          typeof attempt.effectiveTargetTime === "number" &&
+          Math.abs(cur - attempt.effectiveTargetTime) <= 0.05
+        if (!matchesOriginal && !matchesEffective) {
+          continue
+        }
+      }
+      attempt.consumed = true
+      attempt.cleanup()
+      return true
+    }
+    return false
+  }
+
+  private isEventFromExtensionUi(ev: Event): boolean {
+    const overlayRoot = this.deps.getOverlayRoot() as ShadowRoot & { host?: HTMLElement }
+    const overlayHost = overlayRoot?.host ?? null
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : []
+    for (const node of path) {
+      if (!node || typeof node !== "object") continue
+      if (
+        node === overlayRoot ||
+        (overlayHost && node === overlayHost) ||
+        (this.barEl && node === this.barEl) ||
+        (this.complianceBlockedBanner && node === this.complianceBlockedBanner)
+      ) {
+        return true
+      }
+      const el = node as HTMLElement
+      if (
+        el.id === "bilishot-overlay-host" ||
+        (typeof el.classList?.contains === "function" &&
+          el.classList.contains("bs-player-anchor-wrap"))
+      ) {
+        return true
+      }
+    }
+    const target = ev.target as HTMLElement | null
+    if (target) {
+      if (
+        (overlayHost && (target === overlayHost || overlayHost.contains?.(target))) ||
+        (this.barEl && (target === this.barEl || this.barEl.contains?.(target))) ||
+        target.id === "bilishot-overlay-host" ||
+        target.closest?.(".bs-player-anchor-wrap")
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private invalidateAttemptsOnNativePlayerUserIntent(): void {
+    for (const attempt of [...this.mediaActionAttempts]) {
+      if (attempt.kind === "play" || attempt.kind === "pause" || !attempt.video.seeking) {
+        attempt.cleanup()
+      }
+    }
+  }
+
+  private handleDocumentNativePointerDown(ev: Event): void {
+    if (!this.open || this.destroyed || this.isEventFromExtensionUi(ev)) return
+    const target = ev.target as Node | null
+    const container = this.resolvePlayerContainerElement()
+    const video = this.playheadBoundVideo ?? this.deps.getVideo()
+    if (
+      target &&
+      ((container && typeof container.contains === "function" && container.contains(target)) ||
+        (video && target === video))
+    ) {
+      this.invalidateAttemptsOnNativePlayerUserIntent()
+    }
+  }
+
+  private handleDocumentNativeKeydown(ev: KeyboardEvent): void {
+    if (!this.open || this.destroyed || this.isEventFromExtensionUi(ev)) return
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return
+    const target = ev.target as HTMLElement | null
+    if (target) {
+      const tag = target.tagName
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable
+      ) {
+        return
+      }
+    }
+    const key = ev.key
+    const isPlayerControlKey =
+      key === " " ||
+      key === "Spacebar" ||
+      key === "ArrowLeft" ||
+      key === "ArrowRight" ||
+      key === "k" ||
+      key === "K" ||
+      key === "j" ||
+      key === "J" ||
+      key === "l" ||
+      key === "L" ||
+      key === "Home" ||
+      key === "End" ||
+      /^[0-9]$/.test(key)
+    if (isPlayerControlKey) {
+      this.invalidateAttemptsOnNativePlayerUserIntent()
+    }
   }
 
   public waitForRestoreSeekSettled(): Promise<void> {
@@ -1691,41 +1911,81 @@ export class ClipBarController {
   }
 
   private performOwnVideoSeek(video: HTMLVideoElement, targetSec: number): void {
+    const safeDur =
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null
+    const clampedTarget = Math.max(
+      0,
+      safeDur !== null ? Math.min(safeDur, targetSec) : targetSec
+    )
+    const prevTime = video.currentTime
     const willSeek =
-      !Number.isFinite(video.currentTime) || Math.abs(video.currentTime - targetSec) >= 0.001
+      !Number.isFinite(prevTime) || Math.abs(prevTime - clampedTarget) >= 0.001
     if (!willSeek) return
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    this.ownSeekExpectedCount++
-    this.lastOwnSeekTargetSec = targetSec
-    this.lastOwnSeekIssuedAtMs = now
-    video.currentTime = targetSec
+
+    const canDispatchMediaEvents =
+      typeof video.addEventListener === "function" &&
+      (typeof video.readyState !== "number" || video.readyState >= 1)
+
+    let attempt: ClipMediaActionAttempt | null = null
+    if (canDispatchMediaEvents) {
+      for (const pending of this.mediaActionAttempts) {
+        if (
+          !pending.consumed &&
+          !pending.invalidated &&
+          pending.kind === "seek" &&
+          pending.video === video
+        ) {
+          pending.effectiveTargetTime = clampedTarget
+        }
+      }
+      attempt = this.registerMediaActionAttempt("seek", video, clampedTarget)
+    }
+
+    video.currentTime = clampedTarget
+
+    if (
+      attempt &&
+      video.seeking === false &&
+      Number.isFinite(prevTime) &&
+      Math.abs(video.currentTime - prevTime) < 0.0005
+    ) {
+      attempt.cleanup()
+    }
   }
 
   private performOwnVideoPause(video: HTMLVideoElement): void {
     if (video.paused || typeof video.pause !== "function") return
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    this.ownPauseExpectedCount++
-    this.lastOwnPauseIssuedAtMs = now
+    this.invalidateMediaAttemptsByKind("play")
+    const attempt =
+      typeof video.addEventListener === "function"
+        ? this.registerMediaActionAttempt("pause", video)
+        : null
     video.pause()
+    if (attempt && !video.paused) {
+      attempt.cleanup()
+    }
   }
 
   private performOwnVideoPlay(video: HTMLVideoElement): void {
     if (!video.paused || typeof video.play !== "function") return
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    this.ownPlayExpectedCount++
-    this.lastOwnPlayIssuedAtMs = now
+    this.invalidateMediaAttemptsByKind("pause")
+    const attempt =
+      typeof video.addEventListener === "function"
+        ? this.registerMediaActionAttempt("play", video)
+        : null
+    const attemptId = attempt?.attemptId ?? null
     try {
       const maybePromise = video.play()
       if (maybePromise && typeof maybePromise.catch === "function") {
         void maybePromise.catch(() => {
-          if (this.ownPlayExpectedCount > 0) {
-            this.ownPlayExpectedCount--
+          if (attemptId !== null) {
+            this.invalidateMediaAttemptById(attemptId)
           }
         })
       }
     } catch {
-      if (this.ownPlayExpectedCount > 0) {
-        this.ownPlayExpectedCount--
+      if (attemptId !== null) {
+        this.invalidateMediaAttemptById(attemptId)
       }
     }
   }
@@ -1769,39 +2029,34 @@ export class ClipBarController {
     this.previewing = false
     this.framePreviewPoint = null
     this.previewRestore = null
-    this.resetExpectedMediaEventCounts()
+    this.invalidateAllMediaAttempts()
     this.syncVideoControlActive()
     if (this.open && !this.destroyed) {
       this.syncDom()
     }
   }
 
-  private handleVideoSeekingEvent(): void {
-    if (!this.open || this.destroyed || this.busy || !this.previewRestore || this.restoreSeekInFlight) {
+  private handleVideoSeekingEvent(ev: Event): void {
+    if (!this.open || this.destroyed) {
       return
     }
     const video = this.playheadBoundVideo
     if (!video) return
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    if (now - this.lastOwnSeekIssuedAtMs >= 500) {
-      this.ownSeekExpectedCount = 0
-      this.lastOwnSeekTargetSec = null
-    }
-    const isOwnTarget =
-      this.ownSeekExpectedCount > 0 &&
-      this.lastOwnSeekTargetSec !== null &&
-      Math.abs(video.currentTime - this.lastOwnSeekTargetSec) <= 0.45
-    if (isOwnTarget) {
-      this.ownSeekExpectedCount = Math.max(0, this.ownSeekExpectedCount - 1)
-      if (this.ownSeekExpectedCount === 0) {
-        this.lastOwnSeekTargetSec = null
-      }
+    if (this.deps.isExternalCaptureInternalEvent?.(ev, video)) {
       return
     }
-    this.ownSeekExpectedCount = 0
-    this.lastOwnSeekTargetSec = null
-    // User dragged the native Bilibili progress bar externally -> relinquish preview restore!
-    this.abandonPreviewControlOnExternalUserAction()
+    if (this.consumeMatchingMediaAttempt("seek", video)) {
+      return
+    }
+    this.userActionEpoch++
+    this.invalidateAllMediaAttempts()
+    if (this.deferredPreviewRequest !== null) {
+      this.cancelDeferredPreview()
+    }
+    if (!this.busy && this.previewRestore && !this.restoreSeekInFlight) {
+      // User sought the native Bilibili progress bar externally -> relinquish preview restore!
+      this.abandonPreviewControlOnExternalUserAction()
+    }
   }
 
   private handleVideoSeekedEvent(): void {
@@ -1819,29 +2074,40 @@ export class ClipBarController {
     }
   }
 
-  private handleVideoPauseEvent(): void {
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    if (this.ownPauseExpectedCount > 0 && now - this.lastOwnPauseIssuedAtMs < 400) {
-      this.ownPauseExpectedCount--
+  private handleVideoPauseEvent(ev: Event): void {
+    if (!this.open || this.destroyed) return
+    const video = this.playheadBoundVideo
+    if (!video) return
+    if (this.deps.isExternalCaptureInternalEvent?.(ev, video)) {
       return
     }
-    this.ownPauseExpectedCount = 0
+    if (this.consumeMatchingMediaAttempt("pause", video)) {
+      return
+    }
+    this.invalidateMediaAttemptsByKind("pause")
+    this.invalidateMediaAttemptsByKind("play")
   }
 
-  private handleVideoPlayEvent(): void {
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
-    if (this.ownPlayExpectedCount > 0 && now - this.lastOwnPlayIssuedAtMs < 400) {
-      this.ownPlayExpectedCount--
+  private handleVideoPlayEvent(ev: Event): void {
+    if (!this.open || this.destroyed) return
+    const video = this.playheadBoundVideo
+    if (!video) return
+    if (this.deps.isExternalCaptureInternalEvent?.(ev, video)) {
       return
     }
-    this.ownPlayExpectedCount = 0
+    if (this.consumeMatchingMediaAttempt("play", video)) {
+      return
+    }
+    this.userActionEpoch++
+    this.invalidateAllMediaAttempts()
+    if (this.deferredPreviewRequest !== null) {
+      this.cancelDeferredPreview()
+    }
     if (
-      this.open &&
-      !this.destroyed &&
-      this.framePreviewPoint !== null &&
-      !this.previewing &&
       !this.busy &&
-      !this.restoreSeekInFlight
+      !this.restoreSeekInFlight &&
+      this.framePreviewPoint !== null &&
+      !this.previewing
     ) {
       // User resumed normal playback outside ClipBar -> exit freeze-frame preview & relinquish restore
       this.abandonPreviewControlOnExternalUserAction()
@@ -1851,7 +2117,7 @@ export class ClipBarController {
   private handleBoundVideoEmptied(): void {
     this.cleanupActiveDragSession()
     this.cancelDeferredPreview()
-    this.resetExpectedMediaEventCounts()
+    this.invalidateAllMediaAttempts()
     if (
       this.previewRestore &&
       !isSameMediaSnapshot(this.previewRestore.snapshot, this.deps.getMediaSnapshot())
@@ -1871,7 +2137,7 @@ export class ClipBarController {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now()
     const isStillSeeking =
       Boolean((video as HTMLVideoElement & { seeking?: boolean }).seeking) &&
-      now - this.lastOwnSeekIssuedAtMs < 240
+      (this.hasActiveOwnSeekAttempt(video) || now - this.lastFrameSeekIssuedAtMs < 240)
     const withinThrottle = !immediate && now - this.lastFrameSeekIssuedAtMs < 48
 
     if (isStillSeeking || withinThrottle) {
@@ -1934,40 +2200,60 @@ export class ClipBarController {
     if (!req) return
     const reqToken = req.token
     const waitFn = this.deps.waitForExternalCaptureIdle
-    const waiter = waitFn ? waitFn() : Promise.resolve()
-    void waiter.finally(() => {
-      if (
-        !this.open ||
-        this.destroyed ||
-        this.busy ||
-        !this.deferredPreviewRequest ||
-        this.deferredPreviewRequest.token !== reqToken
-      ) {
-        return
+    const waiter: Promise<VideoTxIdleOutcome | void> = waitFn
+      ? waitFn()
+      : Promise.resolve("completed-restored")
+    void waiter.then(
+      (rawOutcome) => {
+        const txOutcome: VideoTxIdleOutcome = rawOutcome ?? "completed-restored"
+        if (
+          !this.open ||
+          this.destroyed ||
+          this.busy ||
+          !this.deferredPreviewRequest ||
+          this.deferredPreviewRequest.token !== reqToken
+        ) {
+          return
+        }
+        // P1-R2-1: Only apply deferred preview if Stitch completed & restored origin cleanly
+        // AND zero newer native user seek/Play actions intervened while queued.
+        if (txOutcome !== "completed-restored") {
+          this.cancelDeferredPreview()
+          return
+        }
+        if (this.deps.isExternalCaptureBusy?.()) {
+          this.scheduleDeferredPreviewWhenExternalCaptureIdle()
+          return
+        }
+        const activeReq = this.deferredPreviewRequest
+        if (this.userActionEpoch !== activeReq.userActionEpoch) {
+          this.cancelDeferredPreview()
+          return
+        }
+        this.deferredPreviewRequest = null
+        const curSnap = this.deps.getMediaSnapshot()
+        if (
+          !curSnap.videoEl ||
+          curSnap.videoEl !== activeReq.video ||
+          curSnap.videoEl.isConnected === false ||
+          this.deps.isDrmDetected() ||
+          !isSameMediaSnapshot(activeReq.snapshot, curSnap)
+        ) {
+          return
+        }
+        if (activeReq.kind === "frame") {
+          this.previewFrameAt(activeReq.which, activeReq.targetSec, { immediate: true })
+          this.syncDom()
+        } else if (!this.previewing) {
+          this.togglePreview()
+        }
+      },
+      () => {
+        if (this.deferredPreviewRequest && this.deferredPreviewRequest.token === reqToken) {
+          this.cancelDeferredPreview()
+        }
       }
-      if (this.deps.isExternalCaptureBusy?.()) {
-        this.scheduleDeferredPreviewWhenExternalCaptureIdle()
-        return
-      }
-      const activeReq = this.deferredPreviewRequest
-      this.deferredPreviewRequest = null
-      const curSnap = this.deps.getMediaSnapshot()
-      if (
-        !curSnap.videoEl ||
-        curSnap.videoEl !== activeReq.video ||
-        curSnap.videoEl.isConnected === false ||
-        this.deps.isDrmDetected() ||
-        !isSameMediaSnapshot(activeReq.snapshot, curSnap)
-      ) {
-        return
-      }
-      if (activeReq.kind === "frame") {
-        this.previewFrameAt(activeReq.which, activeReq.targetSec, { immediate: true })
-        this.syncDom()
-      } else if (!this.previewing) {
-        this.togglePreview()
-      }
-    })
+    )
   }
 
   /**
@@ -2009,6 +2295,7 @@ export class ClipBarController {
       this.deferredPreviewRequest = {
         kind: "frame",
         token,
+        userActionEpoch: this.userActionEpoch,
         which,
         targetSec,
         immediate: Boolean(options.immediate),
@@ -2029,9 +2316,8 @@ export class ClipBarController {
       this.previewTimer = null
     }
     this.previewing = false
-    // P2-4: Entering freeze-frame preview pauses playback; clear any stale play expectation so real user Play is NEVER swallowed!
-    this.ownPlayExpectedCount = 0
-    this.lastOwnPlayIssuedAtMs = -Infinity
+    // P2-4 & P2-R2-1: Entering freeze-frame preview pauses playback; invalidate any pending play attempts so real user Play is NEVER swallowed!
+    this.invalidateMediaAttemptsByKind("play")
 
     this.clearRestoreSeekIsolation()
     this.ensurePreviewRestoreCaptured(video)
@@ -2228,6 +2514,7 @@ export class ClipBarController {
       this.deferredPreviewRequest = {
         kind: "range",
         token,
+        userActionEpoch: this.userActionEpoch,
         video,
         snapshot
       }
@@ -2247,8 +2534,7 @@ export class ClipBarController {
     }
     this.framePreviewPoint = null
     this.previewing = true
-    this.ownPauseExpectedCount = 0
-    this.lastOwnPauseIssuedAtMs = -Infinity
+    this.invalidateMediaAttemptsByKind("pause")
     this.syncVideoControlActive()
     this.performOwnVideoSeek(video, this.startSec)
     // P2-4: Only calls play() & expects a 'play' event if video was actually paused!
@@ -2304,7 +2590,7 @@ export class ClipBarController {
 
     this.stopPreview(options.restorePreview ?? true)
     this.detachPlayheadVideoListener()
-    this.resetExpectedMediaEventCounts()
+    this.invalidateAllMediaAttempts()
     this.verifyGeneration++
     this.verifyingMedia = false
     this.cancelActiveJob()
@@ -2317,7 +2603,7 @@ export class ClipBarController {
       this.barEl = null
       this.refs = null
     }
-    // Defensive sweep guaranteeing 0 residual [data-bilishot-clip-spacer="1"] nodes
+    // Ensure this instance's external spacer remains torn down after preview cleanup
     this.removeExternalSpacer()
     if (wasOpen || hadComplianceBanner) {
       if (wasOpen) {

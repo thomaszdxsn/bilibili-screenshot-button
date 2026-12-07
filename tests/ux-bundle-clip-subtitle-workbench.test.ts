@@ -2589,4 +2589,793 @@ const asyncStorageListeners: Array<(changes: Record<string, { oldValue?: unknown
       rmSync(tmpDir, { recursive: true, force: true })
     }
   }, 120_000)
+
+  it("PR #10 R3 Real Native <video> Media Ownership & Transaction Handoff Regressions: covers P1-R2-1 queued still/range preview preemption by native seeking/play vs normal recapture internal restore, P2-R2-1 680ms main-thread stall late seeking, rapid consecutive tweaks & per-attempt play() reject isolation, and N-4 instance-scoped spacer cleanup", async () => {
+    const chromePath = findChromeBinary()
+    if (!chromePath) return
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "bilishot-pr10-r3-native-"))
+    const webmPath = join(tmpDir, "real-40s-24fps.webm")
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24:duration=40",
+        "-c:v",
+        "libvpx",
+        "-g",
+        "12",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+        "-b:v",
+        "160k",
+        "-cues_to_front",
+        "1",
+        "-reserve_index_space",
+        "50k",
+        "-an",
+        webmPath
+      ],
+      { stdio: "pipe" }
+    )
+    const webmBuf = readFileSync(webmPath)
+    const webmDataUrl = `data:video/webm;base64,${webmBuf.toString("base64")}`
+
+    const bundle = esbuild.buildSync({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+import { BiliShotPlayerController } from "./src/content/player/player-controller.ts";
+import { evaluateClipCompliance } from "./src/core/clipper/compliance.ts";
+import { setLocaleOverride } from "./src/shared/i18n.ts";
+
+// Track document-level capture listeners registered by ClipBarController to verify 0 leaks on close/destroy
+const activeDocCaptureListeners: Array<{ type: string; listener: EventListenerOrEventListenerObject }> = [];
+const origDocAdd = document.addEventListener.bind(document);
+const origDocRemove = document.removeEventListener.bind(document);
+document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+  const isCap = typeof options === "boolean" ? options : Boolean(options?.capture);
+  if (isCap && (type === "pointerdown" || type === "keydown")) {
+    if (!activeDocCaptureListeners.some((e) => e.type === type && e.listener === listener)) {
+      activeDocCaptureListeners.push({ type, listener });
+    }
+  }
+  return origDocAdd(type, listener, options);
+}) as typeof document.addEventListener;
+document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+  const isCap = typeof options === "boolean" ? options : Boolean(options?.capture);
+  if (isCap && (type === "pointerdown" || type === "keydown")) {
+    const idx = activeDocCaptureListeners.findIndex((e) => e.type === type && e.listener === listener);
+    if (idx >= 0) activeDocCaptureListeners.splice(idx, 1);
+  }
+  return origDocRemove(type, listener, options);
+}) as typeof document.removeEventListener;
+
+(window as unknown as Record<string, unknown>).__getDocCaptureListenerCount = () =>
+  activeDocCaptureListeners.length;
+
+(window as unknown as { __bootR3Suite: () => Promise<void> }).__bootR3Suite = async () => {
+  setLocaleOverride("zh");
+  const ctrl = new BiliShotPlayerController();
+  const priv = ctrl as unknown as {
+    clipController: {
+      getComplianceStatus: () => unknown;
+      verifyCurrentMediaNow: () => Promise<unknown>;
+      refreshQuickSavePermissionHint: () => Promise<void>;
+    };
+  };
+  priv.clipController.getComplianceStatus = function () {
+    const v = document.querySelector("video") as HTMLVideoElement | null;
+    return evaluateClipCompliance({
+      url: "https://www.bilibili.com" + window.location.pathname + window.location.search,
+      hasMediaKeys: false,
+      isDrmFlag: false,
+      hasPlayableVideo: Boolean(v && v.readyState >= 1)
+    });
+  };
+  priv.clipController.verifyCurrentMediaNow = async function () {
+    const snap = (this as unknown as { deps: { getMediaSnapshot: () => { bvid: string } } }).deps.getMediaSnapshot();
+    const grant = {
+      ok: true,
+      grantId: "gr_r3_live",
+      bvid: snap.bvid || "BV1xx411c7mD",
+      cid: 1003,
+      authoritativeDurationSec: 40,
+      isPublicUgc: true,
+      hasDash: true,
+      rawHadAudio: true,
+      playInfo: {
+        pageUrl: window.location.href,
+        bvid: snap.bvid || "BV1xx411c7mD",
+        cid: 1003,
+        routeGeneration: 0,
+        durationSec: 40,
+        isDrm: false,
+        capturedAt: Date.now(),
+        dash: {
+          durationSec: 40,
+          rawHadAudio: true,
+          video: [{ id: 80, baseUrl: "https://upos.bilivideo.com/v.m4s", codecs: "avc1.640032", mimeType: "video/mp4", width: 1280, height: 720 }],
+          audio: [{ id: 30280, baseUrl: "https://upos.bilivideo.com/a.m4s", codecs: "mp4a.40.2", mimeType: "audio/mp4" }]
+        }
+      }
+    };
+    (this as unknown as { verifiedMedia: unknown; preferredEngine: string }).verifiedMedia = { snapshot: snap, grant };
+    (this as unknown as { preferredEngine: string }).preferredEngine = "dash";
+    return grant;
+  };
+  priv.clipController.refreshQuickSavePermissionHint = async function () {
+    (this as unknown as { hasQuickSavePerm: boolean }).hasQuickSavePerm = true;
+  };
+
+  await ctrl.init();
+  (window as unknown as Record<string, unknown>).__ctrl = ctrl;
+};
+`,
+        resolveDir: ROOT,
+        loader: "ts"
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      write: false,
+      logLevel: "silent"
+    })
+
+    const html = `<!doctype html><html><head><meta charset="utf-8">
+      <style>
+        html, body { margin: 0; padding: 0; background: #111; color: #eee; font-family: sans-serif; }
+        #pageWrap { width: 960px; margin: 20px auto 600px; }
+        #playerWrap { position: relative; width: 760px; }
+        #bilibili-player { position: relative; width: 760px; height: 460px; background: #000; }
+        .bpx-player-video-wrap, .bpx-player-video-wrap video { width: 760px; height: 416px; display: block; }
+        .bpx-player-control-bottom { position: absolute; left: 0; right: 0; bottom: 0; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+        .bpx-player-ctrl-btn-test { height: 26px; padding: 0 10px; background: #222; color: #fff; border: 1px solid #555; cursor: pointer; }
+        .bpx-player-control-bottom-right { margin-left: auto; display: flex; align-items: center; height: 35px; }
+        .video-toolbar-container { height: 52px; margin-top: 12px; background: #1d2129; display: flex; align-items: center; padding: 0 16px; }
+      </style>
+    </head><body>
+      <div id="pageWrap">
+        <div id="playerWrap">
+          <div id="bilibili-player" class="bpx-player-container">
+            <div class="bpx-player-video-wrap"><video id="nativeVideo" src="${webmDataUrl}" muted preload="auto"></video></div>
+            <div class="bpx-player-control-bottom">
+              <button type="button" class="bpx-player-ctrl-btn-test" id="nativePlayBtn">Play</button>
+              <button type="button" class="bpx-player-ctrl-btn-test" id="nativeSeek33Btn">Seek 33s</button>
+              <button type="button" class="bpx-player-ctrl-btn-test" id="nativeSeek31Btn">Seek 31s</button>
+              <div class="bpx-player-control-bottom-right">
+                <div class="bpx-player-ctrl-btn bpx-player-ctrl-volume" style="width:36px;height:22px"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="video-toolbar-container" id="likeToolbar">点赞 · 投币 · 收藏</div>
+      </div>
+      <script>
+        document.getElementById("nativePlayBtn").addEventListener("click", () => {
+          const v = document.getElementById("nativeVideo");
+          if (v.paused) v.play();
+          else v.pause();
+        });
+        document.getElementById("nativeSeek33Btn").addEventListener("click", () => {
+          document.getElementById("nativeVideo").currentTime = 33.0;
+        });
+        document.getElementById("nativeSeek31Btn").addEventListener("click", () => {
+          document.getElementById("nativeVideo").currentTime = 31.0;
+        });
+      </script>
+    </body></html>`
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(html)
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const port = (server.address() as { port: number }).port
+    const url = `http://127.0.0.1:${port}/video/BV1xx411c7mD/`
+
+    try {
+      await runChromeHarness(
+        chromePath,
+        url,
+        async (evalInPage, cdp) => {
+          await cdp("Emulation.setDeviceMetricsOverride", {
+            width: 1200,
+            height: 773,
+            deviceScaleFactor: 1,
+            mobile: false
+          })
+          await waitForPageReady(
+            evalInPage,
+            `(() => { const v = document.querySelector("video"); return Boolean(v && v.readyState >= 2 && v.duration >= 35); })()`
+          )
+          await evalInPage(`${bundle.outputFiles[0].text}; window.__bootR3Suite()`)
+
+          const cdpClickCenter = async (inShadow: boolean, selector: string) => {
+            const pt = await evalInPage<{ x: number; y: number } | null>(`(() => {
+              const root = ${inShadow ? 'document.getElementById("bilishot-overlay-host")?.shadowRoot' : "document"};
+              const el = root?.querySelector(${JSON.stringify(selector)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`)
+            expect(pt).not.toBeNull()
+            await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt!.x, y: pt!.y })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1
+            })
+            await cdp("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt!.x,
+              y: pt!.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1
+            })
+          }
+
+          // Install real-media probe + gated toBlob helper for deterministic recapture flight control
+          await evalInPage(`(async () => {
+            const v = document.getElementById("nativeVideo");
+            const sc = window.__ctrl.stitchController;
+            window.__seekAndWait = (sec) =>
+              new Promise((resolve, reject) => {
+                v.pause();
+                if (Math.abs(v.currentTime - sec) < 0.02) { resolve(); return; }
+                const t = setTimeout(() => reject(new Error("seek timeout " + sec)), 2500);
+                v.addEventListener("seeked", () => { clearTimeout(t); resolve(); }, { once: true });
+                v.currentTime = sec;
+              });
+            const origToBlob = HTMLCanvasElement.prototype.toBlob;
+            window.__holdNextToBlob = false;
+            window.__heldToBlobRelease = null;
+            HTMLCanvasElement.prototype.toBlob = function (cb, type, quality) {
+              if (window.__holdNextToBlob) {
+                window.__holdNextToBlob = false;
+                origToBlob.call(this, (blob) => {
+                  window.__heldToBlobRelease = () => {
+                    window.__heldToBlobRelease = null;
+                    cb(blob);
+                  };
+                }, type, quality);
+                return;
+              }
+              return origToBlob.call(this, cb, type, quality);
+            };
+            await window.__seekAndWait(6.0);
+            await sc.addCurrentFrame({ silent: true });
+          })()`)
+
+          const startHeldRecaptureFrom25 = async () => {
+            await evalInPage(`(async () => {
+              const sc = window.__ctrl.stitchController;
+              const cc = window.__ctrl.clipController;
+              if (cc.isOpen()) cc.close({ restorePreview: false });
+              await window.__seekAndWait(25.0);
+              window.__holdNextToBlob = true;
+              window.__recapJob = sc.recaptureFrame(sc.frames[0].id);
+            })()`)
+            await waitForPageReady(evalInPage, `Boolean(window.__heldToBlobRelease)`)
+          }
+
+          const releaseHeldRecapture = async () => {
+            await evalInPage(`(async () => {
+              if (window.__heldToBlobRelease) window.__heldToBlobRelease();
+              await window.__recapJob;
+            })()`)
+            await new Promise((r) => setTimeout(r, 150))
+          }
+
+          // =========================================================================
+          // 1) [P1-R2-1] Queued STILL preview (B +1s -> 26s):
+          //    (a1) Preempted by trusted native seeking (33.0s) mid-recapture -> cancelled immediately, stays at 33.0s
+          //    (a2) Preempted by trusted native Play mid-recapture -> cancelled immediately, continues playing
+          //    (b)  Normal recapture internal forward & restore seeks (6s -> 25s) -> NOT cancelled, lands at 26s & restores 25s
+          // =========================================================================
+          // (1.a1) Still queued + native seeking to 33.0s
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("frame")
+
+          const revBeforeStillSeek = await evalInPage<number>(`window.__ctrl.stitchController.getEditRevision()`)
+          await cdpClickCenter(false, "#nativeSeek33Btn")
+          await new Promise((r) => setTimeout(r, 90))
+
+          const beforeReleaseStillSeek = await evalInPage<{
+            deferredKind: string | null
+            txOutcome: string
+            videoTime: number
+          }>(`(() => ({
+            deferredKind: window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null,
+            txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          }))()`)
+          expect(beforeReleaseStillSeek.deferredKind).toBeNull()
+          expect(beforeReleaseStillSeek.txOutcome).toBe("preempted-by-user")
+          expect(beforeReleaseStillSeek.videoTime).toBeCloseTo(33.0, 1)
+
+          await releaseHeldRecapture()
+          const afterReleaseStillSeek = await evalInPage<{
+            rev: number
+            framePoint: string | null
+            controlling: boolean
+            videoTime: number
+          }>(`(() => ({
+            rev: window.__ctrl.stitchController.getEditRevision(),
+            framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+            controlling: window.__ctrl.clipController.isControllingVideo(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          }))()`)
+          expect(afterReleaseStillSeek.rev).toBe(revBeforeStillSeek)
+          expect(afterReleaseStillSeek.framePoint).toBeNull()
+          expect(afterReleaseStillSeek.controlling).toBe(false)
+          expect(afterReleaseStillSeek.videoTime).toBeCloseTo(33.0, 1)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(33.0, 1)
+
+          // (1.a2) Still queued + native Play
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("frame")
+
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBeNull()
+          expect(
+            await evalInPage<string>(`window.__ctrl.stitchController.getLastVideoTxOutcome()`)
+          ).toBe("preempted-by-user")
+
+          await releaseHeldRecapture()
+          const afterReleaseStillPlay = await evalInPage<{
+            paused: boolean
+            framePoint: string | null
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              paused: v.paused,
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterReleaseStillPlay.paused).toBe(false)
+          expect(afterReleaseStillPlay.framePoint).toBeNull()
+          expect(afterReleaseStillPlay.videoTime).toBeLessThan(10.0)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          const afterCloseStillPlay = await evalInPage<{ paused: boolean; videoTime: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, videoTime: v.currentTime };
+          })()`)
+          expect(afterCloseStillPlay.paused).toBe(false)
+          expect(afterCloseStillPlay.videoTime).toBeGreaterThanOrEqual(afterReleaseStillPlay.videoTime)
+
+          // (1.b) Still queued + normal recapture completion (6s -> internal restore 25s -> deferred still 26s -> close 25s)
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          const epochBeforeNormalStill = await evalInPage<number>(`window.__ctrl.clipController.userActionEpoch`)
+          const revBeforeNormalStill = await evalInPage<number>(`window.__ctrl.stitchController.getEditRevision()`)
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await releaseHeldRecapture()
+
+          const normalStillApplied = await evalInPage<{
+            rev: number
+            txOutcome: string
+            epoch: number
+            framePoint: string | null
+            videoTime: number
+          }>(`(() => ({
+            rev: window.__ctrl.stitchController.getEditRevision(),
+            txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+            epoch: window.__ctrl.clipController.userActionEpoch,
+            framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          }))()`)
+          expect(normalStillApplied.rev).toBe(revBeforeNormalStill + 1)
+          expect(normalStillApplied.txOutcome).toBe("completed-restored")
+          expect(normalStillApplied.epoch).toBe(epochBeforeNormalStill)
+          expect(normalStillApplied.framePoint).toBe("end")
+          expect(normalStillApplied.videoTime).toBeCloseTo(26.0, 1)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(25.0, 1)
+
+          // =========================================================================
+          // 2) [P1-R2-1] Queued RANGE preview ([10s, 25s]):
+          //    (a1) Preempted by trusted native seeking (31.0s) mid-recapture -> cancelled, stays paused at 31.0s
+          //    (a2) Preempted by trusted native Play mid-recapture -> cancelled, keeps natural play without jumping to 10s
+          //    (b)  Normal recapture internal restore (6s -> 25s) -> range preview starts at 10s & close restores paused 25s
+          // =========================================================================
+          // (2.a1) Range queued + native seeking to 31.0s
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+
+          await cdpClickCenter(false, "#nativeSeek31Btn")
+          await new Promise((r) => setTimeout(r, 90))
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBeNull()
+
+          await releaseHeldRecapture()
+          const afterReleaseRangeSeek = await evalInPage<{
+            previewing: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              previewing: window.__ctrl.clipController.previewing,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterReleaseRangeSeek.previewing).toBe(false)
+          expect(afterReleaseRangeSeek.paused).toBe(true)
+          expect(afterReleaseRangeSeek.videoTime).toBeCloseTo(31.0, 1)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(31.0, 1)
+
+          // (2.a2) Range queued + native Play
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBe("range")
+
+          await cdpClickCenter(false, "#nativePlayBtn")
+          await new Promise((r) => setTimeout(r, 90))
+          expect(
+            await evalInPage<string | null>(`window.__ctrl.clipController.deferredPreviewRequest?.kind ?? null`)
+          ).toBeNull()
+
+          await releaseHeldRecapture()
+          const afterReleaseRangePlay = await evalInPage<{
+            previewing: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              previewing: window.__ctrl.clipController.previewing,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(afterReleaseRangePlay.previewing).toBe(false)
+          expect(afterReleaseRangePlay.paused).toBe(false)
+          expect(afterReleaseRangePlay.videoTime).toBeLessThan(9.5)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          expect(
+            await evalInPage<boolean>(`document.getElementById("nativeVideo").paused`)
+          ).toBe(false)
+
+          // (2.b) Range queued + normal recapture completion (6s -> internal restore 25s -> range preview at ~10s -> close restores paused 25s)
+          await startHeldRecaptureFrom25()
+          await evalInPage(`window.__ctrl.clipController.show()`)
+          await new Promise((r) => setTimeout(r, 60))
+          const epochBeforeNormalRange = await evalInPage<number>(`window.__ctrl.clipController.userActionEpoch`)
+          await cdpClickCenter(true, '[data-role="clip-preview-btn"]')
+          await releaseHeldRecapture()
+
+          const normalRangeApplied = await evalInPage<{
+            txOutcome: string
+            epoch: number
+            previewing: boolean
+            paused: boolean
+            videoTime: number
+          }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return {
+              txOutcome: window.__ctrl.stitchController.getLastVideoTxOutcome(),
+              epoch: window.__ctrl.clipController.userActionEpoch,
+              previewing: window.__ctrl.clipController.previewing,
+              paused: v.paused,
+              videoTime: v.currentTime
+            };
+          })()`)
+          expect(normalRangeApplied.txOutcome).toBe("completed-restored")
+          expect(normalRangeApplied.epoch).toBe(epochBeforeNormalRange)
+          expect(normalRangeApplied.previewing).toBe(true)
+          expect(normalRangeApplied.paused).toBe(false)
+          expect(normalRangeApplied.videoTime).toBeGreaterThanOrEqual(10.0)
+          expect(normalRangeApplied.videoTime).toBeLessThan(12.5)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 120))
+          const normalRangeRestored = await evalInPage<{ paused: boolean; videoTime: number }>(`(() => {
+            const v = document.getElementById("nativeVideo");
+            return { paused: v.paused, videoTime: v.currentTime };
+          })()`)
+          expect(normalRangeRestored.paused).toBe(true)
+          expect(normalRangeRestored.videoTime).toBeCloseTo(25.0, 1)
+
+          // =========================================================================
+          // 3) [P2-R2-1] Media Action Attempt Ownership:
+          //    (a) 680ms (>650ms) synchronous main-thread stall on trusted B +1s click -> late trusted seeking NEVER drops preview/restore!
+          //    (b) Two rapid consecutive B +1s tweaks (distinct attemptIds) + near-target (+0.25s) external seek rejection
+          //    (c) .play() Promise rejection invalidates ONLY its own attemptId without clobbering sibling play attempt
+          // =========================================================================
+          // (3.a) 680ms synchronous main-thread block after trusted B +1s click (0 synthetic media events!)
+          await evalInPage(`(async () => {
+            await window.__seekAndWait(20.0);
+            window.__ctrl.clipController.show();
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            window.__stallSeekingEvents = [];
+            const v = document.getElementById("nativeVideo");
+            const recSeek = (e) => window.__stallSeekingEvents.push({ type: e.type, t: v.currentTime, trusted: e.isTrusted, ms: performance.now() });
+            v.addEventListener("seeking", recSeek, { once: true });
+            v.addEventListener("seeked", recSeek, { once: true });
+            shadow.querySelector('[data-role="clip-end-plus"]').addEventListener("click", () => {
+              window.__clickBlockedStartMs = performance.now();
+              while (performance.now() - window.__clickBlockedStartMs < 680) {
+                // synchronous main-thread stall > 650ms
+              }
+              window.__clickBlockedEndMs = performance.now();
+            }, { once: true });
+          })()`)
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await new Promise((r) => setTimeout(r, 150))
+
+          const afterStalledSeek = await evalInPage<{
+            blockedMs: number
+            seekingDelayFromClickStartMs: number
+            seekingTrusted: boolean
+            framePoint: string | null
+            pillHidden: boolean
+            controlling: boolean
+            pendingAttempts: number
+            videoTime: number
+          }>(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const pill = shadow.querySelector('[data-role="clip-frame-preview-pill"]');
+            const seekingEv = window.__stallSeekingEvents.find((e) => e.type === "seeking");
+            return {
+              blockedMs: window.__clickBlockedEndMs - window.__clickBlockedStartMs,
+              seekingDelayFromClickStartMs: seekingEv ? seekingEv.ms - window.__clickBlockedStartMs : -1,
+              seekingTrusted: Boolean(seekingEv?.trusted),
+              framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+              pillHidden: pill.hidden,
+              controlling: window.__ctrl.clipController.isControllingVideo(),
+              pendingAttempts: window.__ctrl.clipController.mediaActionAttempts.length,
+              videoTime: document.getElementById("nativeVideo").currentTime
+            };
+          })()`)
+          expect(afterStalledSeek.blockedMs).toBeGreaterThanOrEqual(675)
+          expect(afterStalledSeek.seekingDelayFromClickStartMs).toBeGreaterThanOrEqual(675)
+          expect(afterStalledSeek.seekingTrusted).toBe(true)
+          expect(afterStalledSeek.framePoint).toBe("end")
+          expect(afterStalledSeek.pillHidden).toBe(false)
+          expect(afterStalledSeek.controlling).toBe(true)
+          expect(afterStalledSeek.pendingAttempts).toBe(0)
+          expect(afterStalledSeek.videoTime).toBeCloseTo(21.0, 1)
+
+          // Closing ClipBar after 680ms-stalled seek MUST restore exact 20.0s origin!
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 120))
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(20.0, 1)
+
+          // (3.b) Two rapid consecutive fine-tune seeks (20 -> 21 -> 22) get distinct attemptIds & clean consumption,
+          //       and a near-target (+0.25s -> 22.25s) external seek is NOT mis-merged (unlike old ±0.45s)!
+          await evalInPage(`(async () => {
+            await window.__seekAndWait(20.0);
+            window.__ctrl.clipController.show();
+          })()`)
+          const idBeforeRapid = await evalInPage<number>(`window.__ctrl.clipController.nextMediaAttemptId`)
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await new Promise((r) => setTimeout(r, 150))
+
+          const afterTwoRapidTweaks = await evalInPage<{
+            nextId: number
+            pendingAttempts: number
+            framePoint: string | null
+            videoTime: number
+          }>(`(() => ({
+            nextId: window.__ctrl.clipController.nextMediaAttemptId,
+            pendingAttempts: window.__ctrl.clipController.mediaActionAttempts.length,
+            framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          }))()`)
+          expect(afterTwoRapidTweaks.nextId).toBeGreaterThanOrEqual(idBeforeRapid + 2)
+          expect(afterTwoRapidTweaks.pendingAttempts).toBe(0)
+          expect(afterTwoRapidTweaks.framePoint).toBe("end")
+          expect(afterTwoRapidTweaks.videoTime).toBeCloseTo(22.0, 1)
+
+          // Now trigger a near-target (+0.25s) external seek right inside the next B +1s click (23.0 -> external 23.25)!
+          await evalInPage(`(() => {
+            const shadow = document.getElementById("bilishot-overlay-host").shadowRoot;
+            const v = document.getElementById("nativeVideo");
+            shadow.querySelector('[data-role="clip-end-plus"]').addEventListener("click", () => {
+              v.currentTime = 23.25;
+            }, { once: true });
+          })()`)
+          await cdpClickCenter(true, '[data-role="clip-end-plus"]')
+          await new Promise((r) => setTimeout(r, 130))
+
+          const afterNearExternalSeek = await evalInPage<{
+            framePoint: string | null
+            controlling: boolean
+            videoTime: number
+          }>(`(() => ({
+            framePoint: window.__ctrl.clipController.getFramePreviewPoint(),
+            controlling: window.__ctrl.clipController.isControllingVideo(),
+            videoTime: document.getElementById("nativeVideo").currentTime
+          }))()`)
+          expect(afterNearExternalSeek.framePoint).toBeNull()
+          expect(afterNearExternalSeek.controlling).toBe(false)
+          expect(afterNearExternalSeek.videoTime).toBeCloseTo(23.25, 2)
+
+          await cdpClickCenter(true, '[data-role="clip-close-btn"]')
+          await new Promise((r) => setTimeout(r, 100))
+          expect(
+            await evalInPage<number>(`document.getElementById("nativeVideo").currentTime`)
+          ).toBeCloseTo(23.25, 2)
+
+          // (3.c) .play() Promise reject invalidates ONLY its own attemptId without clobbering a sibling play attempt
+          const playRejectIsolation = await evalInPage<{
+            attempt1Id: number
+            attempt2Id: number
+            remainingAfterRejectBeforePlayEvent: number[]
+            remainingAfterRealPlayEvent: number
+            epochBefore: number
+            epochAfter: number
+            pausedAtEnd: boolean
+          }>(`(async () => {
+            const cc = window.__ctrl.clipController;
+            const v = document.getElementById("nativeVideo");
+            await window.__seekAndWait(18.0);
+            cc.show();
+            const epochBefore = cc.userActionEpoch;
+
+            const origPlay = v.play.bind(v);
+            let rejectFirstPlay = null;
+            let callIdx = 0;
+            v.play = () => {
+              callIdx++;
+              if (callIdx === 1) {
+                return new Promise((_, reject) => {
+                  rejectFirstPlay = reject;
+                });
+              }
+              return origPlay();
+            };
+
+            try {
+              // Attempt #1: returns pending promise that will reject asynchronously; v.paused stays true
+              cc.performOwnVideoPlay(v);
+              const attempt1Id = cc.mediaActionAttempts[cc.mediaActionAttempts.length - 1]?.attemptId ?? -1;
+
+              // Attempt #2: calls real HTMLVideoElement.play() -> queues real native "play" macrotask!
+              cc.performOwnVideoPlay(v);
+              const attempt2Id = cc.mediaActionAttempts[cc.mediaActionAttempts.length - 1]?.attemptId ?? -1;
+
+              // Reject Attempt #1's promise NOW so its .catch() microtask runs BEFORE Chromium's queued "play" macrotask!
+              rejectFirstPlay(new DOMException("Blocked first play", "AbortError"));
+              await Promise.resolve();
+              await Promise.resolve();
+
+              const remainingAfterRejectBeforePlayEvent = cc.mediaActionAttempts
+                .filter((a) => a.kind === "play")
+                .map((a) => a.attemptId);
+
+              // Wait for Chromium's real "play" event macrotask from Attempt #2 to fire and be consumed
+              await new Promise((r) => setTimeout(r, 90));
+              const remainingAfterRealPlayEvent = cc.mediaActionAttempts.filter((a) => a.kind === "play").length;
+              const epochAfter = cc.userActionEpoch;
+              const pausedAtEnd = v.paused;
+              v.pause();
+              cc.close({ restorePreview: false });
+
+              return {
+                attempt1Id,
+                attempt2Id,
+                remainingAfterRejectBeforePlayEvent,
+                remainingAfterRealPlayEvent,
+                epochBefore,
+                epochAfter,
+                pausedAtEnd
+              };
+            } finally {
+              v.play = origPlay;
+            }
+          })()`)
+          expect(playRejectIsolation.attempt1Id).toBeGreaterThan(0)
+          expect(playRejectIsolation.attempt2Id).toBeGreaterThan(playRejectIsolation.attempt1Id)
+          expect(playRejectIsolation.remainingAfterRejectBeforePlayEvent).toEqual([
+            playRejectIsolation.attempt2Id
+          ])
+          expect(playRejectIsolation.remainingAfterRealPlayEvent).toBe(0)
+          expect(playRejectIsolation.epochAfter).toBe(playRejectIsolation.epochBefore)
+          expect(playRejectIsolation.pausedAtEnd).toBe(false)
+
+          // =========================================================================
+          // 4) [N-4] Instance-scoped external spacer cleanup + listener symmetry
+          // =========================================================================
+          const spacerOwnershipRes = await evalInPage<{
+            countWithOwnAndForeign: number
+            countAfterOwnCloseWithForeignPresent: number
+            foreignStillConnected: boolean
+            countAfterForeignRemoved: number
+            docCaptureListenersAfterClose: number
+          }>(`(() => {
+            const cc = window.__ctrl.clipController;
+            cc.show();
+            const foreignSpacer = document.createElement("div");
+            foreignSpacer.dataset.bilishotClipSpacer = "1";
+            document.body.appendChild(foreignSpacer);
+
+            const countWithOwnAndForeign = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+            cc.close({ restorePreview: false });
+            const countAfterOwnCloseWithForeignPresent = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+            const foreignStillConnected = foreignSpacer.isConnected;
+            foreignSpacer.remove();
+            const countAfterForeignRemoved = document.querySelectorAll('[data-bilishot-clip-spacer="1"]').length;
+            const docCaptureListenersAfterClose = window.__getDocCaptureListenerCount();
+
+            return {
+              countWithOwnAndForeign,
+              countAfterOwnCloseWithForeignPresent,
+              foreignStillConnected,
+              countAfterForeignRemoved,
+              docCaptureListenersAfterClose
+            };
+          })()`)
+          expect(spacerOwnershipRes.countWithOwnAndForeign).toBe(2)
+          expect(spacerOwnershipRes.countAfterOwnCloseWithForeignPresent).toBe(1)
+          expect(spacerOwnershipRes.foreignStillConnected).toBe(true)
+          expect(spacerOwnershipRes.countAfterForeignRemoved).toBe(0)
+          expect(spacerOwnershipRes.docCaptureListenersAfterClose).toBe(0)
+        },
+        "1200,773"
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }, 120_000)
 })
