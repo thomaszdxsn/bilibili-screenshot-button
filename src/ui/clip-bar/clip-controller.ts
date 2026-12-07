@@ -36,6 +36,7 @@ import {
   formatPublicQualityCapBannerText,
   formatPublicQualityCapControlHint,
   formatPublicQualityCapSwitchLabel,
+  formatPublicQualityStaticHint,
   resolvePublicQualityCap
 } from "../../core/clipper/public-quality-cap"
 import type { ClipProgress, DashStreamInfo } from "../../core/clipper/types"
@@ -189,6 +190,7 @@ interface ClipBarRefs {
   qualitySelectEl: HTMLSelectElement
   qualityCapLabelEl: HTMLButtonElement
   qualityCapLabelTextEl: HTMLSpanElement
+  qualityCapStaticEl: HTMLSpanElement
   qualityCapNoteEl: HTMLSpanElement
   qualityCapTextEl: HTMLSpanElement
   qualityCapSwitchBtn: HTMLButtonElement
@@ -3353,7 +3355,11 @@ export class ClipBarController {
         this.refs.qualityCapNoteEl.scrollIntoView({ block: "nearest", inline: "nearest" })
       }
     })
-    streamGroup.append(streamBadge, qualitySelectEl, qualityCapLabelEl)
+    const qualityCapStaticEl = document.createElement("span")
+    qualityCapStaticEl.className = "bs-clip-quality-cap-static"
+    qualityCapStaticEl.dataset.role = "clip-quality-cap-static"
+    qualityCapStaticEl.hidden = true
+    streamGroup.append(streamBadge, qualitySelectEl, qualityCapLabelEl, qualityCapStaticEl)
 
     const toggleEngineBtn = document.createElement("button")
     toggleEngineBtn.type = "button"
@@ -3874,6 +3880,7 @@ export class ClipBarController {
       qualitySelectEl,
       qualityCapLabelEl,
       qualityCapLabelTextEl,
+      qualityCapStaticEl,
       qualityCapNoteEl,
       qualityCapTextEl,
       qualityCapSwitchBtn,
@@ -4138,13 +4145,20 @@ export class ClipBarController {
     } else {
       r.qualitySelectEl.disabled = true
     }
+    const capState =
+      !this.busy && grant && validation.valid ? this.getPublicQualityCapState(locale) : null
     const showQualitySelect = qualities.length >= 2 && activeQualityId !== null
-    const showQualityLabel = qualities.length === 1 && activeQualityId !== null
+    const showCappedLabel =
+      qualities.length === 1 && activeQualityId !== null && Boolean(capState?.capped)
+    const showStaticBadge = qualities.length === 1 && activeQualityId !== null && !capState?.capped
     r.qualitySelectEl.hidden = !showQualitySelect
     r.qualitySelectEl.disabled = this.busy || !showQualitySelect
-    if (showQualityLabel) {
+    if (showCappedLabel) {
       const maxPublicLabel = formatDashQualityLabel(qualities[0])
-      const hint = formatPublicQualityCapControlHint(locale, maxPublicLabel)
+      const hint = formatPublicQualityCapControlHint(locale, maxPublicLabel, {
+        capped: true,
+        canRecord
+      })
       r.qualityCapLabelEl.hidden = false
       r.qualityCapLabelTextEl.textContent = maxPublicLabel
       r.qualityCapLabelEl.title = hint
@@ -4154,6 +4168,19 @@ export class ClipBarController {
       r.qualityCapLabelTextEl.textContent = ""
       r.qualityCapLabelEl.title = ""
       r.qualityCapLabelEl.setAttribute("aria-label", "")
+    }
+    if (showStaticBadge) {
+      const maxPublicLabel = formatDashQualityLabel(qualities[0])
+      const hint = formatPublicQualityStaticHint(locale, maxPublicLabel)
+      r.qualityCapStaticEl.hidden = false
+      r.qualityCapStaticEl.textContent = maxPublicLabel
+      r.qualityCapStaticEl.title = hint
+      r.qualityCapStaticEl.setAttribute("aria-label", hint)
+    } else {
+      r.qualityCapStaticEl.hidden = true
+      r.qualityCapStaticEl.textContent = ""
+      r.qualityCapStaticEl.title = ""
+      r.qualityCapStaticEl.setAttribute("aria-label", "")
     }
     r.preset15Btn.classList.toggle("active", this.activePreset === "last15")
     r.preset30Btn.classList.toggle("active", this.activePreset === "last30")
@@ -4275,15 +4302,14 @@ export class ClipBarController {
         this.barEl?.classList?.contains?.("bs-clip-compact") ||
           this.barEl?.classList?.contains?.("bs-clip-ultra-narrow")
       )
-    const capState =
-      !this.busy && grant && validation.valid ? this.getPublicQualityCapState(locale) : null
     if (capState?.capped) {
       r.qualityCapNoteEl.hidden = false
       r.qualityCapNoteEl.classList.toggle("is-compact", layoutCompact)
       r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
         maxPublicLabel: capState.maxPublicLabel,
         higherLabel: capState.higherLabel,
-        compact: layoutCompact
+        compact: layoutCompact,
+        canRecord
       })
       r.qualityCapSwitchBtn.hidden = !canRecord
       r.qualityCapSwitchBtn.textContent = formatPublicQualityCapSwitchLabel(locale)
@@ -4331,7 +4357,9 @@ export class ClipBarController {
     if (!this.busy && grant && validation.valid) {
       if (!isRecorder && this.hasQuickSavePerm === false) {
         r.permHintEl.hidden = false
-        r.permHintTextEl.textContent = formatFirstQuickSavePermissionHint(locale)
+        r.permHintTextEl.textContent = formatFirstQuickSavePermissionHint(locale, {
+          compact: Boolean(this.barEl?.classList?.contains?.("bs-clip-ultra-narrow"))
+        })
         r.preNoticeEl.hidden = true
         r.preNoticeEl.textContent = ""
       } else if (isRecorder && canRecord) {

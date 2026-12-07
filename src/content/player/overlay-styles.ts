@@ -2258,11 +2258,13 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-select,
-.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label {
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-static {
   font-size: 11px;
   padding: 2px 18px 2px 7px;
 }
-.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label {
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-static {
   min-width: 0;
   padding: 2px 7px;
 }
@@ -2528,7 +2530,8 @@ textarea:focus-visible,
 }
 
 :host([data-theme="light"]) .bs-clip-quality-select,
-:host([data-theme="light"]) .bs-clip-quality-cap-label {
+:host([data-theme="light"]) .bs-clip-quality-cap-label,
+:host([data-theme="light"]) .bs-clip-quality-cap-static {
   background-color: var(--bs-surface-1);
 }
 
@@ -2541,7 +2544,8 @@ textarea:focus-visible,
   cursor: not-allowed;
 }
 
-.bs-clip-quality-cap-label {
+.bs-clip-quality-cap-label,
+.bs-clip-quality-cap-static {
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -2558,8 +2562,16 @@ textarea:focus-visible,
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
-  cursor: pointer;
   opacity: 1;
+}
+
+.bs-clip-quality-cap-label {
+  cursor: pointer;
+}
+
+.bs-clip-quality-cap-static {
+  cursor: default;
+  pointer-events: none;
 }
 
 .bs-clip-quality-cap-label:hover {
@@ -2641,7 +2653,9 @@ textarea:focus-visible,
 }
 
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-perm-hint {
-  display: none;
+  font-size: 10.5px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .bs-clip-actions .bs-clip-perm-hint:not([hidden]) {
@@ -2886,6 +2900,7 @@ textarea:focus-visible,
   flex-shrink: 0;
 }
 
+.bs-clip-bar.bs-clip-compact .bs-clip-actions,
 .bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions {
   flex-wrap: wrap;
 }
@@ -2942,6 +2957,53 @@ textarea:focus-visible,
 
 .bs-clip-status:has(.bs-clip-err) {
   flex-wrap: wrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-foot,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-foot {
+  flex-wrap: wrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-status,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-status {
+  flex-wrap: wrap;
+  overflow: visible;
+  height: auto;
+  row-gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-preview-pill,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-preview-pill {
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+.bs-clip-bar.bs-clip-compact [data-role="clip-frame-preview-restore-btn"],
+.bs-clip-bar.bs-clip-ultra-narrow [data-role="clip-frame-preview-restore-btn"] {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-banner,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-banner {
+  flex: 1 1 100%;
+  margin-left: 0;
+  height: auto;
+  min-height: 20px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-text,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-text {
+  white-space: normal;
+  overflow: visible;
+  flex: 1 1 auto;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-switch,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-switch {
+  flex: 0 0 auto;
 }
 
 .bs-clip-err {

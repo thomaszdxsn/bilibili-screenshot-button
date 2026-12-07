@@ -4,6 +4,7 @@ import {
   formatPublicQualityCapBannerText,
   formatPublicQualityCapControlHint,
   formatPublicQualityCapSwitchLabel,
+  formatPublicQualityStaticHint,
   resolvePublicQualityCap
 } from "../src/core/clipper/public-quality-cap"
 import type { DashStreamInfo } from "../src/core/clipper/types"
@@ -106,5 +107,24 @@ describe("scheme B copy", () => {
     expect(formatPublicQualityCapControlHint("en", "480P")).toContain("480P")
     expect(formatFirstQuickSavePermissionHint("zh")).toBe("首次快速保存需浏览器授权")
     expect(formatFirstQuickSavePermissionHint("en")).toBe("First Quick Save asks browser permission")
+    expect(formatPublicQualityStaticHint("zh", "480P")).toBe("当前视频最高清晰度：480P")
+    expect(formatPublicQualityStaticHint("en", "480P")).toBe("Video max quality: 480P")
+    expect(formatPublicQualityStaticHint("en", "480P")).not.toMatch(/record|playing/i)
+    expect(formatPublicQualityCapControlHint("en", "480P", { capped: true, canRecord: false })).toBe(
+      "Does not read Bilibili login; public Quick Save caps at 480P."
+    )
+    expect(
+      formatPublicQualityCapControlHint("en", "480P", { capped: true, canRecord: false })
+    ).not.toMatch(/record|playing/i)
+    expect(
+      formatPublicQualityCapBannerText("en", {
+        maxPublicLabel: "480P",
+        higherLabel: "1080P",
+        compact: false,
+        canRecord: false
+      })
+    ).toBe("Guest Quick Save caps at 480P (no account access)")
+    expect(formatFirstQuickSavePermissionHint("en", { compact: true })).toBe("First save asks permission")
+    expect(formatFirstQuickSavePermissionHint("zh", { compact: true })).toBe("首次快速保存需授权")
   })
 })

@@ -79,10 +79,23 @@ export function resolvePublicQualityCap(
 
 export function formatPublicQualityCapBannerText(
   locale: "zh" | "en",
-  opts: { maxPublicLabel: string; higherLabel: string; compact: boolean }
+  opts: {
+    maxPublicLabel: string
+    higherLabel: string
+    compact: boolean
+    canRecord?: boolean
+  }
 ): string {
+  const canRecord = opts.canRecord !== false
   if (opts.compact) {
     return t(`公开最高 ${opts.maxPublicLabel} ·`, `Max ${opts.maxPublicLabel} ·`, locale)
+  }
+  if (!canRecord) {
+    return t(
+      `游客公开流最高 ${opts.maxPublicLabel}（不读 B 站登录态）`,
+      `Guest Quick Save caps at ${opts.maxPublicLabel} (no account access)`,
+      locale
+    )
   }
   return t(
     `游客公开流最高 ${opts.maxPublicLabel}（不读 B 站登录态）· 需 ${opts.higherLabel} 原画请先切播放器画质`,
@@ -97,8 +110,21 @@ export function formatPublicQualityCapSwitchLabel(locale: "zh" | "en"): string {
 
 export function formatPublicQualityCapControlHint(
   locale: "zh" | "en",
-  maxPublicLabel: string
+  maxPublicLabel: string,
+  opts?: { capped?: boolean; canRecord?: boolean }
 ): string {
+  const capped = opts?.capped !== false
+  const canRecord = opts?.canRecord !== false
+  if (!capped) {
+    return t(`当前视频最高清晰度：${maxPublicLabel}`, `Video max quality: ${maxPublicLabel}`, locale)
+  }
+  if (!canRecord) {
+    return t(
+      `不读取 B 站登录态，公开快存最高仅支持 ${maxPublicLabel}`,
+      `Does not read Bilibili login; public Quick Save caps at ${maxPublicLabel}.`,
+      locale
+    )
+  }
   return t(
     `不读取 B 站登录态，公开快存最高仅支持 ${maxPublicLabel}；如需更高画质，请将播放器切至目标清晰度后改用边播边录`,
     `Does not read Bilibili login; public Quick Save caps at ${maxPublicLabel}. For higher quality, switch the player then record while playing.`,
@@ -106,6 +132,16 @@ export function formatPublicQualityCapControlHint(
   )
 }
 
-export function formatFirstQuickSavePermissionHint(locale: "zh" | "en"): string {
+export function formatPublicQualityStaticHint(locale: "zh" | "en", maxPublicLabel: string): string {
+  return formatPublicQualityCapControlHint(locale, maxPublicLabel, { capped: false, canRecord: false })
+}
+
+export function formatFirstQuickSavePermissionHint(
+  locale: "zh" | "en",
+  opts?: { compact?: boolean }
+): string {
+  if (opts?.compact) {
+    return t("首次快速保存需授权", "First save asks permission", locale)
+  }
   return t("首次快速保存需浏览器授权", "First Quick Save asks browser permission", locale)
 }
