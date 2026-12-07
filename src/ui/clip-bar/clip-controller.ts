@@ -1152,6 +1152,56 @@ export class ClipBarController {
     }
   }
 
+  private isQualityCapLayoutCompact(): boolean {
+    if (!this.barEl) return false
+    const framePreviewActive =
+      !this.busy &&
+      !this.previewing &&
+      (this.framePreviewPoint === "start" || this.framePreviewPoint === "end") &&
+      Boolean(this.previewRestore)
+    return (
+      framePreviewActive ||
+      Boolean(this.barEl.classList?.contains?.("bs-clip-compact")) ||
+      Boolean(this.barEl.classList?.contains?.("bs-clip-ultra-narrow"))
+    )
+  }
+
+  private syncQualityCapRow(): void {
+    if (!this.open || this.destroyed || !this.refs) return
+    const r = this.refs
+    const locale = getUiLocale()
+    const grant = this.getVerifiedGrant()
+    const dur = this.getEffectiveDuration()
+    const validation = validateClipRange(this.startSec, this.endSec, dur > 0 ? dur : undefined)
+    const canRecord = this.canRecordLocally()
+    const capState = grant ? this.getPublicQualityCapState(locale) : null
+    const showCapRow4 = Boolean(capState?.capped && !this.busy && validation.valid)
+    const layoutCompact = this.isQualityCapLayoutCompact()
+    if (showCapRow4 && capState) {
+      r.qualityCapNoteEl.hidden = false
+      r.qualityCapNoteEl.classList.toggle("is-compact", layoutCompact)
+      r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
+        maxPublicLabel: capState.maxPublicLabel,
+        higherLabel: capState.higherLabel,
+        compact: layoutCompact,
+        canRecord
+      })
+      r.qualityCapSwitchBtn.hidden = !canRecord
+      r.qualityCapSwitchBtn.textContent = formatPublicQualityCapSwitchLabel(locale)
+      r.qualityCapSwitchBtn.disabled = this.busy || !canRecord
+    } else {
+      r.qualityCapNoteEl.hidden = true
+      r.qualityCapNoteEl.classList.remove("is-compact", "is-highlighted")
+      r.qualityCapTextEl.textContent = ""
+      r.qualityCapSwitchBtn.hidden = true
+    }
+    if (!r.permHintEl.hidden) {
+      r.permHintTextEl.textContent = formatFirstQuickSavePermissionHint(locale, {
+        compact: Boolean(this.barEl?.classList?.contains?.("bs-clip-ultra-narrow"))
+      })
+    }
+  }
+
   private updateBarDockingLayout(): void {
     if (!this.open || this.destroyed || !this.barEl || !this.barEl.isConnected) {
       this.removeExternalSpacer()
@@ -1319,6 +1369,7 @@ export class ClipBarController {
         }
         this.syncDockToggleLabel()
         this.syncThumbSplay()
+        this.syncQualityCapRow()
         this.emitDockLayoutInfo(cRect, true)
         return
       }
@@ -1488,6 +1539,7 @@ export class ClipBarController {
       }
       this.syncDockToggleLabel()
       this.syncThumbSplay()
+      this.syncQualityCapRow()
       this.emitDockLayoutInfo(cRect, false)
       return
     }
@@ -1554,6 +1606,7 @@ export class ClipBarController {
     }
     this.syncDockToggleLabel()
     this.syncThumbSplay()
+    this.syncQualityCapRow()
     this.emitDockLayoutInfo(cRect, false)
   }
 
@@ -4298,32 +4351,8 @@ export class ClipBarController {
       r.framePreviewRestoreBtn.hidden = true
     }
 
-    const framePreviewActive =
-      (isStartFramePreview || isEndFramePreview) && Boolean(this.previewRestore)
-    const layoutCompact =
-      framePreviewActive ||
-      Boolean(
-        this.barEl?.classList?.contains?.("bs-clip-compact") ||
-          this.barEl?.classList?.contains?.("bs-clip-ultra-narrow")
-      )
-    if (showCapRow4 && capState) {
-      r.qualityCapNoteEl.hidden = false
-      r.qualityCapNoteEl.classList.toggle("is-compact", layoutCompact)
-      r.qualityCapTextEl.textContent = formatPublicQualityCapBannerText(locale, {
-        maxPublicLabel: capState.maxPublicLabel,
-        higherLabel: capState.higherLabel,
-        compact: layoutCompact,
-        canRecord
-      })
-      r.qualityCapSwitchBtn.hidden = !canRecord
-      r.qualityCapSwitchBtn.textContent = formatPublicQualityCapSwitchLabel(locale)
-      r.qualityCapSwitchBtn.disabled = this.busy || !canRecord
-    } else {
-      r.qualityCapNoteEl.hidden = true
-      r.qualityCapNoteEl.classList.remove("is-compact", "is-highlighted")
-      r.qualityCapTextEl.textContent = ""
-      r.qualityCapSwitchBtn.hidden = true
-    }
+    this.syncQualityCapRow()
+
 
     r.previewBtn.disabled = this.busy || !validation.valid
     r.previewBtn.replaceChildren(

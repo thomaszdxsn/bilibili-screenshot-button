@@ -306,11 +306,17 @@ const INSTALL = `(async () => {
     const perm = actions.querySelector('[data-role="clip-perm-pre-notice"]');
     const save = actions.querySelector('[data-role="clip-export-btn"]');
     const vis = (el) => {
-      if (!el || el.hidden) return false;
-      const cs = getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      return cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
-    };
+      if (!el || el.hidden) return false
+      const cs = getComputedStyle(el)
+      const r = el.getBoundingClientRect()
+      return (
+        cs.display !== "none" &&
+        cs.visibility !== "hidden" &&
+        Number(cs.opacity) > 0 &&
+        r.width > 0 &&
+        r.height > 0
+      )
+    }
     const pairs = [];
     const els = [preview, loop, perm, save].filter(vis);
     for (let i = 0; i < els.length; i++) {
@@ -332,13 +338,48 @@ const INSTALL = `(async () => {
       saveVisible: vis(save)
     };
   };
+  const textVsForeign = (root, foreignEls) => {
+    let max = 0;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      if (!n.textContent || !n.textContent.trim()) continue;
+      if (foreignEls.some((el) => el && el.contains(n))) continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const list = range.getClientRects();
+      const parentRect = root.getBoundingClientRect();
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.right > parentRect.right + 0.5 || r.left < parentRect.left - 0.5) max = Math.max(max, 1);
+        for (const el of foreignEls) {
+          if (!el || el.hidden) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none") continue;
+          max = Math.max(max, boxIntersect(r, el.getBoundingClientRect()));
+        }
+      }
+    }
+    return Math.round(max * 100) / 100;
+  };
   const capSnap = (shadow) => {
+    const painted = (el) => {
+      if (!el || el.hidden) return false;
+      const cs = getComputedStyle(el);
+      const box = el.getBoundingClientRect();
+      return cs.display !== "none" && cs.visibility !== "hidden" && Number(cs.opacity) > 0 && box.width > 0 && box.height > 0;
+    };
     const label = q(shadow, "clip-quality-cap-label");
     const staticEl = q(shadow, "clip-quality-cap-static");
     const note = q(shadow, "clip-quality-cap-note");
     const save = q(shadow, "clip-export-btn");
     const switchBtn = q(shadow, "clip-quality-cap-switch");
     const toggle = q(shadow, "clip-toggle-engine-btn");
+    const endErrEl = shadow.querySelectorAll(".bs-inline-field-err")[1];
+    const noteBox = note.getBoundingClientRect();
+    const saveBox = save.getBoundingClientRect();
+    const errBox = endErrEl ? endErrEl.getBoundingClientRect() : { width: 0, height: 0 };
     return {
       labelHidden: label.hidden,
       labelText: (label.textContent || "").trim(),
@@ -355,16 +396,28 @@ const INSTALL = `(async () => {
       hasInfoIcon: Boolean(staticEl.querySelector("svg")),
       noteHidden: note.hidden,
       noteDisplay: getComputedStyle(note).display,
+      noteVisible: painted(note),
+      noteW: noteBox.width,
+      noteH: noteBox.height,
+      noteOpacity: Number(getComputedStyle(note).opacity),
       capText: (q(shadow, "clip-quality-cap-text").textContent || "").trim(),
       switchHidden: switchBtn.hidden,
+      switchVisible: painted(switchBtn),
       toggleHidden: toggle.hidden,
       saveDisabled: save.disabled,
       saveHidden: save.hidden,
+      saveVisible: painted(save),
+      saveW: saveBox.width,
+      saveH: saveBox.height,
+      saveOpacity: Number(getComputedStyle(save).opacity),
       statusText: (shadow.querySelector(".bs-clip-status") && shadow.querySelector(".bs-clip-err")
         ? shadow.querySelector(".bs-clip-err").textContent
         : (shadow.querySelector(".bs-clip-status") || { textContent: "" }).textContent) || "",
-      endErr: (shadow.querySelectorAll(".bs-inline-field-err")[1] || { textContent: "", hidden: true }).textContent || "",
-      endErrHidden: Boolean((shadow.querySelectorAll(".bs-inline-field-err")[1] || { hidden: true }).hidden),
+      endErr: (endErrEl || { textContent: "" }).textContent || "",
+      endErrHidden: Boolean((endErrEl || { hidden: true }).hidden),
+      endErrVisible: painted(endErrEl),
+      endErrW: errBox.width,
+      endErrH: errBox.height,
       inputA: (shadow.getElementById("bs-clip-start") || { value: "" }).value,
       inputB: (shadow.getElementById("bs-clip-end") || { value: "" }).value
     };
@@ -372,7 +425,7 @@ const INSTALL = `(async () => {
 
   window.__cap = {
     setLanguageMode, makeCtrl, mount, q, grantOf, track, maxPairIntersection, maxTextIntersect,
-    kidGeom, pairActions, capSnap, player,
+    kidGeom, pairActions, capSnap, textVsForeign, player,
     grantGuest: grantOf([80, 64, 32, 16], [track(32, 852, 480, "480P")]),
     grantTrue480: grantOf([32, 16], [track(32, 852, 480, "480P")]),
     grantSingleCap: grantOf([80, 64, 32], [track(32, 852, 480, "480P")]),
@@ -697,8 +750,13 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             const perm = C.q(m.shadow, "clip-perm-pre-notice");
             const save = C.q(m.shadow, "clip-export-btn");
             const preview = C.q(m.shadow, "clip-preview-btn");
+            const loop = C.q(m.shadow, "clip-loop-btn");
+            const switchBtn = C.q(m.shadow, "clip-quality-cap-switch");
+            const restore = C.q(m.shadow, "clip-frame-preview-restore-btn");
             const pairs = C.pairActions(actions);
             const snap = C.capSnap(m.shadow);
+            const row4TextHit = C.textVsForeign(status, [switchBtn, restore, preview, loop, save, perm]);
+            const row5TextHit = C.textVsForeign(actions, [preview, loop, save]);
             return {
               width: ${width},
               lang: "${lang}",
@@ -708,6 +766,10 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
               overflow: bar.scrollWidth > bar.clientWidth + 0.5,
               statusIntersect: C.maxPairIntersection(status),
               textIntersect: C.maxTextIntersect(status),
+              row4TextHit,
+              row5TextHit,
+              noteVisible: snap.noteVisible,
+              switchVisible: snap.switchVisible,
               statusKids: C.kidGeom(status),
               actionKids: C.kidGeom(actions),
               actionPair: pairs.maxPair,
@@ -808,12 +870,75 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
             "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantSingleCap, true, false); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__busy = { ctrl, ...m }; })()"
         )
         await typeInput("bs-clip-end", "not-a-time")
+        await new Promise((r) => setTimeout(r, 170))
         const snap = await evalInPage(`window.__cap.capSnap(window.__busy.shadow)`)
         await evalInPage(`window.__busy.ctrl.destroy(); window.__busy.host.remove();`)
         return snap
       }
       const illegalEn = await runIllegalLang("en")
       const illegalZh = await runIllegalLang("zh")
+      const runLiveResize = async (lang: string) => {
+        await setViewport(1365, 900)
+        await evalInPage(
+          "(async () => { const C = window.__cap; C.setLanguageMode(\"" +
+            lang +
+            "\"); const m = C.mount(\"light\"); const ctrl = C.makeCtrl(m.shadow, C.grantGuest, false, false); ctrl.show(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); window.__liveResize = { ctrl, ...m }; })()"
+        )
+        const snapAt = async () =>
+          evalInPage(`(() => {
+            const C = window.__cap;
+            const m = window.__liveResize;
+            const bar = m.shadow.querySelector(".bs-clip-bar");
+            const status = m.shadow.querySelector(".bs-clip-status");
+            const actions = m.shadow.querySelector(".bs-clip-actions");
+            const switchBtn = C.q(m.shadow, "clip-quality-cap-switch");
+            const perm = C.q(m.shadow, "clip-perm-pre-notice");
+            const save = C.q(m.shadow, "clip-export-btn");
+            const preview = C.q(m.shadow, "clip-preview-btn");
+            const loop = C.q(m.shadow, "clip-loop-btn");
+            const pairs = C.pairActions(actions);
+            const snap = C.capSnap(m.shadow);
+            return {
+              innerWidth: window.innerWidth,
+              compact: bar.classList.contains("bs-clip-compact"),
+              ultra: bar.classList.contains("bs-clip-ultra-narrow"),
+              capText: snap.capText,
+              noteH: snap.noteH,
+              ctaGap: pairs.ctaGap,
+              sameRow: pairs.sameRow,
+              row4TextHit: C.textVsForeign(status, [switchBtn, preview, loop, save, perm]),
+              row5TextHit: C.textVsForeign(actions, [preview, loop, save]),
+              permVisible: pairs.permVisible,
+              noteVisible: snap.noteVisible
+            };
+          })()`)
+        const waitCompact = async (want: boolean) => {
+          const deadline = Date.now() + 1500
+          while (Date.now() < deadline) {
+            const v = await evalInPage<boolean>(
+              `document.getElementById("bilishot-overlay-host").shadowRoot.querySelector(".bs-clip-bar").classList.contains("bs-clip-compact")`
+            )
+            if (v === want) return
+            await new Promise((r) => setTimeout(r, 20))
+          }
+          throw new Error("compact class did not become " + want)
+        }
+        await waitCompact(false)
+        const wideOpen = await snapAt()
+        await setViewport(520, 900)
+        await waitCompact(true)
+        const at520 = await snapAt()
+        await setViewport(390, 900)
+        await waitCompact(true)
+        const at390 = await snapAt()
+        await setViewport(1365, 900)
+        await waitCompact(false)
+        const wideBack = await snapAt()
+        await evalInPage(`window.__liveResize.ctrl.destroy(); window.__liveResize.host.remove();`)
+        return { wideOpen, at520, at390, wideBack }
+      }
+      const liveEn = await runLiveResize("en")
+      const liveZh = await runLiveResize("zh")
 
 
       return {
@@ -835,7 +960,9 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
         rangeEn,
         rangeZh,
         illegalEn,
-        illegalZh
+        illegalZh,
+        liveEn,
+        liveZh
       }
     })
 
@@ -889,6 +1016,9 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       expect(row.overflow, `${row.width}-${row.lang} overflow`).toBe(false)
       expect(row.statusIntersect, `${row.width}-${row.lang} intersect`).toBe(0)
       expect(row.textIntersect, `${row.width}-${row.lang} text`).toBe(0)
+      expect(row.row4TextHit, `${row.width}-${row.lang} row4 text`).toBe(0)
+      expect(row.row5TextHit, `${row.width}-${row.lang} row5 text`).toBe(0)
+      expect(row.noteVisible, `${row.width}-${row.lang} note painted`).toBe(true)
       expect(row.actionPair, `${row.width}-${row.lang} actions`).toBe(0)
       expect(row.permVisible, `${row.width}-${row.lang} perm`).toBe(true)
       expect(row.previewVisible).toBe(true)
@@ -921,9 +1051,18 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
       expect(pack.during.labelAria, lang).toMatch(/Quick Save caps at 480P|公开快存最高仅支持 480P/)
       expect(pack.after.busy, lang).toBe(false)
       expect(pack.after.noteHidden, lang).toBe(false)
+      expect(pack.after.noteVisible, lang).toBe(true)
+      expect(pack.after.noteDisplay, lang).not.toBe("none")
+      expect(pack.after.noteW, lang).toBeGreaterThan(0)
+      expect(pack.after.noteH, lang).toBeGreaterThan(0)
+      expect(pack.after.noteOpacity, lang).toBeGreaterThan(0)
       expect(pack.after.switchHidden, lang).toBe(false)
+      expect(pack.after.switchVisible, lang).toBe(true)
       expect(pack.after.saveDisabled, lang).toBe(false)
       expect(pack.after.saveHidden, lang).toBe(false)
+      expect(pack.after.saveVisible, lang).toBe(true)
+      expect(pack.after.saveW, lang).toBeGreaterThan(0)
+      expect(pack.after.saveH, lang).toBeGreaterThan(0)
       expect(pack.after.labelAria, lang).toMatch(/record while playing|边播边录/)
     }
     expect(results.rangeEn.inputA).toBe("00:50")
@@ -931,19 +1070,57 @@ describe("Scheme B: public Quick Save 480P cap note", () => {
     expect(results.rangeEn.statusText).toBe("End time must be after start time.")
     expect(results.rangeEn.saveDisabled).toBe(true)
     expect(results.rangeEn.noteHidden).toBe(true)
+    expect(results.rangeEn.endErrHidden).toBe(true)
     expect(results.rangeEn.labelAria).toMatch(/Quick Save caps at 480P/)
     expect(results.rangeZh.inputA).toBe("00:50")
     expect(results.rangeZh.inputB).toBe("00:10")
     expect(results.rangeZh.statusText).toBe("结束要晚于开始")
     expect(results.rangeZh.saveDisabled).toBe(true)
+    expect(results.rangeZh.endErrHidden).toBe(true)
     expect(results.rangeZh.labelAria).toMatch(/公开快存最高仅支持 480P/)
     expect(results.illegalEn.inputB).toBe("not-a-time")
     expect(results.illegalEn.endErr).toBe("Enter valid time, e.g. 01:25")
     expect(results.illegalEn.saveDisabled).toBe(true)
+    expect(results.illegalEn.endErrHidden).toBe(false)
+    expect(results.illegalEn.endErrVisible).toBe(true)
+    expect(results.illegalEn.endErrW).toBeGreaterThan(0)
+    expect(results.illegalEn.endErrH).toBeGreaterThan(0)
+    expect(results.illegalEn.saveOpacity).toBeLessThan(0.9)
     expect(results.illegalEn.labelAria).toMatch(/record while playing/)
     expect(results.illegalZh.inputB).toBe("not-a-time")
     expect(results.illegalZh.endErr).toBe("请填写视频以内的时间，如 01:25")
+    expect(results.illegalZh.endErrHidden).toBe(false)
+    expect(results.illegalZh.endErrVisible).toBe(true)
+    expect(results.illegalZh.endErrW).toBeGreaterThan(0)
+    expect(results.illegalZh.saveDisabled).toBe(true)
+    expect(results.illegalZh.saveOpacity).toBeLessThan(0.9)
     expect(results.illegalZh.labelAria).toMatch(/边播边录/)
+    for (const [lang, live] of [
+      ["en", results.liveEn],
+      ["zh", results.liveZh]
+    ] as const) {
+      expect(live.wideOpen.innerWidth, lang).toBeGreaterThanOrEqual(1200)
+      expect(live.wideOpen.compact, lang).toBe(false)
+      expect(live.wideOpen.capText, lang).toMatch(/1080P/)
+      expect(live.wideOpen.capText, lang).toMatch(/switch player quality|原画/)
+      expect(live.wideOpen.ctaGap, lang).toBeGreaterThanOrEqual(8)
+      expect(live.at520.innerWidth, lang).toBe(520)
+      expect(live.at520.compact, lang).toBe(true)
+      expect(live.at520.capText, lang).not.toMatch(/1080P/)
+      expect(live.at520.capText, lang).not.toMatch(/·/)
+      expect(live.at520.row4TextHit, lang).toBe(0)
+      expect(live.at520.row5TextHit, lang).toBe(0)
+      expect(live.at390.innerWidth, lang).toBe(390)
+      expect(live.at390.compact, lang).toBe(true)
+      expect(live.at390.capText, lang).not.toMatch(/1080P/)
+      expect(live.at390.capText, lang).not.toMatch(/·/)
+      expect(live.at390.row4TextHit, lang).toBe(0)
+      expect(live.wideBack.innerWidth, lang).toBeGreaterThanOrEqual(1200)
+      expect(live.wideBack.compact, lang).toBe(false)
+      expect(live.wideBack.capText, lang).toMatch(/1080P/)
+      expect(live.wideBack.capText, lang).toMatch(/switch player quality|原画/)
+      expect(live.wideBack.ctaGap, lang).toBeGreaterThanOrEqual(8)
+    }
   }, 180_000)
 
 
