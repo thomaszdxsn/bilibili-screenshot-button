@@ -28,6 +28,7 @@ export type BiliShotIconName =
   | "close"
   | "check"
   | "plus"
+  | "info"
 
 const ICON_BODY: Record<BiliShotIconName, string> = {
   camera:
@@ -131,7 +132,12 @@ const ICON_BODY: Record<BiliShotIconName, string> = {
 
   check: '<path d="M5.2 12.4l4.4 4.4 9.2-9.4"/>',
 
-  plus: '<path d="M12 5.5v13M5.5 12h13"/>'
+  plus: '<path d="M12 5.5v13M5.5 12h13"/>',
+
+  info:
+    '<circle cx="12" cy="12" r="8.2"/>' +
+    '<path d="M12 10.6v5"/>' +
+    '<circle cx="12" cy="7.7" r="0.95" fill="currentColor" stroke="none"/>'
 }
 
 export function iconSvgMarkup(name: BiliShotIconName, size = 16): string {

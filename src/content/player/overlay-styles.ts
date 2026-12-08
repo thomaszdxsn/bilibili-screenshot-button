@@ -2186,8 +2186,8 @@ textarea:focus-visible,
   overflow: hidden;
   border-top: 2px solid var(--bs-accent);
   border-radius: 12px;
-  padding: 8px 12px;
-  gap: 5px;
+  padding: 7px 12px;
+  gap: 4px;
   z-index: 2147483001;
 }
 
@@ -2257,9 +2257,16 @@ textarea:focus-visible,
   padding: 2px 6px;
 }
 
-.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-select {
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-select,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-static {
   font-size: 11px;
   padding: 2px 18px 2px 7px;
+}
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-label,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-static {
+  min-width: 0;
+  padding: 2px 7px;
 }
 
 /* P2-R5-3 & P2-R4-3: Ultra-short viewport micro mode (e.g. 930x235 with bottom subtitles):
@@ -2329,7 +2336,8 @@ textarea:focus-visible,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-seg-well,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-presets,
 .bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-points,
-.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-foot {
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-foot,
+.bs-clip-bar.bs-clip-micro:not(.is-micro-expanded) .bs-clip-perm-hint {
   display: none;
 }
 
@@ -2521,7 +2529,9 @@ textarea:focus-visible,
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
-:host([data-theme="light"]) .bs-clip-quality-select {
+:host([data-theme="light"]) .bs-clip-quality-select,
+:host([data-theme="light"]) .bs-clip-quality-cap-label,
+:host([data-theme="light"]) .bs-clip-quality-cap-static {
   background-color: var(--bs-surface-1);
 }
 
@@ -2534,10 +2544,130 @@ textarea:focus-visible,
   cursor: not-allowed;
 }
 
-.bs-clip-quality-cap-note {
+.bs-clip-quality-cap-label,
+.bs-clip-quality-cap-static {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 72px;
+  background-color: var(--bs-surface-2);
+  color: var(--bs-text-primary);
+  border: 1px solid var(--bs-teal-border);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  opacity: 1;
+}
+
+.bs-clip-quality-cap-label {
+  cursor: pointer;
+}
+
+.bs-clip-quality-cap-static {
+  cursor: default;
+  pointer-events: none;
+}
+
+.bs-clip-quality-cap-label[aria-disabled="true"] {
+  cursor: default;
+}
+
+.bs-clip-quality-cap-label:hover {
+  border-color: var(--bs-teal);
+}
+
+.bs-clip-quality-cap-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  max-width: 100%;
+  padding: 0 6px 0 7px;
+  height: 20px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: var(--bs-amber-soft);
+  border: 1px solid var(--bs-amber-border);
+  color: var(--bs-amber);
   font-size: 11px;
-  color: var(--bs-text-secondary);
-  line-height: 1.4;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.bs-clip-quality-cap-banner.is-compact {
+  flex: 0 1 auto;
+  margin-left: auto;
+}
+
+.bs-clip-quality-cap-banner.is-highlighted {
+  box-shadow: 0 0 0 2px var(--bs-amber);
+}
+
+.bs-clip-quality-cap-text {
+  min-width: 0;
+  overflow: visible;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+
+.bs-clip-quality-cap-switch {
+  flex-shrink: 0;
+  appearance: none;
+  border: 1px solid var(--bs-accent-border);
+  background: var(--bs-accent-soft);
+  color: var(--bs-accent-fg);
+  border-radius: 999px;
+  padding: 0 8px;
+  height: 16px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.bs-clip-quality-cap-switch:hover:not(:disabled) {
+  background: var(--bs-accent);
+  border-color: var(--bs-accent);
+  color: var(--bs-accent-text);
+}
+
+.bs-clip-quality-cap-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.bs-clip-perm-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--bs-text-muted);
+  white-space: nowrap;
+  overflow: visible;
+}
+
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-perm-hint {
+  font-size: 10.5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bs-clip-actions .bs-clip-perm-hint:not([hidden]) {
+  margin-left: auto;
+}
+
+.bs-clip-actions .bs-clip-perm-hint:not([hidden]) + .bs-btn.primary {
+  margin-left: 0;
 }
 
 /* Filmstrip Ruler Well */
@@ -2761,16 +2891,22 @@ textarea:focus-visible,
 
 .bs-clip-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   width: 100%;
 }
 
 .bs-clip-actions .bs-btn.primary {
   margin-left: auto;
+  flex-shrink: 0;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-actions,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-actions {
+  flex-wrap: wrap;
 }
 
 .bs-clip-foot {
@@ -2778,7 +2914,8 @@ textarea:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .bs-point-group.is-preview-focus .bs-point-label {
@@ -2791,7 +2928,7 @@ textarea:focus-visible,
 
 .bs-clip-preview-pill {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 5px;
   font-size: 11px;
@@ -2802,15 +2939,75 @@ textarea:focus-visible,
   border: 1px solid var(--bs-amber-border);
   color: var(--bs-amber);
   max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .bs-clip-status {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   font-size: 11.5px;
   color: var(--bs-text-secondary);
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  width: 100%;
+  min-height: 20px;
+}
+
+.bs-clip-status:has(.bs-clip-err) {
+  flex-wrap: wrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-foot,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-foot {
+  flex-wrap: wrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-status,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-status {
+  flex-wrap: wrap;
+  overflow: visible;
+  height: auto;
+  row-gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-preview-pill,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-preview-pill {
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+.bs-clip-bar.bs-clip-compact [data-role="clip-frame-preview-restore-btn"],
+.bs-clip-bar.bs-clip-ultra-narrow [data-role="clip-frame-preview-restore-btn"] {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-banner,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-banner {
+  flex: 1 1 100%;
+  margin-left: 0;
+  height: auto;
+  min-height: 20px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-text,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-text {
+  white-space: normal;
+  overflow: visible;
+  flex: 1 1 auto;
+}
+
+.bs-clip-bar.bs-clip-compact .bs-clip-quality-cap-switch,
+.bs-clip-bar.bs-clip-ultra-narrow .bs-clip-quality-cap-switch {
+  flex: 0 0 auto;
 }
 
 .bs-clip-err {
